@@ -16,14 +16,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 
+import { SITES } from './auth-sites.mjs';
+
 const BASE = join(process.env.LOCALAPPDATA || '', 'vdl');
 const AUTH = join(BASE, 'auth');
-
-const SITES = {
-  bilibili: { url: 'https://www.bilibili.com/', keys: ['SESSDATA', 'DedeUserID'], domain: 'bilibili.com' },
-  netease: { url: 'https://music.163.com/', keys: ['MUSIC_U'], domain: '163.com' },
-  qq: { url: 'https://y.qq.com/', keys: ['qm_keyst'], domain: 'qq.com' },
-};
 
 function findEdge() {
   const roots = [process.env['ProgramFiles(x86)'], process.env.ProgramFiles].filter(Boolean);

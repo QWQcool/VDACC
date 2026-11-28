@@ -2,32 +2,19 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { SITES as SITES_RAW } from './auth-sites.mjs';
+
 const BASE = join(process.env.LOCALAPPDATA || '', 'vdl');
 // VDL_AUTH_DIR 只用于测试/冒烟隔离：默认仍是用户目录。
 // 没有这个开关时，对着运行中的服务点一次"退出登录"就会删掉真人凭据（本轮踩过）。
 const AUTH = process.env.VDL_AUTH_DIR || join(BASE, 'auth');
 
-export const SITES: Record<string, { url: string; keys: string[]; label: string; domain: string }> = {
-  bilibili: {
-    url: 'https://www.bilibili.com/',
-    keys: ['SESSDATA', 'DedeUserID'],
-    label: 'B站',
-    domain: 'bilibili.com',
-  },
-  netease: {
-    url: 'https://music.163.com/',
-    keys: ['MUSIC_U'],
-    label: '网易云',
-    domain: '163.com',
-  },
-  qq: {
-    // 扫码入口在首页右上角「登录」；login() 里会尝试点一下，点不到就手点
-    url: 'https://y.qq.com/',
-    keys: ['qm_keyst'],
-    label: 'QQ音乐',
-    domain: 'qq.com',
-  },
-};
+/**
+ * 站点表来自 `auth-sites.mjs`（唯一来源）——登录由 `auth-node.mjs` 用 node 跑，
+ * 两边共用同一份配置，避免新增站点时要改两处。
+ */
+export const SITES: Record<string, { url: string; keys: string[]; label: string; domain: string }> =
+  SITES_RAW as Record<string, { url: string; keys: string[]; label: string; domain: string }>;
 
 /**
  * 「上次登录为什么失败」（N19c）。
