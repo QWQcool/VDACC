@@ -9,7 +9,7 @@ import { describe, expect, test } from 'bun:test';
 
 import { platformOf } from '../src/core/platform';
 import {
-  isShopUrl, maxImageUrl, parseShopPack, resolveShopTarget, shopFormats, shopProductId,
+  isShopUrl, maxImageUrl, parseShopPack, pickDetailImages, resolveShopTarget, shopFormats, shopProductId,
 } from '../src/engines/douyin_shop';
 
 /** 真实结构（2026-11-25 抓自 `_LVqIgXK4U0`）：video 组 + image 组，图片跨 CDN 重复出现。 */
@@ -133,5 +133,51 @@ describe('档位与命名', () => {
     // 没有 tplv 后缀时原样返回，不硬拼一个可能 404 的地址
     const bare = 'https://p26-item.ecombdimg.com/img/ecom-shop-material/jpeg_m_a';
     expect(maxImageUrl(bare)).toBe(bare);
+  });
+});
+
+/**
+ * 详情长图：真实 DOM 里约一半是分隔条，必须过滤。
+ * 数据来自 2026-11-29 实测（松果照明商品，31 个 img 里 16 张真图）。
+ */
+describe('pickDetailImages（详情长图去噪）', () => {
+  const real = (host: string, material: string, size: string, dim: string) =>
+    `https://${host}-item.ecombdimg.com/img/ecom-shop-material/${material}_sx_${size}_www${dim}~tplv-5mmsx3fupr-resize:${dim.replace('-', ':')}.jpeg`;
+
+  test('过滤 750×19 的分隔条，只留 750×1194 的竖图', () => {
+    const urls = [
+      real('p26', 'png_m_c211ed7612c257df586f26d1bbd7aee9', '820668', '750-1194'),
+      real('p26', 'png_m_307becebc3ede913c544a82f664e821e', '945', '750-19'),
+      real('p3', 'png_m_3928e700f7eff072e1e0d430bb507077', '766272', '750-1194'),
+      real('p3', 'png_m_70f25984d25ad68f805cc28142c95604', '946', '750-19'),
+    ];
+    const out = pickDetailImages(urls);
+    expect(out).toHaveLength(2);
+    expect(out.every((u) => u.includes('750-1194'))).toBe(true);
+  });
+
+  test('同一张图跨 CDN 只留一张', () => {
+    const a = real('p26', 'png_m_5f7695b936feed7a518eb7476e4bb0f7', '482014', '750-1194');
+    const b = real('p3', 'png_m_5f7695b936feed7a518eb7476e4bb0f7', '482014', '750-1194');
+    expect(pickDetailImages([a, b])).toHaveLength(1);
+  });
+
+  test('空串与空白被丢掉，不产生空数组元素', () => {
+    expect(pickDetailImages([])).toHaveLength(0);
+    expect(pickDetailImages(['', '   ', real('p26', 'png_m_aa', '1', '750-1194')])).toHaveLength(1);
+  });
+
+  test('详情图档位出现在 shopFormats 里，且不抢 recommended', () => {
+    const info = {
+      productId: '1', title: 't', shopName: '', video: null,
+      images: ['https://x/img/a.webp'],
+      detailImages: ['https://x/img/b.jpeg', 'https://x/img/c.jpeg'],
+      sourceUrl: 'https://haohuo.jinritemai.com/views/product/detail?id=1',
+    };
+    const fmts = shopFormats(info as never);
+    const detail = fmts.find((f) => f.id === 'shop-detail');
+    expect(detail).toBeDefined();
+    expect(detail!.label).toContain('2 张');
+    expect(detail!.recommended).toBe(false);
   });
 });

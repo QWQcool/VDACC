@@ -117,7 +117,13 @@
 ├─ web/              Vue 3 界面（默认入口 /）+ vendor / assets（无 PWA：sw/manifest 已删）
 ├─ ts/src/mcp.ts     MCP server（stdio + 行分隔 JSON-RPC）；默认**在本进程内** startServer({port:0})，
 │                    也可用 VDACC_BASE_URL / VDACC_TOKEN 复用已开实例；能编译成单文件 exe
-├─ ts/src/engines/douyin_shop.ts  抖音商城（商品主图视频 + 图集）；**详情长图不做**（要登录且风控）
+├─ ts/src/engines/douyin_shop.ts  抖音商城（主图视频 + 图集 + **详情长图**）
+│                    三档：`shop-video` / `shop-images` / `shop-detail`；详情图落 `detail\NN.jpg`
+│                    详情图**来自 DOM**（`.product-big-img-list img`），不是接口——`pack/detail`
+│                    恒返回 200 + 空 body（连页面自己重放都拿不到）。抓取浏览器**必须带
+│                    `--disable-blink-features=AutomationControlled`**：不加则抖音识别自动化、
+│                    只渲染骨架（容器在但一张图都没有）；详情区里约一半是 `_www750-19` 的
+│                    分隔条，落盘前要过滤
 ├─ ts/src/shop/crawl.cjs          商城抓包：node + playwright-core + Edge（Bun 下 CDP 超时，必须走 node）
 ├─ legacy/python/    Python 归档：vdl / skill / tests / tools / dy_* / VDACC.bat（冻结，仅参考）
 ├─ docs/             CHANGELOG.md、verified-facts.md（平台事实表）、music-channels.md、

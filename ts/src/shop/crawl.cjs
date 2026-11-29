@@ -4,15 +4,19 @@
  * 为什么必须过浏览器：商品数据来自 `aweme/v2/shop/promotion/pack/h5/`，URL 上挂着
  * `a_bogus` + `verifyFp`，是页面 JS 现算的；直接请求 `product/detail?id=` 只回 44 字节错误。
  *
- * 登录态：读 `%LOCALAPPDATA%\vdl\auth\douyin.json`（`vdl auth douyin` 落下）。
- * **主图不需要登录**；详情长图需要 —— 未登录时 `pack/detail` 回 200 + 空 body，
- * `product/detail` 直接回 `{"code":10002,"message":"用户未登录"}`。
- * 没有登录文件也照跑，只是 `detail` 会是 null。
+ * **必须加 `--disable-blink-features=AutomationControlled`**（2026-11-29 实测）：
+ * 不加时抖音识别出自动化，页面只给骨架 —— 详情容器在、但一张图都不渲染
+ * （`detailBoxFound:true` / `imgCount:0`）。加上后同一页面渲染出 31 个 img。
+ *
+ * 详情长图**不在接口里**：`pack/detail` 恒返回 200 + 空 body（连页面自己重放都拿不到），
+ * 详情在 DOM 的 `.product-big-img-list img`（选择器来自 Greasy Fork 脚本 467585），
+ * 需要先滚到详情区触发懒加载。
+ *
+ * 登录态：读 `%LOCALAPPDATA%\vdl\auth\douyin.json`（`vdl auth douyin` 落下），没有也照跑。
  *
  * 输出：stdout 一行 JSON
- *   `{ ok, finalUrl, loggedIn, pack, packUrl, detail, detailUrl, detailStatus }`
- *   失败时 `{ ok:false, error, ... }`。`detail` 是**原始文本**，解析留给父进程
- *   （未登录时是空串，不是合法 JSON）。
+ *   `{ ok, finalUrl, loggedIn, pack, packUrl, detailImages[], detailBoxFound, detailStatus, detailLen }`
+ *   失败时 `{ ok:false, error, ... }`。
  *
  * 参数：node crawl.cjs <url> [timeoutMs]
  */
@@ -25,6 +29,8 @@ const TIMEOUT = Number(process.argv[3] || 45000);
 const UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
 const PACK_RE = /\/aweme\/v2\/shop\/promotion\/pack\/h5\//;
 const DETAIL_RE = /\/aweme\/v2\/shop\/promotion\/pack\/detail\//;
+const DETAIL_IMG_SEL = '.product-big-img-list img';
+const DETAIL_BOX_SEL = '.detail-container__components, .partial-detail-wrapper, .product-big-img-list';
 
 // storage_state 路径与 auth.ts / auth-node.mjs 保持一致
 const STATE = join(process.env.LOCALAPPDATA || '', 'vdl', 'auth', 'douyin.json');
@@ -32,12 +38,49 @@ const hasState = existsSync(STATE);
 
 const out = (obj) => { process.stdout.write(JSON.stringify(obj) + '\n'); };
 
+/**
+ * 滚到详情区并等图片渲染；拿不到就返回空数组。
+ * 详情图是加分项，不该让它把整个抓取搞失败。
+ */
+async function grabDetailImages(page) {
+  let boxFound = false;
+  for (let i = 0; i < 12; i += 1) {
+    boxFound = await page.evaluate((sel) => !!document.querySelector(sel), DETAIL_BOX_SEL).catch(() => false);
+    if (boxFound) break;
+    await page.waitForTimeout(800);
+  }
+  if (!boxFound) return { images: [], boxFound: false };
+
+  // 滚到详情容器（不是 body 底部），触发懒加载
+  await page.evaluate((sel) => {
+    const el = document.querySelector(sel);
+    if (el) el.scrollIntoView({ block: 'start' });
+  }, DETAIL_BOX_SEL).catch(() => {});
+  await page.waitForTimeout(1500);
+
+  let urls = [];
+  for (let i = 0; i < 10; i += 1) {
+    await page.evaluate(() => window.scrollBy(0, 900)).catch(() => {});
+    await page.waitForTimeout(700);
+    urls = await page.evaluate((sel) => [...document.querySelectorAll(sel)]
+      .map((i) => i.currentSrc || i.src || '')
+      .filter(Boolean), DETAIL_IMG_SEL).catch(() => []);
+    if (urls.length) break;
+  }
+  return { images: [...new Set(urls)], boxFound: true };
+}
+
 (async () => {
   if (!URL_ARG) { out({ ok: false, error: 'missing url' }); return; }
 
   let browser;
   try {
-    browser = await chromium.launch({ channel: 'msedge', headless: true });
+    browser = await chromium.launch({
+      channel: 'msedge',
+      headless: true,
+      // 关键：不加这个，抖音识别自动化后只给骨架页（详情区一张图都没有）
+      args: ['--disable-blink-features=AutomationControlled'],
+    });
   } catch (err) {
     out({ ok: false, error: `启动 Edge 失败：${err.message}` });
     return;
@@ -50,7 +93,7 @@ const out = (obj) => { process.stdout.write(JSON.stringify(obj) + '\n'); };
       isMobile: true,
       hasTouch: true,
     };
-    // 有登录态就带上（详情长图要用）；没有也照跑，主图不依赖登录
+    // 有登录态就带上；没有也照跑，主图不依赖登录
     if (hasState) opts.storageState = STATE;
     const ctx = await browser.newContext(opts);
     const page = await ctx.newPage();
@@ -67,7 +110,7 @@ const out = (obj) => { process.stdout.write(JSON.stringify(obj) + '\n'); };
         return;
       }
       if (DETAIL_RE.test(u)) {
-        // 未登录时这里是 0 字节，res.json() 必失败，所以按文本收，解析交给父进程
+        // 被降级/未登录时这里是 0 字节，res.json() 必失败，所以按文本收
         res.text()
           .then((t) => resolveDetail({ text: t, url: u, status: res.status() }))
           .catch(() => {});
@@ -85,10 +128,9 @@ const out = (obj) => { process.stdout.write(JSON.stringify(obj) + '\n'); };
       new Promise((resolve) => setTimeout(() => resolve(null), TIMEOUT)),
     ]);
 
-    // 详情接口是懒加载的，不等满 TIMEOUT，最多再给 6 秒
     const detailHit = await Promise.race([
       detailPromise,
-      new Promise((resolve) => setTimeout(() => resolve(null), 6000)),
+      new Promise((resolve) => setTimeout(() => resolve(null), 3000)),
     ]);
 
     if (!hit || !hit.pack) {
@@ -107,15 +149,18 @@ const out = (obj) => { process.stdout.write(JSON.stringify(obj) + '\n'); };
       return;
     }
 
+    const detail = await grabDetailImages(page);
+
     out({
       ok: true,
       finalUrl: page.url(),
       loggedIn: hasState,
       pack: hit.pack,
       packUrl: hit.url,
-      detail: detailHit ? detailHit.text : null,
-      detailUrl: detailHit ? detailHit.url : null,
+      detailImages: detail.images,
+      detailBoxFound: detail.boxFound,
       detailStatus: detailHit ? detailHit.status : null,
+      detailLen: detailHit ? (detailHit.text || '').length : 0,
     });
   } catch (err) {
     out({ ok: false, error: err.message || String(err), loggedIn: hasState });

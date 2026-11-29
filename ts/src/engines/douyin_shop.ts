@@ -40,6 +40,11 @@ export interface ShopInfo {
   shopName: string;
   video: ShopVideo | null;
   images: string[];
+  /**
+   * 详情长图。**来自页面 DOM**（`.product-big-img-list img`），不是接口——
+   * `pack/detail` 恒返回空 body。拿不到就是空数组，不当错误。
+   */
+  detailImages: string[];
   sourceUrl: string;
 }
 
@@ -84,6 +89,30 @@ export async function resolveShopTarget(input: string): Promise<string | null> {
 /** 图片统一取最大尺寸：页面给的是 1080 缩略，换成 1440/q100 实测更大（45KB→121KB）。 */
 export function maxImageUrl(url: string): string {
   return String(url || '').replace(/~tplv-[^"']*$/, '~tplv-5mmsx3fupr-resize_q:1440:1440:q100.webp');
+}
+
+/**
+ * 从详情区 DOM 抓到的 img src 里挑出真正的详情长图。
+ *
+ * 实测详情区里约一半是 `_www750-19~` 这种**细长分隔条**（几百字节，高 19px），
+ * 真正的详情图是 `www750-1194` 这类竖图。宁可少抓，也不要塞一堆占位图给用户。
+ */
+export function pickDetailImages(urls: string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of urls) {
+    const url = String(raw || '').trim();
+    if (!url) continue;
+    // 分隔条/占位：原始尺寸高度只有个位数或两位数（`_www750-19`、`resize:750:19`）
+    if (/_www\d+-\d{1,2}~/.test(url)) continue;
+    if (/~tplv-[^~]*resize:\d+:\d{1,2}\./.test(url)) continue;
+    // 同一张图会在多个 CDN 域名下重复，按 material 文件名去重
+    const key = (/([a-z0-9_]+_m_[0-9a-f]+)/i.exec(url) || [])[1] || url;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(url);
+  }
+  return out;
 }
 
 /**
@@ -133,6 +162,8 @@ export function parseShopPack(pack: any, sourceUrl = ''): ShopInfo {
     shopName: String(h5.shop_info?.basic_info?.shop_name || '').trim(),
     video,
     images,
+    // 详情图不在 pack 里，由 fetchShopInfo 用 DOM 结果补
+    detailImages: [],
     sourceUrl,
   };
 }
@@ -142,6 +173,9 @@ interface CrawlResult {
   error?: string;
   finalUrl?: string;
   pack?: any;
+  /** 详情区 DOM 里抓到的 img src（未过滤，含分隔条） */
+  detailImages?: string[];
+  detailBoxFound?: boolean;
 }
 
 /** 起 node 子进程跑浏览器抓取。Bun 下 playwright 的 CDP 会超时，所以固定用 node。 */
@@ -202,8 +236,10 @@ export async function fetchShopInfo(input: string, timeoutMs = 45_000): Promise<
   }
   const res = await crawl(target, timeoutMs);
   const info = parseShopPack(res.pack, res.finalUrl || target);
+  // 详情长图来自 DOM（接口那条路恒空），由 crawl 一并带回来
+  info.detailImages = pickDetailImages(res.detailImages || []);
   if (!info.productId) info.productId = shopProductId(target);
-  if (!info.video && !info.images.length) {
+  if (!info.video && !info.images.length && !info.detailImages.length) {
     throw new VdlError('no_stream', '这个商品页没有可下载的视频或图片', '确认商品是否已下架');
   }
   return info;
@@ -230,7 +266,17 @@ export function shopFormats(info: ShopInfo): Format[] {
       label: `商品图 ${info.images.length} 张`,
       ext: 'webp',
       bytes: null,
-      recommended: !info.video,
+      recommended: !info.video && !info.detailImages.length,
+    }));
+  }
+  if (info.detailImages.length) {
+    out.push(format({
+      id: 'shop-detail',
+      label: `详情长图 ${info.detailImages.length} 张`,
+      ext: 'jpg',
+      bytes: null,
+      // 详情图是补充素材，不抢「推荐」
+      recommended: false,
     }));
   }
   return out;
@@ -316,6 +362,30 @@ async function downloadImages(urls: string[], dir: string): Promise<number> {
   return total;
 }
 
+/**
+ * 详情长图下载：**不改 URL**。
+ * 主图那套 `maxImageUrl` 会把后缀换成 `resize_q:1440:1440:q100.webp`，
+ * 而详情图的 `resize:750:1194` 本身就是原尺寸，替换反而取不到。
+ */
+async function downloadDetailImages(urls: string[], dir: string): Promise<number> {
+  mkdirSync(dir, { recursive: true });
+  let total = 0;
+  for (let i = 0; i < urls.length; i += 1) {
+    throwIfCancelled();
+    const res = await fetch(urls[i], { headers: { 'User-Agent': UA, Referer: REFERER } });
+    if (!res.ok) {
+      throw new VdlError(`http_${res.status}`, `第 ${i + 1} 张详情图下载失败 HTTP ${res.status}`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    const ext = extFromType(res.headers.get('content-type') || '', 'jpg');
+    const file = join(dir, `${String(i + 1).padStart(2, '0')}.${ext}`);
+    writeFileSync(file, buf);
+    total += buf.length;
+    report(i + 1, urls.length);
+  }
+  return total;
+}
+
 export interface ShopGetResult {
   path: string;
   bytes: number;
@@ -336,10 +406,12 @@ export async function getShopImpl(
   const dir = join(outDir, safeName(info.title, 60, '抖音商品'));
   mkdirSync(dir, { recursive: true });
 
-  const wantVideo = formatId !== 'shop-images' && !!info.video;
-  const wantImages = formatId !== 'shop-video' && info.images.length > 0;
-  if (!wantVideo && !wantImages) {
-    throw new VdlError('bad_input', '这个商品没有该类型的素材（可选 shop-video / shop-images）');
+  // 三档互斥：不指定 format 时全下；指定哪档就只下哪档
+  const wantVideo = (!formatId || formatId === 'shop-video') && !!info.video;
+  const wantImages = (!formatId || formatId === 'shop-images') && info.images.length > 0;
+  const wantDetail = (!formatId || formatId === 'shop-detail') && info.detailImages.length > 0;
+  if (!wantVideo && !wantImages && !wantDetail) {
+    throw new VdlError('bad_input', '这个商品没有该类型的素材（可选 shop-video / shop-images / shop-detail）');
   }
 
   const warnings: string[] = [];
@@ -366,13 +438,28 @@ export async function getShopImpl(
     if (!already) {
       skipped = false;
       const imageBytes = await downloadImages(info.images, imgDir);
-      if (!wantVideo) { path = imgDir; bytes = imageBytes; }
-    } else if (!wantVideo) {
+      // path 只指向一个入口：优先级 video > images > detail
+      if (!wantVideo && !wantDetail) { path = imgDir; bytes = imageBytes; }
+    } else if (!wantVideo && !wantDetail) {
       // 只下图且已下过：把已有文件的大小算进去，别报 0
       path = imgDir;
       bytes = readdirSync(imgDir).reduce((sum, f) => sum + statSync(join(imgDir, f)).size, 0);
     }
     warnings.push(`商品图 ${info.images.length} 张：${imgDir}`);
+  }
+
+  if (wantDetail) {
+    const detailDir = join(dir, 'detail');
+    const already = existsSync(detailDir) && readdirSync(detailDir).length > 0;
+    if (!already) {
+      skipped = false;
+      const detailBytes = await downloadDetailImages(info.detailImages, detailDir);
+      if (!wantVideo && !wantImages) { path = detailDir; bytes = detailBytes; }
+    } else if (!wantVideo && !wantImages) {
+      path = detailDir;
+      bytes = readdirSync(detailDir).reduce((sum, f) => sum + statSync(join(detailDir, f)).size, 0);
+    }
+    warnings.push(`详情长图 ${info.detailImages.length} 张：${detailDir}`);
   }
 
   return { path, bytes, skipped, warnings };
