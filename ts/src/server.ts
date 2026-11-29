@@ -1045,11 +1045,52 @@ if (LAN) {
 }
 console.log(`  输出: ${OUT}`);
 
-/** 打开默认浏览器。失败不致命——地址已经打印在上面，复制粘贴照样能用。 */
+/**
+ * 找系统 Edge；找不到返回 undefined（回退系统默认浏览器）。
+ *
+ * 2026-11-29：默认浏览器常常是 Firefox，而界面（Vue 3 + 一堆 fetch 流）只在 Chromium
+ * 内核上验证过，所以开着 Firefox 时行为会莫名其妙。默认改成 Edge。
+ */
+function findEdge(): string | undefined {
+  const roots = [process.env['ProgramFiles(x86)'], process.env.ProgramFiles].filter(Boolean) as string[];
+  for (const root of roots) {
+    const exe = join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe');
+    if (existsSync(exe)) return exe;
+  }
+  return undefined;
+}
+
+/**
+ * 打开界面。**默认用 Edge**，不再走系统默认浏览器。
+ *
+ * 用环境变量 `VDL_BROWSER` 可以改：
+ *   - `default`        回退系统默认浏览器（Firefox 等）
+ *   - 一个可执行文件路径（如 Chrome 的 `chrome.exe`）
+ *
+ * 用 `spawn(exe, [url])` 而不是 `start msedge`：不经过 cmd 的引号解析，
+ * 而且 Edge 已开着时会在现有实例里开新标签（Chromium 单例机制）。
+ * 打开失败不致命——地址已经打印在控制台，复制粘贴照样能用。
+ */
 function openBrowser(url: string) {
-  const [cmd, args]: [string, string[]] = process.platform === 'win32'
-    ? ['cmd.exe', ['/c', 'start', '', url]]
-    : process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]];
+  const pref = (process.env.VDL_BROWSER || '').trim();
+  if (process.platform === 'win32') {
+    const exe = pref === 'default' ? '' : (pref || findEdge() || '');
+    if (exe && existsSync(exe)) {
+      try {
+        spawn(exe, [url], { detached: true, stdio: 'ignore' }).unref();
+        return;
+      } catch {
+        // 落到系统默认浏览器
+      }
+    }
+    try {
+      spawn('cmd.exe', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' }).unref();
+    } catch {
+      // 忽略
+    }
+    return;
+  }
+  const [cmd, args]: [string, string[]] = process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]];
   try {
     spawn(cmd, args, { detached: true, stdio: 'ignore' }).unref();
   } catch {
