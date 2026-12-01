@@ -235,8 +235,12 @@ ffmpeg 已改异步可取消。**限速仍是「每条流」**，总带宽 ≈ �
   legacy 包（`legacy/python/tools/build_skill.py`）保持原样，只作历史参考。
 - **商城抓取固定走 node 子进程。** `douyin_shop.ts` 用 `spawn('node', shop/crawl.cjs)`，
   不要在 Bun 里直接 import playwright——`connectOverCDP` 在 Bun 下会 30s 超时（`auth.ts` 早就记过这条）。
-  另外**详情页长图不做**：H5 无详情区、`product/detail` 回 `10002 用户未登录`、扫码登录触发风控，
-  三条路都实测堵死；别反复试登录，会被风控。
+  **详情长图已从 DOM 拿到（2026-12-01 更正，旧结论「详情页长图不做」作废）**：`pack/detail`
+  恒回 200 + 空 body、`product/detail?id=` 回 `10002 用户未登录`，但页面 DOM
+  `.product-big-img-list img` 里有真图，先滚到详情容器触发懒加载再收 `img.currentSrc`。
+  抓取浏览器**必须带 `--disable-blink-features=AutomationControlled`**，否则抖音只渲染骨架
+  （容器在、图 0 张）；收来的 URL 约一半是 `_www750-19` 分隔条，用 `pickDetailImages()` 过滤。
+  详情图**不依赖登录态**，别为了让它出现去反复扫码登录——登录会触发风控。
 - **MCP 的 stdout 只许写协议。** `ts/src/mcp.ts` 里任何日志必须走 stderr；stdio 传输是
   **行分隔 JSON-RPC**，写错一行整条连接就废。工具级失败放 `result.isError`，
   不要用 JSON-RPC error（宿主会当成协议故障）。

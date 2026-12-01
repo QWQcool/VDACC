@@ -68,6 +68,12 @@ export interface Media {
   parts: Part[];
   /** 简介/描述。只用于界面展示，不参与命名，也不保证所有平台都有。 */
   desc?: string;
+  /**
+   * 抖音商城的商品主图与详情长图 CDN 地址，只给界面预览用（缩略图/点开看原图），
+   * 不参与落盘命名。其它平台没有这两组，缺省即空数组——别让壳层自己拼这个字段。
+   */
+  images?: string[];
+  detailImages?: string[];
 }
 
 export interface Format {

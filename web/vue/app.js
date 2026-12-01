@@ -158,6 +158,49 @@ createApp({
     const chosenFormat = computed(() => (result.value?.formats || [])
       .find((f) => f.id === (selected.value[0] || '')));
 
+    // ── 抖音商城：图片素材（画廊 + 下载口径）──
+    // 商城给的是「一批图片」，不是一个视频的多个画质档。以前这两档混在「画质」里
+    // 显示成「商品图 5 张 —」，默认还只勾第一档：既看不到图，详情长图也不会被下。
+    const isShop = computed(() => result.value?.platform === 'douyin-shop');
+    const shopGroups = computed(() => {
+      if (!isShop.value || !result.value?.media) return [];
+      const m = result.value.media;
+      return [
+        { id: 'shop-images', label: t('shopImages'), urls: m.images || [] },
+        { id: 'shop-detail', label: t('shopDetail'), urls: m.detailImages || [] },
+      ].filter((g) => g.urls.length);
+    });
+    const shopImageCount = computed(() =>
+      shopGroups.value.reduce((n, g) => n + g.urls.length, 0));
+    // 图片档位由画廊自己的 chip 勾选，画质行只留视频等其它素材，避免两处重复开关
+    const qualityFormats = computed(() => {
+      const all = result.value?.formats || [];
+      if (!isShop.value) return all;
+      const inGallery = new Set(shopGroups.value.map((g) => g.id));
+      return all.filter((f) => !inGallery.has(f.id));
+    });
+    // 图片没有 bytes，显示格式后缀比一个「—」有用
+    const formatSub = (f) => (isShop.value && !f.bytes ? f.ext.toUpperCase() : size(f.bytes));
+    const shopAllSelected = computed(() => {
+      if (!isShop.value || !result.value) return false;
+      const ids = result.value.formats.filter((f) => f.available).map((f) => f.id);
+      return ids.length > 0 && ids.every((id) => selected.value.includes(id));
+    });
+    const downloadButtonText = computed(() => {
+      if (isBatch.value) return `${t('download')} (${checkedParts.value.length})`;
+      if (isShop.value && shopAllSelected.value) {
+        return `${t('downloadAllImages')} (${shopImageCount.value})`;
+      }
+      return `${t('download')} (${selected.value.length})`;
+    });
+    /**
+     * 全选时只提交一个「不指定档位」的任务：`getShop` 没给 formatId 会一次抓完
+     * 视频 + 主图 + 详情图。若把每档各提交一个任务，就要起两次 Edge 抓同一个页面。
+     */
+    function shopFormatIds() {
+      return shopAllSelected.value ? [''] : [...selected.value];
+    }
+
     // ── 收藏夹 / 合集：列表入口，逐条勾选后下载 ──
     const collection = ref(null);
     const collectionChecked = ref([]);
@@ -360,6 +403,11 @@ createApp({
       if (!selected.value.length) {
         selected.value = data.formats.filter((f) => f.available).slice(0, 1).map((f) => f.id);
       }
+      // 商城是一批素材而不是「多选一画质」：默认全选，否则用户只会拿到主图，
+      // 详情长图要自己发现并手动勾上（旧界面的主要抱怨）。
+      if (data.platform === 'douyin-shop') {
+        selected.value = data.formats.filter((f) => f.available).map((f) => f.id);
+      }
       checkedParts.value = data.media.parts.length > 1
         ? (data.media.parts.length <= 20 ? data.media.parts.map((p) => p.index) : [])
         : [];
@@ -452,7 +500,11 @@ createApp({
             formatIds: [...selected.value], name: part.title, ...optOf(part.index),
           });
         } else {
-          requests.push({ url: result.value.media.source_url || url.value, formatIds: [...selected.value], ...sidecars });
+          requests.push({
+            url: result.value.media.source_url || url.value,
+            formatIds: isShop.value ? shopFormatIds() : [...selected.value],
+            ...sidecars,
+          });
         }
       }
       if (!requests.length) return;
@@ -1173,6 +1225,7 @@ createApp({
       loadingMore, loadMoreTracks,
       toggleLang, toggleTheme, toggleFormat, persistSidecars, probe, probePart, download, downloadAudioOnly,
       downloadLyricsOnly,
+      isShop, shopGroups, shopImageCount, qualityFormats, shopAllSelected, downloadButtonText, formatSub,
       audioFormat, cancel, retry,
       openSettings, saveSettings, installComponent, previewSelected, previewJob, closePreview,
       analysis, analysisBusy, analysisName, analyzable, analyzeJob, closeAnalysis,

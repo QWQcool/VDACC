@@ -9,7 +9,7 @@ import { describe, expect, test } from 'bun:test';
 
 import { platformOf } from '../src/core/platform';
 import {
-  isShopUrl, maxImageUrl, parseShopPack, pickDetailImages, resolveShopTarget, shopFormats, shopProductId,
+  isShopUrl, maxImageUrl, parseShopPack, pickDetailImages, resolveShopTarget, shopFormats, shopMedia, shopProductId,
 } from '../src/engines/douyin_shop';
 
 /** 真实结构（2026-11-25 抓自 `_LVqIgXK4U0`）：video 组 + image 组，图片跨 CDN 重复出现。 */
@@ -179,5 +179,29 @@ describe('pickDetailImages（详情长图去噪）', () => {
     expect(detail).toBeDefined();
     expect(detail!.label).toContain('2 张');
     expect(detail!.recommended).toBe(false);
+  });
+});
+
+/** 界面画廊靠这两组 URL 渲染缩略图：丢了字段，前端就只剩「N 张」的文字 chip。 */
+describe('shopMedia（对外 Media 带出图片列表）', () => {
+  test('主图与详情图原样透出，封面优先视频封面', () => {
+    const info = parseShopPack(packWithVideo, shopUrl);
+    info.detailImages = ['https://x/detail-1.jpeg', 'https://x/detail-2.jpeg'];
+    const media = shopMedia(info);
+    expect(media.platform).toBe('douyin-shop');
+    expect(media.parts).toEqual([]);
+    expect(media.images).toEqual(info.images);
+    expect(media.detailImages).toEqual(info.detailImages);
+    expect(media.thumbnail).toContain('ecom-shop-material');
+  });
+
+  test('没有视频也没有主图时，封面退回第一张详情图', () => {
+    const media = shopMedia({
+      productId: '1', title: 't', shopName: '', video: null,
+      images: [], detailImages: ['https://x/detail-1.jpeg'], sourceUrl: shopUrl,
+    });
+    expect(media.images).toEqual([]);
+    expect(media.detailImages).toHaveLength(1);
+    expect(media.thumbnail).toBe('https://x/detail-1.jpeg');
   });
 });

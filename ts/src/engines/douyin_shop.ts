@@ -19,7 +19,7 @@ import { scopedOperation } from '../core/operation';
 import { UA } from '../core/http';
 import { safeName } from '../core/naming';
 import { report } from '../core/progress';
-import { format, type Format, type ProbeResult } from '../core/types';
+import { format, type Format, type Media, type ProbeResult } from '../core/types';
 
 const SHOP_HOST = /(^|\.)haohuo\.jinritemai\.com$/i;
 const SHORT_HOST = /(^|\.)v\.douyin\.com$/i;
@@ -168,6 +168,29 @@ export function parseShopPack(pack: any, sourceUrl = ''): ShopInfo {
   };
 }
 
+/**
+ * 把商品素材整理成对外 `Media`（纯函数，用例直接喂 fixture）。
+ *
+ * `images / detailImages` 只给界面画廊做缩略图：以前界面只看得到两个写着张数的
+ * 「画质」chip，用户既看不到图，也不知道详情长图能下。字段统一在这里加，
+ * 壳层（CLI / server / MCP）原样透传，不许自己拼字段名。
+ */
+export function shopMedia(info: ShopInfo): Media {
+  return {
+    id: info.productId || 'shop',
+    title: info.title,
+    author: info.shopName,
+    duration_ms: null,
+    // 没视频封面时退回主图，连主图都没有再退回详情图，别留个空封面
+    thumbnail: info.video?.cover || info.images[0] || info.detailImages[0] || '',
+    source_url: info.sourceUrl,
+    platform: 'douyin-shop',
+    parts: [],
+    images: info.images,
+    detailImages: info.detailImages,
+  };
+}
+
 interface CrawlResult {
   ok: boolean;
   error?: string;
@@ -290,17 +313,8 @@ async function probeShopImpl(input: string): Promise<ProbeResult> {
   }
   return {
     schema: 2, ok: true, platform: 'douyin-shop', engine: 'douyin-shop',
-    media: {
-      id: info.productId || 'shop',
-      title: info.title,
-      // 店铺名在 pack 的 shop_info 里；拿不到就空着，别编
-      author: info.shopName,
-      duration_ms: null,
-      thumbnail: info.video?.cover || info.images[0] || '',
-      source_url: info.sourceUrl,
-      platform: 'douyin-shop',
-      parts: [],
-    },
+    // 店铺名在 pack 的 shop_info 里；拿不到就空着，别编
+    media: shopMedia(info),
     formats: shopFormats(info),
     warnings,
     error: null,

@@ -291,27 +291,53 @@
 
               <div class="divider"></div>
 
-              <!-- 画质 -->
-              <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap">
-                <span class="section-label">{{ t('quality') }}</span>
+              <!-- 画质 / 其它素材；商城的图片档位移到下面画廊，避免两处重复开关 -->
+              <div v-if="qualityFormats.length" style="display:flex;align-items:center;gap:16px;flex-wrap:wrap">
+                <span class="section-label">{{ isShop ? t('assets') : t('quality') }}</span>
                 <div class="quality-tray">
-                  <button v-for="f in result.formats" :key="f.id"
+                  <button v-for="f in qualityFormats" :key="f.id"
                           :data-format-id="f.id" :aria-pressed="selected.includes(f.id)" :disabled="!f.available"
                           :title="f.reason || ''"
                           :class="['q', { on: selected.includes(f.id) }]"
                           @click="toggleFormat(f.id)">
                     <b>{{ f.label }}</b>
-                    <span>{{ size(f.bytes) }}</span>
+                    <span>{{ formatSub(f) }}</span>
                   </button>
                 </div>
+                <!-- 图片商品没有视频轨，这个「预览」点了也只会失败 -->
                 <button class="btn ghost sm" style="margin-left:auto" :disabled="!selected.length"
-                        @click="previewSelected">{{ t('preview') }}</button>
+                        v-if="!isShop" @click="previewSelected">{{ t('preview') }}</button>
+              </div>
+
+              <!-- 抖音商城：缩略图直接摆出来；每组一个开关决定下不下，点图看原图 -->
+              <div class="shop-gallery" v-if="isShop && shopGroups.length">
+                <div class="shop-gallery-head">
+                  <span class="section-label">{{ t('gallery') }}</span>
+                  <span class="help">{{ t('galleryHint') }}</span>
+                </div>
+                <div class="shop-group" v-for="g in shopGroups" :key="g.id">
+                  <div class="shop-group-head">
+                    <button type="button" class="chip shop-group-toggle" :class="{ on: selected.includes(g.id) }"
+                            :aria-pressed="selected.includes(g.id)" @click="toggleFormat(g.id)">
+                      {{ selected.includes(g.id) ? '✓' : '○' }} {{ g.label }} · {{ g.urls.length }}
+                    </button>
+                  </div>
+                  <div class="shop-grid">
+                    <a v-for="(u, i) in g.urls" :key="g.id + '-' + i" class="shop-thumb"
+                       :href="u" target="_blank" rel="noreferrer noopener" :title="`${g.label} ${i + 1}`">
+                      <!-- 图床按 Referer 防盗链，本机页面带 referer 会 403 -->
+                      <img :src="u" :alt="`${g.label} ${i + 1}`" loading="lazy"
+                           referrerpolicy="no-referrer" @error="$event.target.style.visibility='hidden'">
+                      <span class="shop-idx">{{ i + 1 }}</span>
+                    </a>
+                  </div>
+                </div>
               </div>
 
               <div class="divider"></div>
 
-              <!-- 附属开关 -->
-              <div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap">
+              <!-- 附属开关（商城没有字幕/弹幕/封面这些产物，整行不显示） -->
+              <div v-if="!isShop" style="display:flex;align-items:center;gap:18px;flex-wrap:wrap">
                 <span class="section-label">{{ t('sidecars') }}</span>
                 <label class="switch" v-if="result.media.thumbnail && ['douyin', 'bilibili'].includes(result.platform)">
                   <input type="checkbox" v-model="withCover">
@@ -354,7 +380,7 @@
                 <button class="btn primary" data-testid="download"
                         :disabled="!selected.length || busy || submitting || (isBatch && !checkedParts.length)"
                         @click="download">
-                  {{ t('download') }} ({{ isBatch ? checkedParts.length : selected.length }})
+                  {{ downloadButtonText }}
                 </button>
               </div>
             </section>
