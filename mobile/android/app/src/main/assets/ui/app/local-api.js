@@ -72,7 +72,7 @@
     }
   }
 
-  const sidecarFields = ['srtStatus', 'srtCid', 'srt', 'srtCount', 'srtLang', 'srtReason', 'danmakuCount',
+  const sidecarFields = ['srtStatus', 'srtCid', 'srt', 'srtCount', 'srtLang', 'srtReason', 'subtitles', 'danmakuCount',
     'chapterStatus', 'chapterCount', 'chapterReason'];
 
   function upsert(job) {
@@ -117,7 +117,10 @@
           // 取消可能发生在 onReady 之前：补一次
           if (job.cancelRequested) engine().cancelTransfer(transferId).catch(() => undefined);
         },
-      }, { subs: job.subs, subLang: job.subLang, chapters: job.chapters, danmaku: job.danmaku, cover: job.cover });
+      }, {
+        subs: job.subs, subLang: job.subLang, subLangs: job.subLangs, subFormats: job.subFormats,
+        chapters: job.chapters, danmaku: job.danmaku, cover: job.cover,
+      });
       job.status = 'done';
       job.percent = 100;
       job.path = result.path;
@@ -274,7 +277,7 @@
           ...(nameText ? { name: nameText } : {}),
           // 附属产物开关与桌面 /api/jobs 同名字段；端上目前只有 B站 认它们
           subs: !!body.subs, danmaku: !!body.danmaku, cover: !!body.cover,
-          subLang: body.subLang, chapters: body.chapters === true,
+          subLang: body.subLang, subLangs: body.subLangs, subFormats: body.subFormats, chapters: body.chapters === true,
           status: 'queued', percent: 0, bytes: 0, total: 0, createdAt: Date.now(),
         };
         jobs.unshift(job);

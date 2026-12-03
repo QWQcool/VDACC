@@ -8,8 +8,8 @@
 import { describe, expect, test } from 'bun:test';
 
 import {
-  SERVER_NAME, TOOLS, ensureBackend, handleLine, handleRpc, httpCaller, makeWaiter,
-  silenceStdout, summarizeAlbum, summarizeJob, summarizeProbe, type RpcDeps,
+  SERVER_NAME, TOOLS, ensureBackend, handleLine, handleRpc, httpCaller, makeBatchWaiter, makeWaiter,
+  silenceStdout, summarizeAlbum, summarizeBatch, summarizeJob, summarizeProbe, type RpcDeps,
 } from '../src/mcp';
 
 const okCall = (data: any) => async () => ({ status: 200, data });
@@ -31,13 +31,16 @@ describe('MCP 协议帧', () => {
   test('tools/list 给出工具清单与必填入参', () => {
     return handleRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { call: okCall({}) }).then((res) => {
       const names = res.result.tools.map((t: any) => t.name);
-      expect(names).toEqual(['search', 'probe', 'get', 'album', 'jobs']);
+      expect(names).toEqual(['search', 'probe', 'get', 'album', 'jobs', 'batch', 'read']);
       for (const tool of res.result.tools) {
         expect(tool.description.length).toBeGreaterThan(10);
         expect(tool.inputSchema.type).toBe('object');
       }
       const probe = res.result.tools.find((t: any) => t.name === 'probe');
       expect(probe.inputSchema.required).toEqual(['url']);
+      const get = res.result.tools.find((t: any) => t.name === 'get');
+      expect(get.inputSchema.properties.sub_langs).toBeDefined();
+      expect(get.inputSchema.properties.sub_formats).toBeDefined();
     });
   });
 
@@ -85,6 +88,57 @@ describe('工具映射', () => {
       return { status: 202, data: { ok: true, job: { id: 'ab', status: 'queued' } } };
     } });
     expect(JSON.parse(get.result.content[0].text).job_id).toBe('ab');
+  });
+
+  test('get 透传多语言与多格式字幕参数，拒绝非 B 站或非法格式，jobs 摘要保留逐轨状态', async () => {
+    const url = 'https://www.bilibili.com/video/BV15E411p7Da/?p=1';
+    const multi = await handleRpc({
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'get', arguments: { url, format_id: 'subtitle', sub_langs: ['zh-CN', 'en-US'], sub_formats: ['srt', 'txt', 'json'] } },
+    }, { call: async (path, init) => {
+      expect(path).toBe('/api/jobs');
+      expect(init?.body).toMatchObject({
+        url, formatIds: ['subtitle'], subs: true, subLangs: ['zh-CN', 'en-US'], subFormats: ['srt', 'txt', 'json'],
+      });
+      return { status: 202, data: { ok: true, job: { id: 'cd', status: 'queued' } } };
+    } });
+    expect(JSON.parse(multi.result.content[0].text).job_id).toBe('cd');
+
+    const single = await handleRpc({
+      jsonrpc: '2.0', id: 2, method: 'tools/call',
+      params: { name: 'get', arguments: { url, format_id: 'subtitle', sub_langs: ['zh-CN'], sub_formats: ['srt'] } },
+    }, { call: async (_path, init) => {
+      expect((init?.body as any).subLang).toBe('zh-CN');
+      expect((init?.body as any).subLangs).toBeUndefined();
+      expect((init?.body as any).subFormats).toBeUndefined();
+      return { status: 202, data: { ok: true, job: { id: 'ef', status: 'queued' } } };
+    } });
+    expect(JSON.parse(single.result.content[0].text).job_id).toBe('ef');
+
+    const nonBili = await handleRpc({
+      jsonrpc: '2.0', id: 3, method: 'tools/call',
+      params: { name: 'get', arguments: { url: 'https://www.douyin.com/video/123456789012345', sub_langs: ['zh-CN'] } },
+    }, { call: okCall({}) });
+    expect(nonBili.result.isError).toBe(true);
+    expect(nonBili.result.content[0].text).toContain('bad_input');
+
+    const badFmt = await handleRpc({
+      jsonrpc: '2.0', id: 4, method: 'tools/call',
+      params: { name: 'get', arguments: { url, format_id: 'subtitle', sub_formats: ['vtt'] } },
+    }, { call: okCall({}) });
+    expect(badFmt.result.isError).toBe(true);
+
+    const job = {
+      id: 'ab', status: 'done', formatId: 'subtitle', subLangs: ['zh-CN', 'en-US'], subFormats: ['srt', 'json'],
+      subtitles: [{ cid: 111, lang: 'zh-CN', format: 'srt', status: 'saved', path: 'a.srt', count: 1, reason: null }],
+    };
+    const jobRes = await handleRpc(
+      { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'jobs', arguments: { id: 'ab' } } },
+      { call: okCall({ ok: true, job }) },
+    );
+    expect(JSON.parse(jobRes.result.content[0].text)).toMatchObject({
+      subLangs: ['zh-CN', 'en-US'], subFormats: ['srt', 'json'], subtitles: job.subtitles,
+    });
   });
 
   test('probe 只留有用字段（整份结果几 KB，塞进上下文就浪费）', async () => {
@@ -451,5 +505,123 @@ describe('HTTP 客户端与后端复用', () => {
     });
     const partial = await timeout('k', 0);
     expect(partial.status).toBe('running');   // 不假装完成
+
+    let bPolled = 0;
+    const bDone = makeBatchWaiter({
+      call: async (path) => {
+        expect(path).toBe('/api/batches/b_1?limit=2');
+        bPolled += 1;
+        return { status: 200, data: { ok: true, batch: { id: 'b_1', status: bPolled >= 2 ? 'done' : 'running' } } };
+      },
+    });
+    expect((await bDone('b_1', 5000, '?limit=2')).status).toBe('done');
+  });
+
+  test('MCP batch 工具支持 preview/submit/list/get/cancel/retry 与错误隔离', async () => {
+    const call = async (path: string, init?: { method?: string; body?: unknown }) => {
+      if (path === '/api/batches/preview') {
+        expect(init?.body).toMatchObject({ url: 'https://www.bilibili.com/video/BV1x', partRange: '1-3', offset: 0, limit: 20 });
+        return { status: 200, data: { ok: true, kind: 'parts', total: 45, selectedTotal: 3, items: [] } };
+      }
+      if (path === '/api/batches' && init?.method === 'POST') {
+        expect(init.body).toMatchObject({ formatId: 'subtitle', subLangs: ['zh-CN', 'en-US'], subFormats: ['srt', 'json'], windowSize: 4 });
+        return { status: 202, data: { ok: true, batch: { id: 'b_abcd1234', status: 'running', counts: { total: 3, pending: 3, running: 0, done: 0, failed: 0, cancelled: 0 } } } };
+      }
+      if (path === '/api/batches') {
+        return { status: 200, data: { ok: true, batches: [{ id: 'b_abcd1234', status: 'done', title: 'T', counts: { total: 3, done: 3 } }] } };
+      }
+      if (path.startsWith('/api/batches/b_abcd1234?')) {
+        expect(path).toBe('/api/batches/b_abcd1234?offset=1&limit=1&status=failed');
+        return { status: 200, data: { ok: true, batch: { id: 'b_abcd1234', status: 'partial', itemsTotal: 1, offset: 1, limit: 1, hasMore: false, nextOffset: null, items: [{ index: 2, name: 'P2', url: 'u', status: 'failed' }] } } };
+      }
+      if (path === '/api/batches/b_abcd1234/cancel') {
+        return { status: 200, data: { ok: true, batch: { id: 'b_abcd1234', status: 'cancelled' } } };
+      }
+      if (path === '/api/batches/b_abcd1234/retry') {
+        expect(init?.body).toEqual({ mode: 'missing' });
+        return { status: 202, data: { ok: true, retried: 1, batch: { id: 'b_abcd1234', status: 'running' } } };
+      }
+      throw new Error(`unexpected path ${path}`);
+    };
+
+    const previewRes = await handleRpc({
+      jsonrpc: '2.0', id: 10, method: 'tools/call',
+      params: { name: 'batch', arguments: { action: 'preview', url: 'https://www.bilibili.com/video/BV1x', part_range: '1-3', offset: 0, limit: 20 } },
+    }, { call });
+    expect(previewRes.result.isError).toBeUndefined();
+    expect(JSON.parse(previewRes.result.content[0].text).total).toBe(45);
+
+    const submitWait = await handleRpc({
+      jsonrpc: '2.0', id: 11, method: 'tools/call',
+      params: {
+        name: 'batch',
+        arguments: {
+          action: 'submit', url: 'https://www.bilibili.com/video/BV1x', part_range: '1-3',
+          format_id: 'subtitle', sub_langs: ['zh-CN', 'en-US'], sub_formats: ['srt', 'json'], window_size: 4, wait_ms: 1000,
+        },
+      },
+    }, { call, waitForBatch: async () => ({ id: 'b_abcd1234', status: 'done', title: 'T', counts: { total: 3, done: 3 }, items: [] }) });
+    expect(submitWait.result.isError).toBeUndefined();
+    expect(JSON.parse(submitWait.result.content[0].text)).toMatchObject({ batch_id: 'b_abcd1234', status: 'done' });
+
+    const submitFail = await handleRpc({
+      jsonrpc: '2.0', id: 12, method: 'tools/call',
+      params: { name: 'batch', arguments: { action: 'submit', urls: ['https://a.com/1'], wait_ms: 1000 } },
+    }, { call, waitForBatch: async () => ({ id: 'b_abcd1234', status: 'failed', counts: { total: 1, failed: 1 }, items: [] }) });
+    expect(submitFail.result.isError).toBe(true);
+
+    const listRes = await handleRpc({ jsonrpc: '2.0', id: 13, method: 'tools/call', params: { name: 'batch', arguments: {} } }, { call });
+    expect(JSON.parse(listRes.result.content[0].text)).toMatchObject({ count: 1, recent: [{ batch_id: 'b_abcd1234' }] });
+
+    const getRes = await handleRpc({
+      jsonrpc: '2.0', id: 14, method: 'tools/call',
+      params: { name: 'batch', arguments: { action: 'get', id: 'b_abcd1234', offset: 1, limit: 1, status: 'failed' } },
+    }, { call });
+    expect(JSON.parse(getRes.result.content[0].text).items[0].index).toBe(2);
+
+    const cancelRes = await handleRpc({ jsonrpc: '2.0', id: 15, method: 'tools/call', params: { name: 'batch', arguments: { action: 'cancel', id: 'b_abcd1234' } } }, { call });
+    expect(JSON.parse(cancelRes.result.content[0].text).status).toBe('cancelled');
+
+    const retryRes = await handleRpc({ jsonrpc: '2.0', id: 16, method: 'tools/call', params: { name: 'batch', arguments: { action: 'retry', id: 'b_abcd1234', mode: 'missing' } } }, { call });
+    expect(JSON.parse(retryRes.result.content[0].text)).toMatchObject({ batch_id: 'b_abcd1234', retried: 1 });
+
+    const badId = await handleRpc({ jsonrpc: '2.0', id: 17, method: 'tools/call', params: { name: 'batch', arguments: { action: 'get', id: 'bad' } } }, { call });
+    expect(badId.result.isError).toBe(true);
+    expect(summarizeBatch(null)).toBeNull();
+  });
+
+  test('MCP read 工具拒绝直接路径并透传歧义列表与分页正文', async () => {
+    const blocked = await handleRpc({
+      jsonrpc: '2.0', id: 20, method: 'tools/call',
+      params: { name: 'read', arguments: { path: 'C:\\Windows\\win.ini' } },
+    }, { call: async () => { throw new Error('should not call'); } });
+    expect(blocked.result.isError).toBe(true);
+    expect(JSON.parse(blocked.result.content[0].text).error.code).toBe('bad_input');
+
+    const ambig = await handleRpc({
+      jsonrpc: '2.0', id: 21, method: 'tools/call',
+      params: { name: 'read', arguments: { batch_id: 'b_11', item_index: 1 } },
+    }, {
+      call: async (path, init) => {
+        expect(path).toBe('/api/artifacts/read');
+        expect(init?.body).toEqual({ batchId: 'b_11', itemIndex: 1 });
+        return { status: 409, data: { ok: false, error: { code: 'ambiguous_artifact', message: '多个' }, available: [{ artifactIndex: 0 }] } };
+      },
+    });
+    expect(ambig.result.isError).toBe(true);
+    expect(JSON.parse(ambig.result.content[0].text)).toMatchObject({ error: { code: 'ambiguous_artifact' }, available: [{ artifactIndex: 0 }] });
+
+    const okRead = await handleRpc({
+      jsonrpc: '2.0', id: 22, method: 'tools/call',
+      params: { name: 'read', arguments: { source_id: 'BV1x', cid: 111, language: 'zh-CN', subtitle_format: 'json', cursor: 0, limit: 5 } },
+    }, {
+      call: async (path, init) => {
+        expect(path).toBe('/api/artifacts/read');
+        expect(init?.body).toEqual({ sourceId: 'BV1x', cid: 111, language: 'zh-CN', subtitleFormat: 'json', cursor: 0, limit: 5 });
+        return { status: 200, data: { ok: true, mode: 'cues', total: 74, count: 5, cues: [] } };
+      },
+    });
+    expect(okRead.result.isError).toBeUndefined();
+    expect(JSON.parse(okRead.result.content[0].text)).toMatchObject({ ok: true, mode: 'cues', total: 74 });
   });
 });

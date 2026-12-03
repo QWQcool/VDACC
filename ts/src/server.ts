@@ -7,7 +7,7 @@ import { dirname, join, normalize, resolve } from 'node:path';
 import { claimStore, jobStorePath, waitForBackend } from './core/backend';
 import { bundledPage } from './web_assets';
 import { planAlbum } from './core/album';
-import { requireBili, subtitleLanguage } from './core/bili_options';
+import { normalizeSubtitleOptions, requireBili, wantsSubtitles } from './core/bili_options';
 import { DownloadCancelled } from './core/cancel';
 import { loadConfig, saveConfig } from './core/config';
 import { fail, VdlError } from './core/errors';
@@ -43,8 +43,13 @@ import { QR_SITES, logoutSite as qrLogout, qrGenerate, qrPoll, type QrSite } fro
 import { renewStatus } from './auth_renew';
 import { fetchCollection, parseCollectionTarget } from './engines/bilibili_collection';
 import { componentPath, genericInstalled, getGeneric, probeGeneric } from './engines/generic';
-import { MUSIC_SITES, shopImageFields, type DownloadOptions, type Job, type ProbeResult } from './core/types';
+import { MUSIC_SITES, shopImageFields, type Batch, type BatchRetryMode, type DownloadOptions, type Job, type ProbeResult } from './core/types';
 import { buildArtifacts, refreshArtifacts } from './core/artifacts';
+import { listArchivedArtifacts, recordArtifacts } from './core/archive';
+import { createBatchManager, sliceBatch, summarizeBatch } from './core/batches';
+import { normalizeBatchOptions, normalizeBatchWindow, resolveBatchSource } from './core/batch_plan';
+import { AmbiguousArtifactError, readRegisteredTextArtifact, selectReadableArtifact } from './core/text_read';
+import type { DownloadArtifact } from './core/types';
 
 const argv = process.argv.slice(2);
 const flag = (name: string, def: string) => {
@@ -59,9 +64,9 @@ const OPEN = argv.includes('--open');
 const CONFIG = loadConfig();
 // --concurrency N：启动时一次性覆盖设置里的并发（仍夹在 1–4），落盘后设置面板也能看到
 const CONCURRENCY_FLAG = Number(flag('--concurrency', ''));
-const OUT = resolve(flag('-o', CONFIG.outDir || join(process.cwd(), '下载')));
+let OUT = resolve(flag('-o', CONFIG.outDir || join(process.cwd(), '下载')));
 const WEB = join(import.meta.dir, '..', '..', 'web');
-const STORE = jobStorePath();
+let STORE = jobStorePath();
 // 限速是进程级配置，每条下载流单独执行。
 setLimitBytesPerSec(CONFIG.limitRate || 0);
 
@@ -75,6 +80,9 @@ const clients = new Set<ReadableStreamDefaultController>();
 const encoder = new TextEncoder();
 
 function loadStore() {
+  jobs.clear();
+  order.length = 0;
+  queue.length = 0;
   if (!existsSync(STORE)) return;
   let interrupted = false;
   try {
@@ -123,6 +131,13 @@ function scheduleSave() {
 
 function emit(job: Job) {
   const payload = `data: ${JSON.stringify({ type: 'job', job })}\n\n`;
+  for (const client of clients) {
+    try { client.enqueue(encoder.encode(payload)); } catch { clients.delete(client); }
+  }
+}
+
+function emitBatch(batch: Batch) {
+  const payload = `data: ${JSON.stringify({ type: 'batch', batch: summarizeBatch(batch) })}\n\n`;
   for (const client of clients) {
     try { client.enqueue(encoder.encode(payload)); } catch { clients.delete(client); }
   }
@@ -179,7 +194,7 @@ async function downloadUrl(url: string, formatId: string,
     case 'douyin': return getDouyin(url, formatId, OUT, opts);
     case 'douyin-shop': return getShop(url, formatId, OUT, opts);
     case 'netease': return getNetease(url, formatId, OUT, {
-      lyricsOnly: opts.lyricsOnly, translateLyrics: opts.lyricsTranslate,
+      lyricsOnly: opts.lyricsOnly, translateLyrics: opts.lyricsTranslate, force: opts.force,
     });
     case 'qq': return getQQ(url, formatId, OUT);
     case 'kuwo': return getKuwo(url, formatId, OUT);
@@ -208,14 +223,17 @@ function createJob(opts: JobRequest): Job {
     id: randomBytes(4).toString('hex'), url, formatId: formatId || '',
     ...(name ? { name } : {}),
     status: 'queued', percent: 0, bytes: 0, total: 0, createdAt: Date.now(),
-    ...(opts.subs || opts.subLang || formatId === 'subtitle' ? { subs: true } : {}),
+    ...(wantsSubtitles(opts, formatId) ? { subs: true } : {}),
     ...(opts.subLang ? { subLang: opts.subLang } : {}),
+    ...(opts.subLangs?.length ? { subLangs: opts.subLangs } : {}),
+    ...(opts.subFormats?.length ? { subFormats: opts.subFormats } : {}),
     ...(opts.chapters ? { chapters: true } : {}),
     ...(opts.danmaku ? { danmaku: true } : {}),
     ...(opts.cover ? { cover: true } : {}),
     // 歌词开关：false 不落字段，任务 JSON 里不出现无意义的 `lyricsOnly:false`
     ...(opts.lyricsOnly ? { lyricsOnly: true } : {}),
     ...(opts.lyricsTranslate ? { lyricsTranslate: true } : {}),
+    ...(opts.force ? { force: true } : {}),
     ...shopSelection(opts),
   };
 }
@@ -268,6 +286,63 @@ function submitJobs(requests: JobRequest[], force = false): { created: Job[]; re
   return { created, reused };
 }
 
+function cancelJobById(id: string): Job {
+  const job = jobs.get(id);
+  if (!job) throw new VdlError('not_found', '任务不存在');
+  if (['done', 'failed', 'cancelled'].includes(job.status)) {
+    throw new VdlError('bad_input', `任务已结束（${job.status}）`, '查询该任务查看结果');
+  }
+  job.cancelRequested = true;
+  if (job.status === 'queued') {
+    // 排队任务当场结束，移出队列以免 worker 再发一次终态并改写结束时间。
+    const index = queue.indexOf(job.id);
+    if (index >= 0) queue.splice(index, 1);
+    job.status = 'cancelled';
+    job.error = { code: 'cancelled', message: '用户取消' };
+    job.finishedAt = Date.now();
+  }
+  emit(job);
+  scheduleSave();
+  batchManager.onJobUpdate(job, true);
+  return job;
+}
+
+const batchManager = createBatchManager({
+  enqueueItem(item, options) {
+    const res = submitJobs([{
+      url: item.url,
+      formatId: options.formatId,
+      name: item.name,
+      cover: options.cover,
+      subs: options.subs,
+      subLang: options.subLang,
+      subLangs: options.subLangs,
+      subFormats: options.subFormats,
+      chapters: options.chapters,
+      danmaku: options.danmaku,
+      lyricsOnly: options.lyricsOnly,
+      lyricsTranslate: options.lyricsTranslate,
+      force: options.force,
+    }], options.force === true);
+    return {
+      job: res.created[0] || res.reused[0],
+      reused: res.reused.length > 0 && !res.created.length,
+    };
+  },
+  cancelJob(jobId) {
+    const job = jobs.get(jobId);
+    if (job && (job.status === 'queued' || job.status === 'running')) {
+      cancelJobById(jobId);
+    }
+  },
+  onUpdate(batch) {
+    emitBatch(batch);
+  },
+  getOutDir() {
+    return OUT;
+  },
+});
+
 /** 并发数来自设置，但硬上限 4；改设置后下一次 pump 生效，不需要重启。 */
 function workerLimit(): number {
   let n = 1;
@@ -303,6 +378,7 @@ function jobSidecars(out: Omit<Awaited<ReturnType<typeof refetchSidecars>>, 'sou
   return {
     srtStatus: out.srtStatus, srtCid: out.srtCid,
     srt: out.srt, srtCount: out.srtCount, srtLang: out.srtLang, srtReason: out.srtReason,
+    ...(out.subtitles ? { subtitles: out.subtitles } : {}),
     danmakuXml: out.danmaku, danmakuAss: out.danmakuAss, danmakuCount: out.danmakuCount,
     danmakuRendered: out.danmakuRendered, danmakuSkipped: out.danmakuSkipped,
     danmakuSupported: out.danmakuSupported,
@@ -315,11 +391,12 @@ async function runJob(job: Job): Promise<void> {
     job.status = 'running';
     scheduleSave();
     emit(job);
+    batchManager.onJobUpdate(job, true);
     try {
       const out = await runOperation(() => downloadUrl(job.url, job.formatId, {
         cover: job.cover, subs: job.subs, danmaku: job.danmaku,
-        subLang: job.subLang, chapters: job.chapters,
-        lyricsOnly: job.lyricsOnly, lyricsTranslate: job.lyricsTranslate,
+        subLang: job.subLang, subLangs: job.subLangs, subFormats: job.subFormats, chapters: job.chapters,
+        lyricsOnly: job.lyricsOnly, lyricsTranslate: job.lyricsTranslate, force: job.force,
         imageIndices: job.imageIndices, detailIndices: job.detailIndices, imageKeys: job.imageKeys,
       }), {
         cancelled: () => !!job.cancelRequested,
@@ -328,6 +405,7 @@ async function runJob(job: Job): Promise<void> {
           job.total = total;
           job.percent = total ? Math.min(99.9, Math.round((written / total) * 1000) / 10) : 0;
           emit(job);
+          batchManager.onJobUpdate(job, false);
         },
       });
       Object.assign(job, {
@@ -343,6 +421,10 @@ async function runJob(job: Job): Promise<void> {
           chapterStatus: out.chapterStatus, chapterCount: out.chapterCount, chapterReason: out.chapterReason,
         } : {}),
         warnings: out.warnings || [],
+      });
+      recordArtifacts(job.artifacts!, OUT, {
+        subtitles: job.subtitles,
+        chaptersEmbedded: job.chapterStatus === 'embedded',
       });
     } catch (err) {
       if (err instanceof DownloadCancelled) {
@@ -366,6 +448,7 @@ async function runJob(job: Job): Promise<void> {
       scheduleSave();
       if (persistenceWarning) job.warnings = [...(job.warnings || []), persistenceWarning];
       emit(job);
+      batchManager.onJobUpdate(job, true);
     }
   }
 }
@@ -394,7 +477,12 @@ export function startServer(opts: ServeOptions = {}) {
   if (opts.lan !== undefined) LAN = opts.lan;
 
   if (!TOKEN) throw new Error('本地服务需要非空令牌');
+  // 同进程多次调用 startServer（如隔离测试）时环境变量与配置可能已切换，按最新值解析路径。
+  const currentConfig = loadConfig();
+  OUT = resolve(flag('-o', currentConfig.outDir || join(process.cwd(), '下载')));
+  STORE = jobStorePath();
   loadStore();
+  batchManager.load();
   mkdirSync(OUT, { recursive: true });
   if (Number.isInteger(CONCURRENCY_FLAG) && CONCURRENCY_FLAG >= 1 && CONCURRENCY_FLAG <= 4) {
     try { saveConfig({ concurrency: CONCURRENCY_FLAG }); }
@@ -402,7 +490,7 @@ export function startServer(opts: ServeOptions = {}) {
   }
   let lastActivity = Date.now();
   let stopping = false;
-  const busy = () => activeWorkers > 0 || queue.length > 0 || authLogins.size > 0;
+  const busy = () => activeWorkers > 0 || queue.length > 0 || authLogins.size > 0 || batchManager.hasActive();
   const server = Bun.serve({
   hostname: LAN ? '0.0.0.0' : '127.0.0.1',
   port: PORT,
@@ -453,12 +541,12 @@ export function startServer(opts: ServeOptions = {}) {
     if (path === '/api/health') {
       return json({
         // 与根 package.json / ts/package.json 保持一致（server 要能单独编译成 exe，不读文件）
-        ok: true, version: '4.1.0', schema: 2, outDir: OUT,
+        ok: true, version: '4.2.0', schema: 2, outDir: OUT,
         jobs: order.length, engine: 'ts',
         theme: (loadConfig().theme || 'light'),
         limitRate: currentLimitBytesPerSec(),
         // qrSites 决定「登录」按钮走扫码弹层还是走电脑上的 Edge。
-        capabilities: { qrSites: QR_SITES, musicSearch: MUSIC_SITES, historyReuse: true },
+        capabilities: { qrSites: QR_SITES, musicSearch: MUSIC_SITES, historyReuse: true, batches: true, read: true },
         warnings: persistenceWarning ? [persistenceWarning] : [],
       });
     }
@@ -472,6 +560,9 @@ export function startServer(opts: ServeOptions = {}) {
           clients.add(c);
           // 每次重连立即发送快照，补回断线期间丢失的终态，不依赖后续任务事件。
           for (const job of jobs.values()) c.enqueue(encoder.encode(`data: ${JSON.stringify({ type: 'job', job })}\n\n`));
+          for (const batch of batchManager.list()) {
+            c.enqueue(encoder.encode(`data: ${JSON.stringify({ type: 'batch', batch })}\n\n`));
+          }
           c.enqueue(encoder.encode(': connected\n\n'));
           timer = setInterval(() => {
             try { c.enqueue(encoder.encode(': ping\n\n')); }
@@ -738,22 +829,50 @@ export function startServer(opts: ServeOptions = {}) {
         if (job.formatId === 'subtitle') {
           return json({ ok: false, error: { code: 'bad_input', message: '纯字幕任务请直接重试' } }, 400);
         }
+        const raw = await req.text();
+        let patch: Record<string, unknown> = {};
+        if (raw.trim()) {
+          try { patch = JSON.parse(raw); }
+          catch { throw new VdlError('bad_input', '重取参数必须是 JSON 对象'); }
+          if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+            throw new VdlError('bad_input', '重取参数必须是 JSON 对象');
+          }
+        }
+        const hasLang = patch.subLang !== undefined || patch.subLangs !== undefined;
+        const hasFormats = patch.subFormats !== undefined;
+        const nextSub = normalizeSubtitleOptions(
+          hasLang ? patch.subLang : job.subLang,
+          hasLang ? patch.subLangs : job.subLangs,
+          hasFormats ? patch.subFormats : job.subFormats,
+        );
         const out = await refetchSidecars(job.url, job.path, {
-          subLang: job.subLang,
+          ...nextSub,
           subs: true, danmaku: job.danmaku === true, expectedCid: job.srtCid,
         });
+        if (hasLang) {
+          if (nextSub.subLang) job.subLang = nextSub.subLang; else delete job.subLang;
+          if (nextSub.subLangs?.length) job.subLangs = nextSub.subLangs; else delete job.subLangs;
+        }
+        if (hasFormats) {
+          if (nextSub.subFormats?.length) job.subFormats = nextSub.subFormats; else delete job.subFormats;
+        }
         const previous = sidecarWarnings(job);
         const retained = (job.warnings || []).filter((warning) => !previous.includes(warning));
         Object.assign(job, jobSidecars(out), {
           artifacts: refreshArtifacts(job, out), warnings: [...retained, ...sidecarWarnings(out)],
         });
+        recordArtifacts(job.artifacts!, OUT, {
+          subtitles: job.subtitles,
+          chaptersEmbedded: job.chapterStatus === 'embedded',
+        });
         scheduleSave();
         emit(job);
+        batchManager.onJobUpdate(job, true);
         return json({
           ok: true, job, artifacts: job.artifacts, ...out,
         });
       } catch (err) {
-        return json(failBody('ts', err));
+        return json(failBody('ts', err), err instanceof VdlError && err.code === 'bad_input' ? 400 : 200);
       }
     }
 
@@ -917,17 +1036,22 @@ export function startServer(opts: ServeOptions = {}) {
       if (!ids.length || ids.length > 20 || (Array.isArray(body.formatIds) && body.formatIds.length !== ids.length)) {
         throw new VdlError('bad_input', '每次提交 1–20 个有效档位');
       }
-      const subLang = subtitleLanguage(body.subLang);
-      if (subLang || body.chapters === true || ids.includes('subtitle')) requireBili(target);
+      const subOpts = normalizeSubtitleOptions(body.subLang, body.subLangs, body.subFormats);
+      if (subOpts.subLang || subOpts.subLangs?.length || subOpts.subFormats?.length
+        || body.chapters === true || ids.includes('subtitle')) {
+        requireBili(target);
+      }
       // 附属产物开关：只认显式 true，避免字符串 "false" 之类被当成开启
       const opts = {
         cover: body.cover === true,
-        subs: body.subs === true || !!subLang,
-        subLang, chapters: body.chapters === true,
+        subs: wantsSubtitles({ subs: body.subs === true, ...subOpts }),
+        ...subOpts,
+        chapters: body.chapters === true,
         danmaku: body.danmaku === true,
         // 网易云歌词：`lyricsOnly` 让这个任务只产 .lrc（不下载音频）
         lyricsOnly: body.lyricsOnly === true,
         lyricsTranslate: body.lyricsTranslate === true,
+        ...(body.force === true ? { force: true } : {}),
         ...shopSelection(body),
       };
       // 显示名：批量入口（专辑/歌单/收藏夹/分P）已经知道标题，带上它任务卡才不是一串 id
@@ -991,26 +1115,11 @@ export function startServer(opts: ServeOptions = {}) {
 
     const actionMatch = /^\/api\/jobs\/([0-9a-f]+)\/(cancel|retry)$/.exec(path);
     if (actionMatch && req.method === 'POST') {
+      if (actionMatch[2] === 'cancel') {
+        return json({ ok: true, job: cancelJobById(actionMatch[1]) });
+      }
       const job = jobs.get(actionMatch[1]);
       if (!job) return json({ ok: false, error: { code: 'not_found', message: '任务不存在' } }, 404);
-
-      if (actionMatch[2] === 'cancel') {
-        if (['done', 'failed', 'cancelled'].includes(job.status)) {
-          throw new VdlError('bad_input', `任务已结束（${job.status}）`, '查询该任务查看结果');
-        }
-        job.cancelRequested = true;
-        if (job.status === 'queued') {
-          // 排队任务当场结束，移出队列以免 worker 再发一次终态并改写结束时间。
-          const index = queue.indexOf(job.id);
-          if (index >= 0) queue.splice(index, 1);
-          job.status = 'cancelled';
-          job.error = { code: 'cancelled', message: '用户取消' };
-          job.finishedAt = Date.now();
-        }
-        emit(job);
-        scheduleSave();
-        return json({ ok: true, job });
-      }
 
       if (!['done', 'failed', 'cancelled'].includes(job.status)) {
         throw new VdlError('bad_input', `任务尚未结束（${job.status}）`, '等待该任务结束后重试');
@@ -1028,6 +1137,186 @@ export function startServer(opts: ServeOptions = {}) {
         ? retryPicture(job, selection.imageKind, selection.imageIndex) : job;
       const { created, reused } = submitJobs([request], true);
       return json({ ok: true, job: created[0] || reused[0], reused: reused.length > 0 }, 202);
+    }
+
+    if (path === '/api/batches/preview' && req.method === 'POST') {
+      const body = await req.json().catch(() => null);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new VdlError('bad_input', '请求体必须是 JSON 对象');
+      }
+      try {
+        const preview = await resolveBatchSource(body as Record<string, unknown>, 'preview');
+        return json({ ok: true, ...preview });
+      } catch (err) {
+        if (err instanceof VdlError && ['bad_input', 'unsupported', 'forbidden', 'not_found', 'job_conflict'].includes(err.code)) {
+          throw err;
+        }
+        return json(failBody('ts', err));
+      }
+    }
+
+    if (path === '/api/batches' && req.method === 'POST') {
+      const body = await req.json().catch(() => null);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new VdlError('bad_input', '请求体必须是 JSON 对象');
+      }
+      const raw = body as Record<string, unknown>;
+      const windowSize = normalizeBatchWindow(raw.windowSize);
+      try {
+        const preview = await resolveBatchSource(raw as any, 'submit');
+        const options = normalizeBatchOptions(raw, preview.items);
+        const batch = batchManager.create(preview, options, { windowSize, title: displayName(raw.title) });
+        return json({ ok: true, batch }, 202);
+      } catch (err) {
+        if (err instanceof VdlError && ['bad_input', 'unsupported', 'forbidden', 'not_found', 'job_conflict'].includes(err.code)) {
+          throw err;
+        }
+        return json(failBody('ts', err));
+      }
+    }
+
+    if (path === '/api/batches' && req.method === 'GET') {
+      return json({ ok: true, batches: batchManager.list() });
+    }
+
+    const batchMatch = /^\/api\/batches\/(b_[0-9a-f]+)$/.exec(path);
+    if (batchMatch && req.method === 'GET') {
+      const batch = batchManager.get(batchMatch[1]);
+      if (!batch) return json({ ok: false, error: { code: 'not_found', message: '批次不存在' } }, 404);
+      const offset = url.searchParams.has('offset') ? Number(url.searchParams.get('offset')) : undefined;
+      const limit = url.searchParams.has('limit') ? Number(url.searchParams.get('limit')) : undefined;
+      const status = url.searchParams.get('status') || undefined;
+      return json({ ok: true, batch: sliceBatch(batch, { offset, limit, status }) });
+    }
+
+    const batchAction = /^\/api\/batches\/(b_[0-9a-f]+)\/(cancel|retry)$/.exec(path);
+    if (batchAction && req.method === 'POST') {
+      const id = batchAction[1];
+      if (batchAction[2] === 'cancel') {
+        return json({ ok: true, batch: batchManager.cancel(id) });
+      }
+      const raw = await req.text();
+      let patch: { mode?: unknown; force?: unknown } = {};
+      if (raw.trim()) {
+        try { patch = JSON.parse(raw); }
+        catch { throw new VdlError('bad_input', '重试参数必须是 JSON 对象'); }
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+          throw new VdlError('bad_input', '重试参数必须是 JSON 对象');
+        }
+      }
+      if (patch.mode !== undefined && typeof patch.mode !== 'string') {
+        throw new VdlError('bad_input', 'mode 必须是字符串');
+      }
+      if (patch.force !== undefined && typeof patch.force !== 'boolean') {
+        throw new VdlError('bad_input', 'force 必须是布尔值');
+      }
+      const res = batchManager.retry(id, {
+        mode: patch.mode as BatchRetryMode | undefined,
+        force: patch.force as boolean | undefined,
+      });
+      return json({ ok: true, batch: res.batch, retried: res.retried }, 202);
+    }
+
+    if (path === '/api/artifacts/read' && req.method === 'POST') {
+      const body = await req.json().catch(() => null);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new VdlError('bad_input', '请求体必须是 JSON 对象');
+      }
+      const raw = body as Record<string, unknown>;
+      if ('path' in raw) {
+        throw new VdlError('bad_input', '安全边界：禁止直接传入文件路径，请用 job_id / batch_id / source_id 引用已登记产物');
+      }
+      const pick = (a: string, b: string) => (raw[a] !== undefined ? raw[a] : raw[b]);
+      const rawJobId = pick('jobId', 'job_id');
+      const rawBatchId = pick('batchId', 'batch_id');
+      const rawItemIndex = pick('itemIndex', 'item_index');
+      const rawSourceId = pick('sourceId', 'source_id');
+      const rawPlatform = raw.platform;
+      const rawCid = raw.cid;
+
+      const locators = [rawJobId !== undefined, rawBatchId !== undefined, rawSourceId !== undefined].filter(Boolean).length;
+      if (locators === 0) {
+        throw new VdlError('bad_input', '请提供 job_id、batch_id 或 source_id 引用已登记文本产物');
+      }
+      if (locators > 1) {
+        throw new VdlError('bad_input', 'job_id、batch_id 与 source_id 每次只能指定一种');
+      }
+
+      let candidates: DownloadArtifact[] = [];
+      if (rawJobId !== undefined) {
+        const jobId = String(rawJobId || '').trim();
+        if (!/^[0-9a-f]+$/.test(jobId)) throw new VdlError('bad_input', '无效的 job_id');
+        const hot = jobs.get(jobId);
+        const record = hot || batchManager.findByJobId(jobId)?.item;
+        if (!record) throw new VdlError('not_found', '任务不存在');
+        candidates = record.artifacts || [];
+      } else if (rawBatchId !== undefined) {
+        const batchId = String(rawBatchId || '').trim();
+        if (!/^b_[0-9a-f]+$/.test(batchId)) throw new VdlError('bad_input', '无效的 batch_id');
+        const itemIndex = Number(rawItemIndex);
+        if (!Number.isSafeInteger(itemIndex) || itemIndex < 1) {
+          throw new VdlError('bad_input', '按 batch_id 读取必须提供正整数 item_index');
+        }
+        const batch = batchManager.get(batchId);
+        if (!batch) throw new VdlError('not_found', '批次不存在');
+        const item = batch.items.find((it) => it.index === itemIndex) || batch.items[itemIndex - 1];
+        if (!item) throw new VdlError('not_found', `批次 ${batchId} 中不存在第 ${itemIndex} 项`);
+        candidates = item.artifacts || [];
+      } else {
+        const sourceId = String(rawSourceId || '').trim();
+        if (!sourceId) throw new VdlError('bad_input', 'source_id 不能为空');
+        const cid = rawCid !== undefined ? Number(rawCid) : undefined;
+        if (cid !== undefined && (!Number.isSafeInteger(cid) || cid < 1)) {
+          throw new VdlError('bad_input', 'cid 必须是正整数');
+        }
+        const rows = listArchivedArtifacts({
+          platform: rawPlatform !== undefined ? String(rawPlatform) : undefined,
+          sourceId,
+          cid,
+          outDir: OUT,
+          limit: 200,
+        });
+        candidates = rows.map((rec) => ({
+          kind: rec.kind as DownloadArtifact['kind'],
+          platform: rec.platform,
+          sourceId: rec.sourceId,
+          actualFormat: rec.actualFormat || null,
+          requestedFormat: null,
+          status: 'saved',
+          path: rec.path,
+          bytes: rec.bytes,
+          ext: rec.ext || null,
+          reason: null,
+          ...(rec.platform === 'bilibili' ? { cid: rec.cid } : {}),
+          ...(rec.language ? { language: rec.language } : {}),
+          ...(rec.kind === 'subtitle' && rec.ext ? { subtitleFormat: rec.ext as any } : {}),
+        }));
+      }
+
+      const rawKind = raw.kind !== undefined ? String(raw.kind) : undefined;
+      const rawLang = raw.language !== undefined ? String(raw.language) : undefined;
+      const rawSubFmt = pick('subtitleFormat', 'subtitle_format');
+      const rawArtIdx = pick('artifactIndex', 'artifact_index');
+      try {
+        const chosen = selectReadableArtifact(candidates, {
+          kind: rawKind,
+          language: rawLang,
+          subtitleFormat: rawSubFmt !== undefined ? String(rawSubFmt) : undefined,
+          artifactIndex: rawArtIdx !== undefined ? Number(rawArtIdx) : undefined,
+        });
+        const res = readRegisteredTextArtifact(chosen, OUT, {
+          cursor: raw.cursor !== undefined ? Number(raw.cursor) : undefined,
+          limit: raw.limit !== undefined ? Number(raw.limit) : undefined,
+          maxChars: pick('maxChars', 'max_chars') !== undefined ? Number(pick('maxChars', 'max_chars')) : undefined,
+          raw: raw.raw === true,
+        });
+        return json(res);
+      } catch (err) {
+        if (err instanceof AmbiguousArtifactError) {
+          return json({ ok: false, error: err.toBody(), available: err.available }, 409);
+        }
+        throw err;
+      }
     }
 
     const fileMatch = /^\/api\/files\/([0-9a-f]+)$/.exec(path);
@@ -1063,8 +1352,10 @@ export function startServer(opts: ServeOptions = {}) {
     return json({ ok: false, error: { code: 'not_found', message: `没有这个接口: ${path}` } }, 404);
     } catch (err) {
       const status = err instanceof VdlError && err.code === 'forbidden' ? 403
+        : err instanceof VdlError && err.code === 'not_found' ? 404
         : err instanceof VdlError && err.code === 'job_conflict' ? 409
-        : err instanceof VdlError && err.code === 'bad_input' ? 400 : 500;
+        : err instanceof VdlError && err.code === 'too_large' ? 413
+        : err instanceof VdlError && ['bad_input', 'unsupported', 'unsupported_artifact'].includes(err.code) ? 400 : 500;
       return json(failBody('ts', err), status);
     }
     });

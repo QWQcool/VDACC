@@ -9,7 +9,7 @@ import {
   expandShortLink, getNetease, probeNetease,
 } from './engines/netease';
 import { getBilibiliApi, inspectBilibiliApi, probeBilibiliApi } from './engines/bilibili_api';
-import { requireBili } from './core/bili_options';
+import { requireBili, wantsSubtitles } from './core/bili_options';
 import { albumTracks as qqAlbum, playlistTracks as qqPlaylist, getQQ, probeQQ } from './engines/qq';
 import { getKuwo, probeKuwo } from './engines/kuwo';
 import { searchMusic } from './engines/music_search';
@@ -17,13 +17,17 @@ import { albumTracks as kugouAlbum, playlistTracks as kugouPlaylist, getKugou, p
 import { downloaderFor, musicDownloadPlatforms } from './engines/downloaders';
 import { canHandle as canSniff, getSniff, probeSniff } from './engines/sniff';
 import { loadConfig } from './core/config';
+import { recordArtifacts } from './core/archive';
+import { buildArtifacts } from './core/artifacts';
 import { exitCodeFor, runDoctor } from './core/doctor';
 import { VdlError, fail } from './core/errors';
 import { platformOf } from './core/platform';
 import { parseLimit, setLimitBytesPerSec } from './core/rate';
 import { genericInstalled, getGeneric, probeGeneric } from './engines/generic';
-import type { ProbeResult } from './core/types';
+import type { DownloadOptions, ProbeResult } from './core/types';
 import { cliOptions, downloadJson, positionalArgs } from './core/cli_download';
+import { normalizeBatchOptions, resolveBatchSource } from './core/batch_plan';
+import { computeBatchCounts } from './core/batches';
 
 const argv = Bun.argv.slice(2);
 const cmd = argv[0] || '';
@@ -38,7 +42,8 @@ const formatId = flag('--format');
 
 /** 参数拼错时给出提示，避免把下载文件写到用户没预期的默认目录。 */
 const KNOWN_FLAGS = new Set([
-  '--inspect-only', '--sub-lang', '--chapters',
+  '--inspect-only', '--sub-lang', '--sub-format', '--chapters', '--force',
+  '--parts', '--preview', '--max',
   '--images', '--detail-images',
   '--json', '--limit', '--album', '--playlist', '--offset', '--dry-run', '--format', '--cover',
   '--subs', '--danmaku', '--lyrics', '--lyrics-translate',
@@ -49,6 +54,7 @@ const KNOWN_FLAGS = new Set([
 const FLAG_TYPOS: Record<string, string> = {
   '--out': '-o', '--output': '-o', '--dir': '-o',
   '--subtitle': '--subs',
+  '--sub-langs': '--sub-lang', '--sub-formats': '--sub-format',
   '--lyric': '--lyrics', '--lyrics-trans': '--lyrics-translate',
 };
 
@@ -263,16 +269,17 @@ if (cmd === 'auth') {
   }
 
   const url = positional[0];
-  if (!url || !['probe', 'get'].includes(cmd)) {
+  if (!url || !['probe', 'get', 'batch'].includes(cmd)) {
     console.error('用法: bun src/cli.ts probe|get <url> [--format id] [-o dir] [--limit 2M] [--json]'
-    + ' [--album|--playlist [--offset N]] [--inspect-only] [--subs] [--sub-lang 语言码] [--format subtitle] [--chapters] [--danmaku]'
+    + ' [--album|--playlist [--offset N]] [--inspect-only] [--subs] [--sub-lang 语言码[,语言码]] [--sub-format srt,txt,json] [--format subtitle] [--chapters] [--danmaku] [--force]'
     + ' [--lyrics [--lyrics-translate]] [--images 1,3] [--detail-images 2]'
+    + '\n      bun src/cli.ts batch <url...|urls> [--parts 1-10,15] [--offset N] [--max N] [--preview] [--format id] [-o dir] [--json]'
     + '\n      bun src/cli.ts search "<关键词>" [--platform all|netease|qq|kuwo|kugou] [--page N] [--page-size N] [--json]');
     process.exit(2);
   }
 
-  // 限速只在下载时有意义；显式 --limit 优先于 config.limitRate
-  if (cmd === 'get') {
+  // 限速只在下载时有意义（preview 不限速）；显式 --limit 优先于 config.limitRate
+  if (cmd === 'get' || (cmd === 'batch' && !has('--preview'))) {
     const limitArg = flag('--limit');
     if (limitArg) {
       const parsed = parseLimit(limitArg);
@@ -291,14 +298,138 @@ if (cmd === 'auth') {
 
   try {
     const opts = cliOptions(argv);
-    const lyricOptions = { lyricsOnly: opts.lyricsOnly, translateLyrics: opts.lyricsTranslate };
-    if (has('--inspect-only') || formatId === 'subtitle' || opts.subLang || opts.chapters) requireBili(url);
+    const lyricOptions = { lyricsOnly: opts.lyricsOnly, translateLyrics: opts.lyricsTranslate, force: opts.force };
+    if (has('--inspect-only') || formatId === 'subtitle' || opts.subLang || opts.subLangs?.length || opts.subFormats?.length || opts.chapters) requireBili(url);
     if (has('--inspect-only') && cmd !== 'probe') throw new VdlError('bad_input', '--inspect-only 只用于 probe，单取字幕请用 get --format subtitle');
     if (cmd === 'probe') {
       const res = has('--inspect-only') ? await inspectBilibiliApi(url) : await probe(url);
       if (has('--json')) console.log(JSON.stringify(res, null, 2));
       else human(res);
       process.exit(res.ok ? 0 : 1);
+    }
+
+    async function downloadSingleTarget(
+      targetUrl: string,
+      reqFormat: string | null,
+      dlOpts: DownloadOptions,
+      selection: { imageIndices?: number[]; detailIndices?: number[] } = {},
+      warnSidecarScope = true,
+    ) {
+      const resolvedTarget = await resolveTarget(targetUrl);
+      const platform = resolvedTarget.platform;
+      const target = resolvedTarget.target;
+      const selecting = !!(selection.imageIndices || selection.detailIndices);
+      if (selecting && platform !== 'douyin-shop') throw new VdlError('bad_input', '选图只支持商城商品');
+      const dlLyrics = { lyricsOnly: dlOpts.lyricsOnly, translateLyrics: dlOpts.lyricsTranslate, force: dlOpts.force };
+      if (['douyin', 'douyin-shop', 'bilibili', 'netease', 'qq', 'kuwo', 'kugou'].includes(platform)) {
+        if (warnSidecarScope && (dlOpts.subs || dlOpts.danmaku) && platform !== 'bilibili') {
+          console.error(`--subs / --danmaku 目前只支持 B站，${platform} 会忽略这些参数`);
+        }
+        if (warnSidecarScope && (dlOpts.lyricsOnly || dlOpts.lyricsTranslate) && platform !== 'netease') {
+          console.error(`--lyrics / --lyrics-translate 目前只支持网易云，${platform} 会忽略`);
+        }
+        const out = platform === 'douyin'
+          ? await getDouyin(target, reqFormat, outDir, dlOpts)
+          : platform === 'douyin-shop'
+            ? await getShop(target, reqFormat, outDir, selection)
+            : platform === 'netease'
+              ? await getNetease(targetUrl, reqFormat, outDir, dlLyrics)
+              : platform === 'qq'
+                ? await getQQ(targetUrl, reqFormat, outDir)
+                : platform === 'kuwo'
+                  ? await getKuwo(targetUrl, reqFormat, outDir)
+                  : platform === 'kugou'
+                    ? await getKugou(targetUrl, reqFormat, outDir)
+                    : await getBilibiliApi(targetUrl, reqFormat, outDir, dlOpts);
+        const payload = downloadJson(out, reqFormat, dlOpts);
+        recordArtifacts(payload.artifacts, outDir, {
+          subtitles: (out as any).subtitles,
+          chaptersEmbedded: (out as any).chapterStatus === 'embedded',
+        });
+        return { platform, out, payload };
+      }
+      if (platform === 'unsupported' && canSniff(targetUrl)) {
+        if (warnSidecarScope && (dlOpts.subs || dlOpts.danmaku)) {
+          console.error('--subs / --danmaku 只支持 B站，嗅探会忽略这些参数');
+        }
+        const out = await getSniff(targetUrl, reqFormat, outDir);
+        const payload = downloadJson(out, reqFormat, dlOpts);
+        recordArtifacts(payload.artifacts, outDir);
+        return { platform, out, payload };
+      }
+      if (platform === 'unsupported' && loadConfig().allowGeneric && genericInstalled()) {
+        const out = await getGeneric(targetUrl, reqFormat, outDir);
+        const payload = downloadJson(out, reqFormat, dlOpts);
+        recordArtifacts(payload.artifacts, outDir);
+        return { platform, out, payload };
+      }
+      throw new VdlError('engine_unavailable', `不支持的站点：${targetUrl}（可在设置里启用通用解析）`);
+    }
+
+    if (cmd === 'batch') {
+      const partRange = has('--parts') ? flag('--parts') || '' : undefined;
+      const offset = has('--offset') ? Number(flag('--offset')) : undefined;
+      const max = has('--max') ? Number(flag('--max')) : undefined;
+      const sourceInput = positional.length > 1
+        ? { urls: positional, partRange, offset, limit: max }
+        : { url: positional[0], partRange, offset, limit: max };
+      if (has('--preview')) {
+        const preview = await resolveBatchSource(sourceInput, 'preview');
+        if (has('--json')) console.log(JSON.stringify({ schema: 2, ok: true, ...preview }, null, 2));
+        else {
+          console.log(`${preview.title}（${preview.kind} · 共 ${preview.total} 条，已选 ${preview.selectedTotal} 条，本页 ${preview.items.length} 条）`);
+          for (const w of preview.warnings) console.error(`  提示：${w}`);
+          for (const item of preview.items) {
+            console.log(`  ${item.index}. ${item.name}${item.state !== 'ok' ? ` [${item.state}]` : ''}`);
+          }
+          if (preview.hasMore) console.log(`  下一页：--offset ${preview.nextOffset}`);
+        }
+        process.exit(0);
+      }
+      const preview = await resolveBatchSource(sourceInput, 'submit');
+      const batchOpts = normalizeBatchOptions({ ...opts, formatId: formatId || '' }, preview.items);
+      const jsonMode = has('--json');
+      const results: any[] = [];
+      for (let i = 0; i < preview.items.length; i++) {
+        const item = preview.items[i];
+        if (!jsonMode) console.log(`[${i + 1}/${preview.items.length}] ${item.name}`);
+        if (item.state !== 'ok') {
+          const error = {
+            code: 'item_unavailable',
+            message: item.state === 'private' ? '条目无访问权限（私密）' : '条目已失效或被删除',
+            next_action: '',
+          };
+          results.push({ index: item.index, name: item.name, url: item.url, status: 'failed', ok: false, artifacts: [], error });
+          if (!jsonMode) console.error(`  失败：${error.message}`);
+          continue;
+        }
+        try {
+          const { out, payload } = await downloadSingleTarget(item.url, batchOpts.formatId || null, batchOpts, {}, false);
+          results.push({
+            index: item.index, name: item.name, url: item.url, status: 'done',
+            ok: true, skipped: payload.skipped, path: out.path, bytes: out.bytes,
+            artifacts: payload.artifacts, warnings: payload.warnings,
+          });
+          if (!jsonMode) {
+            console.log(`  ${out.skipped ? '已存在' : '完成'} ${out.path} (${out.bytes} 字节)`);
+            for (const w of payload.warnings || []) console.error(`  注意：${w}`);
+          }
+        } catch (err) {
+          const error = fail(item.platform || platformOf(item.url), 'ts', err).error;
+          results.push({ index: item.index, name: item.name, url: item.url, status: 'failed', ok: false, artifacts: [], error });
+          if (!jsonMode) console.error(`  失败：${error.message}`);
+        }
+      }
+      const counts = computeBatchCounts(results);
+      if (jsonMode) {
+        console.log(JSON.stringify({
+          schema: 2, ok: counts.failed === 0, kind: preview.kind, title: preview.title,
+          counts, items: results, warnings: preview.warnings,
+        }, null, 2));
+      } else {
+        console.log(`完成 ${counts.done}/${counts.total}${counts.skipped ? `（复用 ${counts.skipped}）` : ''}${counts.failed ? `，失败 ${counts.failed}` : ''}`);
+      }
+      process.exit(counts.failed ? 1 : 0);
     }
 
     const indices = (key: string) => {
@@ -365,6 +496,7 @@ if (cmd === 'auth') {
           // 批量里的每条也走**各自平台**的引擎（表见 engines/downloaders.ts）。
           // 2026-11-16 这里曾经写死「不是网易云就是 QQ」，酷狗歌单 20 首全失败。
           const out = await downloader(track.url, formatId, outDir, lyricOptions);
+          recordArtifacts(buildArtifacts(out, formatId, opts), outDir);
           ok += 1;
           if (json) {
             tracks.push({ title: track.title, ...downloadJson(out, formatId, opts) });
@@ -391,98 +523,73 @@ if (cmd === 'auth') {
       process.exit(failed.length ? 1 : 0);
     }
 
-    // 短链可能是视频也可能是商城商品：先解析归属
-    const resolvedTarget = await resolveTarget(url);
-    const platform = resolvedTarget.platform;
-    const target = resolvedTarget.target;
-    if (selecting && platform !== 'douyin-shop') throw new VdlError('bad_input', '选图只支持商城商品');
-    if (['douyin', 'douyin-shop', 'bilibili', 'netease', 'qq', 'kuwo', 'kugou'].includes(platform)) {
-      if ((has('--subs') || has('--danmaku')) && platform !== 'bilibili') {
-        console.error(`--subs / --danmaku 目前只支持 B站，${platform} 会忽略这些参数`);
-      }
-      if ((has('--lyrics') || has('--lyrics-translate')) && platform !== 'netease') {
-        console.error(`--lyrics / --lyrics-translate 目前只支持网易云，${platform} 会忽略`);
-      }
-      const out = platform === 'douyin'
-        ? await getDouyin(target, formatId, outDir, opts)
-        : platform === 'douyin-shop'
-          ? await getShop(target, formatId, outDir, selection)
-          : platform === 'netease'
-          ? await getNetease(url, formatId, outDir, lyricOptions)
-          : platform === 'qq'
-            ? await getQQ(url, formatId, outDir)
-            : platform === 'kuwo'
-              ? await getKuwo(url, formatId, outDir)
-              : platform === 'kugou'
-                ? await getKugou(url, formatId, outDir)
-                : await getBilibiliApi(url, formatId, outDir, opts);
-      if (has('--json')) {
-        console.log(JSON.stringify(downloadJson(out, formatId, opts), null, 2));
-      } else {
-        // 小于 1 MB 用 KB 显示：歌词这类 1–2 KB 的产物不该印成 (0.00 MB)
-        const size = out.bytes >= 1048576
-          ? `${(out.bytes / 1048576).toFixed(2)} MB`
-          : `${Math.max(1, Math.round(out.bytes / 1024))} KB`;
-        console.log(`${out.skipped ? '已存在' : '完成'} ${out.path} (${size})`);
-        if ('pictures' in out) {
-          for (const file of out.pictures) {
-            const group = file.kind === 'image' ? '商品图' : '详情图';
-            console.log(`${group} ${file.index} ${file.skipped ? '已存在' : '已保存'} ${file.path}`);
-          }
-        }
-        if ('actualFormat' in out && out.actualFormat) console.log(`音质 ${out.actualFormat.label}（${out.actualFormat.ext}）`);
-        if ('warnings' in out) for (const warning of out.warnings) console.error(`提示：${warning}`);
-        if ((opts.subs || formatId === 'subtitle') && 'srtStatus' in out && out.srtStatus !== 'unsupported') {
-          const { srt, srtLang: lang, srtReason: reason } = out;
-          if (srt) {
-            const kind = lang && /^ai-/i.test(lang) ? 'AI 自动生成' : '人工';
-            console.log(`字幕 ${srt}（${kind} · ${lang || '未知轨'} · ${out.srtCount} 行）`);
-          } else {
-            console.log(`字幕：没有可用字幕${reason ? `（${reason}）` : ''}`);
-          }
-        }
-        if (has('--danmaku') && 'danmakuSupported' in out && out.danmakuSupported !== null) {
-          const dm = out as any;
-          if (dm.danmakuSupported === false) console.log('弹幕：番剧的弹幕暂不支持');
-          else if (dm.danmaku) {
-            console.log(`弹幕 ${dm.danmaku}（${dm.danmakuCount} 条）`);
-            // ASS 是给人直接挂播放器看的；跳过的条数也报出来，免得以为丢弹幕
-            if (dm.danmakuAss) {
-              const skipped = Number(dm.danmakuSkipped || 0);
-              console.log(`弹幕字幕 ${dm.danmakuAss}（${dm.danmakuRendered} 条${skipped ? `，跳过 ${skipped} 条高级/代码弹幕` : ''}）`);
+    try {
+      const { platform, out, payload } = await downloadSingleTarget(url, formatId, opts, selection, true);
+      if (['douyin', 'douyin-shop', 'bilibili', 'netease', 'qq', 'kuwo', 'kugou'].includes(platform)) {
+        if (has('--json')) {
+          console.log(JSON.stringify(payload, null, 2));
+        } else {
+          // 小于 1 MB 用 KB 显示：歌词这类 1–2 KB 的产物不该印成 (0.00 MB)
+          const size = out.bytes >= 1048576
+            ? `${(out.bytes / 1048576).toFixed(2)} MB`
+            : `${Math.max(1, Math.round(out.bytes / 1024))} KB`;
+          console.log(`${out.skipped ? '已存在' : '完成'} ${out.path} (${size})`);
+          if ('pictures' in out) {
+            for (const file of (out as any).pictures) {
+              const group = file.kind === 'image' ? '商品图' : '详情图';
+              console.log(`${group} ${file.index} ${file.skipped ? '已存在' : '已保存'} ${file.path}`);
             }
-          } else console.log('弹幕：该视频没有弹幕');
+          }
+          if ('actualFormat' in out && out.actualFormat) console.log(`音质 ${out.actualFormat.label}（${out.actualFormat.ext}）`);
+          if ('warnings' in out) for (const warning of out.warnings) console.error(`提示：${warning}`);
+          if (wantsSubtitles(opts, formatId) && 'srtStatus' in out && (out as any).srtStatus !== 'unsupported') {
+            if ('subtitles' in out && Array.isArray((out as any).subtitles) && (out as any).subtitles.length > 1) {
+              for (const sub of (out as any).subtitles) {
+                if (sub.status === 'saved') {
+                  const kind = sub.ai ? 'AI 自动生成' : '人工';
+                  console.log(`字幕 [${sub.format}] ${sub.path}（${kind} · ${sub.lang || '未知轨'} · ${sub.count} 行）`);
+                } else {
+                  console.log(`字幕 [${sub.format}] ${sub.requestedLang || sub.lang || '未知轨'}：缺失（${sub.reason || sub.status}）`);
+                }
+              }
+            } else {
+              const { srt, srtLang: lang, srtReason: reason } = out as any;
+              if (srt) {
+                const kind = lang && /^ai-/i.test(lang) ? 'AI 自动生成' : '人工';
+                console.log(`字幕 ${srt}（${kind} · ${lang || '未知轨'} · ${(out as any).srtCount} 行）`);
+              } else {
+                console.log(`字幕：没有可用字幕${reason ? `（${reason}）` : ''}`);
+              }
+            }
+          }
+          if (has('--danmaku') && 'danmakuSupported' in out && (out as any).danmakuSupported !== null) {
+            const dm = out as any;
+            if (dm.danmakuSupported === false) console.log('弹幕：番剧的弹幕暂不支持');
+            else if (dm.danmaku) {
+              console.log(`弹幕 ${dm.danmaku}（${dm.danmakuCount} 条）`);
+              // ASS 是给人直接挂播放器看的；跳过的条数也报出来，免得以为丢弹幕
+              if (dm.danmakuAss) {
+                const skipped = Number(dm.danmakuSkipped || 0);
+                console.log(`弹幕字幕 ${dm.danmakuAss}（${dm.danmakuRendered} 条${skipped ? `，跳过 ${skipped} 条高级/代码弹幕` : ''}）`);
+              }
+            } else console.log('弹幕：该视频没有弹幕');
+          }
         }
+        process.exit(0);
       }
-      process.exit(0);
-    }
-
-    // L2 嗅探：直链 / m3u8 不依赖 yt-dlp 组件
-    if (platform === 'unsupported' && canSniff(url)) {
-      if (has('--subs') || has('--danmaku')) {
-        console.error('--subs / --danmaku 只支持 B站，嗅探会忽略这些参数');
-      }
-      const out = await getSniff(url, formatId, outDir);
       if (has('--json')) {
-        console.log(JSON.stringify(downloadJson(out, formatId, opts), null, 2));
+        console.log(JSON.stringify(payload, null, 2));
       } else {
         console.log(`完成 ${out.path} (${(out.bytes / 1048576).toFixed(2)} MB)`);
       }
       process.exit(0);
-    }
-
-    if (platform === 'unsupported' && loadConfig().allowGeneric && genericInstalled()) {
-      const out = await getGeneric(url, formatId, outDir);
-      if (has('--json')) {
-        console.log(JSON.stringify(downloadJson(out, formatId, opts), null, 2));
-      } else {
-        console.log(`完成 ${out.path} (${(out.bytes / 1048576).toFixed(2)} MB)`);
+    } catch (e) {
+      if (e instanceof VdlError && e.code === 'engine_unavailable' && platformOf(url) === 'unsupported' && !canSniff(url)) {
+        console.error(`不支持的站点：${url}（可在设置里启用通用解析）`);
+        process.exit(3);
       }
-      process.exit(0);
+      throw e;
     }
-
-    console.error(`不支持的站点：${url}（可在设置里启用通用解析）`);
-    process.exit(3);
   } catch (err) {
     const body = fail(platformOf(url), 'ts-spike', err);
     if (err instanceof ShopImageError) {

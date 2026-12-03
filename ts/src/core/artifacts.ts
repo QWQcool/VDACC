@@ -1,5 +1,6 @@
 import { statSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
+import { wantsSubtitles } from './bili_options';
 import type {
   ArtifactKind, ArtifactSource, BiliSidecarStatus, DownloadArtifact, DownloadOptions, Job, LyricOutputs, ShopImageFiles, ShopPicture,
 } from './types';
@@ -50,7 +51,18 @@ function recorder(source: ArtifactSource, requested: string | null, cid?: number
 }
 
 function addSidecars(add: ReturnType<typeof recorder>['add'], out: Sidecars, opts: DownloadOptions) {
-  if (opts.subs || opts.subLang) add('subtitle', out.srt, out.srtReason).language = out.srtLang ?? opts.subLang ?? null;
+  if (out.subtitles?.length) {
+    for (const entry of out.subtitles) {
+      const item = add('subtitle', entry.path, entry.reason);
+      item.language = entry.lang ?? entry.requestedLang ?? null;
+      item.subtitleFormat = entry.format;
+      if (entry.cid != null && item.cid == null) item.cid = entry.cid;
+      if (entry.skipped === true) item.skipped = true;
+      if (item.status === 'missing') item.code = entry.status;
+    }
+  } else if (wantsSubtitles(opts)) {
+    add('subtitle', out.srt, out.srtReason).language = out.srtLang ?? opts.subLang ?? null;
+  }
   if (opts.danmaku) {
     add('danmaku_xml', out.danmaku, out.danmakuReason);
     add('danmaku_ass', out.danmakuAss, out.danmakuAssReason || out.danmakuReason);
@@ -71,7 +83,7 @@ export function buildArtifacts(out: ArtifactInput, requested: string | null, opt
     for (const path of out.detailImageFiles || []) add('detail_image', path, null, 'shop-detail');
   }
   if (opts.cover) add('cover', out.cover, out.coverReason);
-  addSidecars(add, out, { ...opts, subs: opts.subs || requested === 'subtitle' });
+  addSidecars(add, out, { ...opts, subs: wantsSubtitles(opts, requested) });
   if (out.lyrics || opts.lyricsOnly) add('lyrics', out.lyrics?.original, out.lyrics?.reason);
   if (opts.lyricsTranslate) add('lyrics_translation', out.lyrics?.translation, out.lyrics?.translationReason);
   return files;
@@ -84,7 +96,10 @@ export function refreshArtifacts(job: Job, out: Sidecars & { sourceId: string | 
     platform: 'bilibili', sourceId: out.sourceId, actualFormat: main?.actualFormat ?? null, primary: null,
   };
   const { files, add } = recorder(source, job.formatId, out.srtCid);
-  addSidecars(add, out, { subs: true, subLang: job.subLang, danmaku: job.danmaku === true });
+  addSidecars(add, out, {
+    subs: true, subLang: job.subLang, subLangs: job.subLangs, subFormats: job.subFormats,
+    danmaku: job.danmaku === true,
+  });
   const replaced = new Set(files.map(file => file.kind));
   const retained = job.artifacts?.filter(file => !replaced.has(file.kind)) ?? [];
   if (!job.artifacts && job.path) {

@@ -9,6 +9,7 @@ import { getBilibiliApi, probeBilibiliApi, refetchSidecars } from '../src/engine
 import { saveConfig } from '../src/core/config';
 import { saveCover } from '../src/core/sidecar';
 import { buildArtifacts, refreshArtifacts } from '../src/core/artifacts';
+import { cliOptions, downloadJson, positionalArgs } from '../src/core/cli_download';
 
 const dir = mkdtempSync(join(tmpdir(), 'vdl-operation-'));
 const originalFetch = globalThis.fetch;
@@ -222,8 +223,10 @@ test('任务保留真实产物，补取失败清掉旧路径和计数，恢复�
 
 test('字幕列表请求失败时给出重取提示，不能断言稿件没有字幕', async () => {
   mockBili(async () => { throw new Error('offline'); });
-  writeFileSync(join(dir, `${A}_Alpha_1080P.mp4`), 'original video');
-  const out = await getBilibiliApi(A, 'bili-1920', dir, { subs: true });
+  const outDir = join(dir, 'sub-list-fail');
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(join(outDir, `${A}_Alpha_1080P.mp4`), 'original video');
+  const out = await getBilibiliApi(A, 'bili-1920', outDir, { subs: true });
   expect(out.srtReason).toContain('请求失败');
   expect(out.srt).toBeNull();
   expect(out.bytes).toBe(14);
@@ -231,8 +234,10 @@ test('字幕列表请求失败时给出重取提示，不能断言稿件没有�
 
 test('字幕下载失败不把轨道数当成已保存行数，不丢主文件', async () => {
   mockBili(undefined, true);
-  writeFileSync(join(dir, `${A}_Alpha_1080P.mp4`), 'original video');
-  const out = await getBilibiliApi(A, 'bili-1920', dir, { subs: true });
+  const outDir = join(dir, 'sub-dl-fail');
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(join(outDir, `${A}_Alpha_1080P.mp4`), 'original video');
+  const out = await getBilibiliApi(A, 'bili-1920', outDir, { subs: true });
   expect(out.srt).toBeNull(); expect(out.srtCount).toBe(0);
   expect(out.warnings.join(' ')).toContain('字幕'); expect(out.bytes).toBe(14);
 });
@@ -256,4 +261,122 @@ test('200 HTML 错误页不能覆盖有效封面；附属失败只返回警告',
   expect(out.cover).toBeNull(); expect(out.warnings).toHaveLength(1);
   expect(readFileSync(join(dir, 'existing.jpg'), 'utf8')).toBe('keep image');
   expect(readFileSync(dest, 'utf8')).toBe('video');
+});
+
+test('CLI 多语言多格式参数解析与服务端多轨任务、按轨补取持久化', async () => {
+  expect(positionalArgs(['get', '--sub-lang', 'zh-CN,en', '--sub-format', 'srt,json', `https://www.bilibili.com/video/${A}`]))
+    .toEqual([`https://www.bilibili.com/video/${A}`]);
+  expect(cliOptions(['get', '--sub-lang', 'zh-CN', A])).toMatchObject({ subs: true, subLang: 'zh-CN' });
+  const parsed = cliOptions(['get', '--sub-lang', 'zh-CN', '--sub-lang', 'en-US,zh-CN', '--sub-format', 'srt,txt,json', A]);
+  expect(parsed).toMatchObject({ subs: true, subLangs: ['zh-CN', 'en-US'], subFormats: ['srt', 'txt', 'json'] });
+  expect(() => cliOptions(['get', '--sub-format', 'srt,ass', A])).toThrow();
+  expect(() => cliOptions(['get', A, '--sub-lang'])).toThrow();
+  expect(() => cliOptions(['get', A, '--sub-format'])).toThrow();
+
+  const priorStore = process.env.VDL_STORE;
+  const caseDir = join(dir, 'multi-track');
+  mkdirSync(caseDir, { recursive: true });
+  const store = join(caseDir, 'jobs.json');
+  process.env.VDL_STORE = store;
+  process.env.LOCALAPPDATA = join(caseDir, 'empty-user');
+  saveConfig({ outDir: caseDir });
+
+  globalThis.fetch = (async (input: any) => {
+    const url = new URL(String(input));
+    const reply = (data: any) => Response.json({ code: 0, data });
+    if (url.pathname === '/x/web-interface/view') {
+      return reply({ aid: 1, title: 'Multi', pic: 'https://media.invalid/cover', pages: [{ page: 1, cid: 111 }], duration: 10 });
+    }
+    if (url.pathname === '/x/player/playurl') {
+      return reply({ timelength: 10000, dash: {
+        video: [{ width: 1920, height: 1080, codecs: 'avc1', bandwidth: 100, baseUrl: 'https://media.invalid/video' }],
+        audio: [{ bandwidth: 10, codecs: 'mp4a', baseUrl: 'https://media.invalid/audio' }],
+      } });
+    }
+    if (url.pathname === '/x/web-interface/nav') {
+      return reply({ wbi_img: {
+        img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
+        sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
+      } });
+    }
+    if (url.pathname === '/x/player/wbi/v2') {
+      return reply({ aid: 1, cid: 111, subtitle: { subtitles: [
+        { lan: 'zh', subtitle_url: 'https://media.invalid/zh' },
+        { lan: 'en', subtitle_url: 'https://media.invalid/en' },
+      ] } });
+    }
+    if (url.pathname === '/zh') return Response.json({ body: [{ from: 0, to: 1, content: '中文一句' }] });
+    if (url.pathname === '/en') return Response.json({ body: [{ from: 0, to: 1, content: 'English line' }] });
+    throw new Error('未模拟的请求 ' + url.pathname);
+  }) as typeof fetch;
+
+  const { startServer } = await import('../src/server');
+  const server = startServer({ port: 0, token: 'test-token' });
+  const reqJson = async (path: string, body?: object) => {
+    const response = await originalFetch(`http://127.0.0.1:${server.port}${path}`, {
+      headers: { 'X-VDL-Token': 'test-token' },
+      ...(body !== undefined ? { method: 'POST', body: JSON.stringify(body) } : {}),
+    });
+    return { status: response.status, data: await response.json() as any };
+  };
+  try {
+    const created = await reqJson('/api/jobs', {
+      url: A, formatId: 'subtitle', subLangs: ['zh', 'en', 'fr'], subFormats: ['srt', 'txt', 'json'],
+    });
+    expect(created.status).toBe(202);
+    let job = created.data.job;
+    for (let i = 0; i < 50 && ['queued', 'running'].includes(job.status); i++) {
+      await Bun.sleep(10);
+      job = (await reqJson(`/api/jobs/${job.id}`)).data.job;
+    }
+    expect(job.status).toBe('done');
+    expect(job.subtitles).toHaveLength(9);
+    expect(job.artifacts).toHaveLength(9);
+    expect(job.artifacts.filter((a: any) => a.status === 'saved')).toHaveLength(6);
+    expect(job.artifacts.filter((a: any) => a.status === 'missing')).toMatchObject([
+      { language: 'fr', subtitleFormat: 'srt', code: 'language_unavailable' },
+      { language: 'fr', subtitleFormat: 'txt', code: 'language_unavailable' },
+      { language: 'fr', subtitleFormat: 'json', code: 'language_unavailable' },
+    ]);
+
+    const cliPayload = downloadJson({
+      source: { platform: 'bilibili', sourceId: A, actualFormat: 'subtitle', primary: null },
+      path: job.path, bytes: job.bytes, subtitles: job.subtitles,
+      srt: job.srt, srtStatus: job.srtStatus, srtCid: job.srtCid, srtCount: job.srtCount, srtLang: job.srtLang, srtReason: job.srtReason,
+    }, 'subtitle', parsed);
+    expect(cliPayload.subtitles).toHaveLength(9);
+    expect(cliPayload.artifacts).toHaveLength(9);
+
+    const videoStem = join(caseDir, `${A}_Multi_1080P`);
+    writeFileSync(`${videoStem}.mp4`, 'video');
+    const videoRes = await reqJson('/api/jobs', { url: A, formatId: 'bili-1920' });
+    expect(videoRes.status).toBe(202);
+    let videoJob = videoRes.data.job;
+    for (let i = 0; i < 50 && ['queued', 'running'].includes(videoJob.status); i++) {
+      await Bun.sleep(10);
+      videoJob = (await reqJson(`/api/jobs/${videoJob.id}`)).data.job;
+    }
+    expect(videoJob.status).toBe('done');
+
+    const badSidecar = await reqJson(`/api/jobs/${videoJob.id}/sidecar`, { subFormats: ['vtt'] });
+    expect(badSidecar.status).toBe(400);
+    expect(badSidecar.data.error.code).toBe('bad_input');
+
+    const refetched = await reqJson(`/api/jobs/${videoJob.id}/sidecar`, {
+      subLangs: ['zh', 'en'], subFormats: ['srt', 'json'],
+    });
+    expect(refetched.status).toBe(200);
+    expect(refetched.data.job).toMatchObject({
+      subLangs: ['zh', 'en'], subFormats: ['srt', 'json'], srtStatus: 'saved', srtLang: 'zh',
+    });
+    expect(refetched.data.job.artifacts.filter((a: any) => a.kind === 'subtitle' && a.status === 'saved')).toHaveLength(4);
+    expect(existsSync(`${videoStem}.en.json`)).toBe(true);
+    const persisted = JSON.parse(readFileSync(store, 'utf8')).jobs.find((j: any) => j.id === videoJob.id);
+    expect(persisted.subLangs).toEqual(['zh', 'en']);
+    expect(persisted.subFormats).toEqual(['srt', 'json']);
+  } finally {
+    await server.stop(true);
+    if (priorStore === undefined) delete process.env.VDL_STORE;
+    else process.env.VDL_STORE = priorStore;
+  }
 });

@@ -338,3 +338,108 @@ test('未请求、零轨、身份不符、时间异常、空正文、查询失�
     expect(existsSync(join(dir, 'video.srt'))).toBe(false);
   }
 });
+
+test('同 P 多选语言与多格式（SRT/TXT/JSON）：一次查表、零正片流量、缺轨不回退 AI（方案 A）', async () => {
+  const out = await getBilibiliApi(bv, 'subtitle', dir, {
+    subLangs: ['zh-CN', 'en', 'fr-FR'],
+    subFormats: ['srt', 'txt', 'json'],
+  });
+  expect(played).toEqual([]);
+  expect(queried).toEqual([111]);
+  expect(requested.filter(p => p === '/x/player/wbi/v2')).toHaveLength(1);
+  expect(requested.filter(p => p === '/zh')).toHaveLength(1);
+  expect(requested.filter(p => p === '/en')).toHaveLength(1);
+  expect(requested).not.toContain('/auto');
+
+  const stem = join(dir, `${bv}_Two_P1_subtitle`);
+  expect(out).toMatchObject({
+    srtStatus: 'saved', srtCid: 111, srtLang: 'zh-CN', srt: `${stem}.zh-CN.srt`,
+  });
+  expect(out.subtitles).toHaveLength(9);
+  expect(out.subtitles.filter(s => s.status === 'saved')).toHaveLength(6);
+  expect(out.subtitles.filter(s => s.status === 'language_unavailable')).toHaveLength(3);
+  expect(out.warnings.some(w => w.includes('fr-FR'))).toBe(true);
+  expect(out.warnings.join(' ')).not.toContain('AI');
+
+  expect(readFileSync(`${stem}.zh-CN.txt`, 'utf8')).toBe('第一集\n');
+  expect(readFileSync(`${stem}.en.txt`, 'utf8')).toBe('Part two\n');
+  const enJson = JSON.parse(readFileSync(`${stem}.en.json`, 'utf8'));
+  expect(enJson).toMatchObject({ schema: 1, cid: 111, lang: 'en', count: 1 });
+  expect(enJson.cues[0]).toMatchObject({ index: 1, from_ms: 4000, to_ms: 80000, content: 'Part two' });
+
+  const artifacts = buildArtifacts(out, 'subtitle', {
+    subLangs: ['zh-CN', 'en', 'fr-FR'], subFormats: ['srt', 'txt', 'json'],
+  });
+  expect(artifacts).toHaveLength(9);
+  expect(artifacts.filter(a => a.status === 'saved')).toHaveLength(6);
+  expect(artifacts.filter(a => a.status === 'missing')).toMatchObject([
+    { kind: 'subtitle', language: 'fr-FR', subtitleFormat: 'srt', code: 'language_unavailable', cid: 111 },
+    { kind: 'subtitle', language: 'fr-FR', subtitleFormat: 'txt', code: 'language_unavailable', cid: 111 },
+    { kind: 'subtitle', language: 'fr-FR', subtitleFormat: 'json', code: 'language_unavailable', cid: 111 },
+  ]);
+});
+
+test('两集双语与方案 A 部分失败：P1 双语齐全、P2 单轨失败保留可用轨、全失败仍报错', async () => {
+  const p1 = await getBilibiliApi(`${bv}?p=1`, 'subtitle', dir, { subLangs: ['zh-CN', 'en'] });
+  expect(p1.subtitles.map(s => [s.cid, s.lang, s.status])).toEqual([
+    [111, 'zh-CN', 'saved'],
+    [111, 'en', 'saved'],
+  ]);
+
+  const p2 = await getBilibiliApi(share, 'subtitle', dir, { subLangs: ['zh-CN', 'en'] });
+  expect(p2).toMatchObject({ srtStatus: 'saved', srtCid: 222, srtLang: 'en' });
+  expect(p2.subtitles).toMatchObject([
+    { cid: 222, lang: 'zh-CN', status: 'request_failed', path: null },
+    { cid: 222, lang: 'en', status: 'saved' },
+  ]);
+  expect(readFileSync(p2.srt!, 'utf8')).toContain('Part two');
+  expect(requested).not.toContain('/auto');
+
+  await expect(getBilibiliApi(bv, 'subtitle', dir, { subLangs: ['fr-FR', 'ja'] }))
+    .rejects.toMatchObject({ code: 'language_unavailable' });
+});
+
+test('音频、章节视频和补取共用多轨字幕，且章节与多轨只查一次播放器', async () => {
+  audio = true;
+  const audioOut = await getBilibiliApi(bv, 'audio', dir, {
+    subLangs: ['zh-CN', 'en'], subFormats: ['srt', 'txt'],
+  });
+  expect(played).toEqual([111]);
+  expect(queried).toEqual([111]);
+  expect(audioOut.subtitles.filter(s => s.status === 'saved')).toHaveLength(4);
+  expect(requested).not.toContain('/video');
+
+  const refetched = await refetchSidecars(bv, audioOut.path, {
+    subLangs: ['zh-CN', 'en'], subFormats: ['srt', 'json'], expectedCid: 111,
+  });
+  expect(refetched.subtitles?.filter(s => s.status === 'saved')).toHaveLength(4);
+  expect(existsSync(audioOut.path.replace(/\.m4a$/, '.en.json'))).toBe(true);
+
+  queried = [];
+  chapters = [{ content: '序章', from: 0, to: 100 }];
+  writeFileSync(join(dir, `${bv}_Two_P1_1080P.mp4`), 'existing video');
+  const videoOut = await getBilibiliApi(bv, null, dir, {
+    chapters: true, subLangs: ['zh-CN', 'en'], subFormats: ['srt', 'txt'],
+  });
+  expect(queried).toEqual([111]);
+  expect(videoOut.subtitles.filter(s => s.status === 'saved')).toHaveLength(4);
+});
+
+test('Android 桥接支持同 P 多轨多格式及方案 A 部分缺轨', async () => {
+  const { files, transfers } = useAndroidBridge();
+  const out = await downloadBilibili(bv, 'subtitle', {}, {
+    subLangs: ['zh-CN', 'en', 'fr-FR'], subFormats: ['srt', 'txt', 'json'],
+  });
+  expect(played).toEqual([]);
+  expect(transfers).toEqual([]);
+  expect(out.subtitles.filter(s => s.status === 'saved')).toHaveLength(6);
+  expect(out.subtitles.filter(s => s.status === 'language_unavailable')).toHaveLength(3);
+  expect(files.get(`${bv}_Two_P1_subtitle.zh-CN.txt`)).toBe('第一集\n');
+  expect(JSON.parse(files.get(`${bv}_Two_P1_subtitle.en.json`)!)).toMatchObject({ cid: 111, lang: 'en', count: 1 });
+
+  const p2 = await downloadBilibili(share, 'subtitle', {}, { subLangs: ['zh-CN', 'en'] });
+  expect(p2).toMatchObject({ srtStatus: 'saved', srtCid: 222, srtLang: 'en' });
+  expect(p2.subtitles[0]).toMatchObject({ lang: 'zh-CN', status: 'request_failed' });
+  expect(files.get(p2.srt!)).toContain('Part two');
+  expect(requested).not.toContain('/auto');
+});

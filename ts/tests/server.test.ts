@@ -70,7 +70,7 @@ describe('服务端安全边界', () => {
     expect(res.status).toBe(200);
     const data = await res.json() as any;
     expect(data.ok).toBe(true);
-    expect(data.version).toBe('4.1.0');
+    expect(data.version).toBe('4.2.0');
   });
 
   test('音乐搜索按能力开放，拒绝未授权请求和非法页码', async () => {

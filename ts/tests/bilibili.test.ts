@@ -2,8 +2,10 @@ import { describe, expect, test } from 'bun:test';
 
 import {
   aggregateProgress, chooseFormat, countDanmaku, parseContentRangeTotal, pickSubtitle,
-  srtTime, subtitleFits, toSrt,
+  srtTime, subtitleFits, toSrt, toSubtitleJson, toTxt,
 } from '../src/engines/bilibili_api';
+import { subtitleSuffix } from '../src/engines/bilibili_subtitles';
+import { normalizeSubtitleOptions, subtitleFormats, subtitleLanguages } from '../src/core/bili_options';
 
 describe('选档：缺档位不静默换档', () => {
   const formats = [{ id: 'bili-1920', recommended: true }, { id: 'bili-854' }];
@@ -133,5 +135,37 @@ describe('字幕：选轨与「是不是这个视频的字幕」', () => {
   test('空正文拒绝；片长未知时不拦（只有平台自己说了算）', () => {
     expect(subtitleFits([], 100_000).ok).toBe(false);
     expect(subtitleFits([{ from: 0, to: 1 }], 0).ok).toBe(true);
+  });
+
+  test('多格式导出：TXT、带时间戳 JSON 与多后缀命名', () => {
+    const cues = [{ from: 1.5, to: 3, content: '第一句\r' }, { from: 3, to: 4.25, content: '第二句' }];
+    expect(toTxt(cues)).toBe('第一句\n第二句\n');
+    expect(toTxt([])).toBe('');
+    const parsed = JSON.parse(toSubtitleJson(cues, {
+      bvid: 'BV15E411p7Da', cid: 370690024, lang: 'zh-CN', label: '中文', ai: false,
+    }));
+    expect(parsed).toMatchObject({
+      schema: 1, platform: 'bilibili', bvid: 'BV15E411p7Da', cid: 370690024,
+      lang: 'zh-CN', label: '中文', ai: false, count: 2,
+    });
+    expect(parsed.cues).toEqual([
+      { index: 1, from_ms: 1500, to_ms: 3000, from: '00:00:01,500', to: '00:00:03,000', content: '第一句' },
+      { index: 2, from_ms: 3000, to_ms: 4250, from: '00:00:03,000', to: '00:00:04,250', content: '第二句' },
+    ]);
+    expect(subtitleSuffix()).toBe('.srt');
+    expect(subtitleSuffix(undefined, 'txt')).toBe('.txt');
+    expect(subtitleSuffix('zh-CN', 'json')).toBe('.zh-CN.json');
+  });
+
+  test('多选语言与格式校验：去重保序、拒绝大小写冲突与非法格式', () => {
+    expect(subtitleLanguages('zh-CN', ['en-US', 'zh-CN'])).toEqual(['zh-CN', 'en-US']);
+    expect(() => subtitleLanguages(undefined, ['zh-CN', 'zh-cn'])).toThrow(/大小写/);
+    expect(() => subtitleLanguages(undefined, [])).toThrow();
+    expect(subtitleFormats([' SRT ', 'json', 'txt', 'srt'])).toEqual(['srt', 'json', 'txt']);
+    expect(() => subtitleFormats(['ass'])).toThrow(/srt、txt、json/);
+    expect(normalizeSubtitleOptions(undefined, ['zh-CN'], ['srt'])).toEqual({ subLang: 'zh-CN' });
+    expect(normalizeSubtitleOptions(undefined, ['zh-CN', 'en-US'], ['srt', 'json'])).toEqual({
+      subLangs: ['zh-CN', 'en-US'], subFormats: ['srt', 'json'],
+    });
   });
 });

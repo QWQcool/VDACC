@@ -32,12 +32,18 @@ export interface DownloadOptions extends ShopSelection {
   subs?: boolean;
   /** B 站原始语言码。省略时自动优选，指定时不切换到另一种语言或 AI 轨。 */
   subLang?: string;
+  /** B 站同 P 多选语言码。 */
+  subLangs?: string[];
+  /** B 站字幕导出格式，省略默认 ['srt']。 */
+  subFormats?: SubtitleFormat[];
   chapters?: boolean;
   danmaku?: boolean;
   /** 网易云：只取歌词，不下载音频（任务级别） */
   lyricsOnly?: boolean;
   /** 网易云：同时保存翻译歌词（`.zh.lrc`） */
   lyricsTranslate?: boolean;
+  /** 跳过持久档案与历史复用，强制重新拉取与校验。 */
+  force?: boolean;
 }
 export interface CoverResult { cover: string | null; coverReason?: string; warnings: string[] }
 
@@ -67,6 +73,7 @@ export interface DownloadArtifact extends Omit<ArtifactSource, 'primary'> {
   reason: string | null;
   cid?: number | null;
   language?: string | null;
+  subtitleFormat?: SubtitleFormat;
   index?: number;
   imageKey?: string;
   skipped?: boolean;
@@ -96,6 +103,23 @@ export function shopImageFields(result: Partial<ShopImageFiles>): Partial<ShopIm
 export type SubtitleStatus = 'not_requested' | 'unsupported' | 'saved' | 'no_tracks' | 'login_required' | 'language_unavailable' | 'request_failed'
   | 'identity_mismatch' | 'invalid_timeline' | 'invalid_content' | 'write_failed';
 
+export const SUBTITLE_FORMATS = ['srt', 'txt', 'json'] as const;
+export type SubtitleFormat = typeof SUBTITLE_FORMATS[number];
+
+export interface BiliSubtitleFile {
+  cid: number | null;
+  lang: string | null;
+  requestedLang?: string | null;
+  label?: string | null;
+  ai?: boolean;
+  format: SubtitleFormat;
+  status: SubtitleStatus;
+  path: string | null;
+  count: number;
+  reason: string | null;
+  skipped?: boolean;
+}
+
 export interface BiliChapter { title: string; startMs: number; endMs: number }
 export interface BiliSubtitleTrack { lang: string; label: string; ai: boolean }
 export interface BiliChapterResult {
@@ -112,6 +136,7 @@ export interface BiliSidecarStatus {
   srtCount?: number;
   srtLang?: string | null;
   srtReason?: string | null;
+  subtitles?: BiliSubtitleFile[];
   danmakuCount?: number;
   danmakuSupported?: boolean | null;
   /** 弹幕的 ASS 副本（能直接挂播放器看）；XML 原文始终是主产物。 */
@@ -310,3 +335,88 @@ export function format(partial: Partial<Format> & { id: string; label: string })
     ...partial,
   };
 }
+
+export type BatchKind = 'urls' | 'parts' | 'collection' | 'album' | 'playlist';
+export type BatchStatus = 'running' | 'done' | 'partial' | 'failed' | 'cancelled';
+export type BatchItemStatus = 'pending' | 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
+export type BatchRetryMode = 'incomplete' | 'failed' | 'missing' | 'all';
+
+export interface BatchDownloadOptions extends Pick<
+  DownloadOptions,
+  'cover' | 'subs' | 'subLang' | 'subLangs' | 'subFormats' | 'chapters' | 'danmaku' | 'lyricsOnly' | 'lyricsTranslate' | 'force'
+> {
+  formatId: string;
+}
+
+export interface BatchPreviewItem {
+  index: number;
+  url: string;
+  name: string;
+  platform?: string;
+  sourceId?: string;
+  cid?: number;
+  partIndex?: number;
+  duration_ms?: number | null;
+  state: 'ok' | 'gone' | 'private';
+}
+
+export interface BatchPreview {
+  kind: BatchKind;
+  title: string;
+  sourceUrl?: string;
+  total: number;
+  selectedTotal: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+  nextOffset: number | null;
+  items: BatchPreviewItem[];
+  warnings: string[];
+}
+
+export interface BatchItem extends Omit<BatchPreviewItem, 'state'> {
+  state?: 'ok' | 'gone' | 'private';
+  status: BatchItemStatus;
+  jobId?: string | null;
+  reused?: boolean;
+  skipped?: boolean;
+  percent?: number;
+  bytes?: number;
+  path?: string | null;
+  artifacts?: DownloadArtifact[];
+  warnings?: string[];
+  error?: { code: string; message: string; next_action?: string } | null;
+  finishedAt?: number;
+}
+
+export interface BatchCounts {
+  total: number;
+  pending: number;
+  queued: number;
+  running: number;
+  done: number;
+  failed: number;
+  cancelled: number;
+  skipped: number;
+  interrupted: number;
+}
+
+export interface Batch {
+  id: string;
+  kind: BatchKind;
+  title: string;
+  sourceUrl?: string;
+  options: BatchDownloadOptions;
+  windowSize: number;
+  status: BatchStatus;
+  cancelRequested?: boolean;
+  counts: BatchCounts;
+  createdAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+  warnings?: string[];
+  items: BatchItem[];
+}
+
+export type BatchSummary = Omit<Batch, 'items'>;
+

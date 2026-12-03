@@ -15,18 +15,21 @@
  */
 import { UA, request } from '../../../../ts/src/core/http';
 import { loggedIn } from './account';
+import { canonicalSubFormats, canonicalSubLangs, wantsSubtitles } from '../../../../ts/src/core/bili_options';
 import { VdlError } from '../../../../ts/src/core/errors';
 import { safeName } from '../../../../ts/src/core/naming';
-import { format, type BiliChapterResult, type Format, type ProbeResult } from '../../../../ts/src/core/types';
+import { format, type BiliChapterResult, type Format, type ProbeResult, type SubtitleFormat } from '../../../../ts/src/core/types';
 import { call } from '../shims/bridge';
 import { startTransfer } from '../shims/transfer';
 import { writeTextAndPublish } from './staging';
 
 import { biliStem, loadBiliMedia } from '../../../../ts/src/engines/bilibili_target';
-import { inspectPlayer, noSubtitle, saveBiliSubtitle, subtitleSuffix, type SubtitleTarget } from '../../../../ts/src/engines/bilibili_subtitles';
-import type { SubtitleResult } from '../../../../ts/src/engines/bilibili_subtitles';
+import {
+  inspectPlayer, noSubtitle, saveBiliSubtitles, subtitleSuffix,
+  type MultiSubtitleResult, type SubtitleTarget,
+} from '../../../../ts/src/engines/bilibili_subtitles';
 export { parseTarget, type BilibiliTarget } from '../../../../ts/src/engines/bilibili_target';
-export { srtTime, toSrt } from '../../../../ts/src/engines/bilibili_subtitles';
+export { srtTime, subtitleSuffix, toSrt, toSubtitleJson, toTxt } from '../../../../ts/src/engines/bilibili_subtitles';
 
 const API = 'https://api.bilibili.com';
 const REFERER = 'https://www.bilibili.com/';
@@ -260,13 +263,15 @@ export type BilibiliDownloadHooks = {
 export type BilibiliDownloadOptions = {
   subs?: boolean;
   subLang?: string;
+  subLangs?: string[];
+  subFormats?: SubtitleFormat[];
   chapters?: boolean;
   danmaku?: boolean;
   /** 超过这个字节数就拆轨（默认 150MB） */
   maxMuxBytes?: number;
 };
 
-export type BilibiliDownloadResult = SubtitleResult & BiliChapterResult & {
+export type BilibiliDownloadResult = MultiSubtitleResult & BiliChapterResult & {
   path: string;
   bytes: number;
   name: string;
@@ -347,26 +352,41 @@ export async function downloadBilibili(
     : { chapterStatus: 'not_requested', chapterCount: 0, chapterReason: null };
   if (chapters.chapterReason) warnings.push(chapters.chapterReason);
 
-  async function publishSubtitle(sub: SubtitleTarget, name: string) {
-    let bytes = 0;
-    const subtitle = await saveBiliSubtitle(sub, apiJson, async text => {
-      const saved = await writeTextAndPublish(name, text);
-      bytes = saved.bytes;
+  async function publishSubtitles(subTarget: SubtitleTarget, stemName: string) {
+    let totalBytes = 0;
+    const subtitle = await saveBiliSubtitles(subTarget, apiJson, async (lang, fmt, text) => {
+      const saved = await writeTextAndPublish(stemName + subtitleSuffix(lang, fmt), text);
+      totalBytes += saved.bytes;
       return saved.path;
-    }, options.subLang);
-    if (subtitle.srt && /^ai-/i.test(subtitle.srtLang || '')) {
-      warnings.push('字幕来自平台 AI 自动生成（' + subtitle.srtLang + '），可能与音频不完全一致');
+    }, {
+      languages: canonicalSubLangs(options),
+      formats: canonicalSubFormats(options),
+    });
+    const aiSeen = new Set<string>();
+    for (const item of subtitle.subtitles) {
+      if (item.status === 'saved' && item.lang && /^ai-/i.test(item.lang) && !aiSeen.has(item.lang)) {
+        aiSeen.add(item.lang);
+        warnings.push('字幕来自平台 AI 自动生成（' + item.lang + '），可能与音频不完全一致');
+      }
     }
-    return { subtitle, bytes };
+    return { subtitle, bytes: totalBytes };
   }
 
   if (formatId === 'subtitle') {
     const { probe, sub } = await loadBiliMedia(input, apiJson, true);
-    const name = biliStem(probe.media!) + '_subtitle' + subtitleSuffix(options.subLang);
-    const { subtitle, bytes } = await publishSubtitle(sub, name);
-    if (!subtitle.srt) throw new VdlError(subtitle.srtStatus, subtitle.srtReason || '字幕获取失败');
+    const stemName = biliStem(probe.media!) + '_subtitle';
+    const { subtitle, bytes } = await publishSubtitles(sub, stemName);
+    const saved = subtitle.subtitles.filter((item) => item.status === 'saved' && item.path);
+    if (!saved.length) throw new VdlError(subtitle.srtStatus, subtitle.srtReason || '字幕获取失败');
+    for (const item of subtitle.subtitles) {
+      if (item.status !== 'saved' && item.reason) {
+        const msg = `${item.requestedLang ? `${item.requestedLang}：` : ''}${item.reason}（已保留其余可用文件）`;
+        if (!warnings.includes(msg)) warnings.push(msg);
+      }
+    }
+    const name = String(subtitle.srt!).split(/[\\/]/).pop() || stemName;
     return {
-      path: subtitle.srt, bytes, name, label: '仅字幕', resumeFrom: 0, ms: Date.now() - started,
+      path: subtitle.srt!, bytes, name, label: '仅字幕', resumeFrom: 0, ms: Date.now() - started,
       warnings, ...subtitle, ...chapters, danmakuCount: 0, muxed: false,
     };
   }
@@ -472,9 +492,15 @@ export async function downloadBilibili(
   }
 
   // 附属产物：失败只 warning，绝不把已下好的视频判成失败（与桌面端同一条规矩）
-  const subtitle = options.subs || options.subLang
-    ? (await publishSubtitle(sub, stem + subtitleSuffix(options.subLang))).subtitle : noSubtitle(sub.cid);
-  if (subtitle.srtReason) warnings.push(subtitle.srtReason + '，主文件已保留');
+  const subtitle = wantsSubtitles(options)
+    ? (await publishSubtitles(sub, stem)).subtitle
+    : { ...noSubtitle(sub.cid), subtitles: [] };
+  for (const item of subtitle.subtitles) {
+    if (item.status !== 'saved' && item.reason) {
+      const msg = `${item.requestedLang ? `${item.requestedLang}：` : ''}${item.reason}，主文件已保留`;
+      if (!warnings.includes(msg)) warnings.push(msg);
+    }
+  }
   let danmakuCount = 0;
   if (options.danmaku) {
     const dm = await saveDanmaku(stem, sub);

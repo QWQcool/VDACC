@@ -11,15 +11,15 @@
  */
 import { safeName } from '../../../../ts/src/core/naming';
 import { firstUrl, platformOf } from '../../../../ts/src/core/platform';
-import { requireBili, subtitleLanguage } from '../../../../ts/src/core/bili_options';
-import type { AudioFormat, BiliSidecarStatus } from '../../../../ts/src/core/types';
+import { normalizeSubtitleOptions, requireBili } from '../../../../ts/src/core/bili_options';
+import type { AudioFormat, BiliSidecarStatus, SubtitleFormat } from '../../../../ts/src/core/types';
 import { currentLimitBytesPerSec, parseLimit, setLimitBytesPerSec } from '../../../../ts/src/core/rate';
 import { activeDestCount, releaseDest, reserveDest } from '../../../../ts/src/core/dest';
 import { CookieJar, request } from '../../../../ts/src/core/http';
 import { runOperation } from '../../../../ts/src/core/operation';
 import { readId3v2 } from '../../../../ts/src/core/tags';
 import { planAlbum } from '../../../../ts/src/core/album';
-import { previewDouyin, probeDouyin } from '../../../../ts/src/engines/douyin';
+import { previewDouyin, probeDouyin } from '../../../../ts/src/engines/douyin_probe';
 import { bytesToBase64, createHash, randomBytes } from '../shims/crypto';
 import { md5Hex, toBytes, toHex } from '../shims/md5';
 import { BridgeError, call, pendingBridgeCalls, setBridgeTransport } from '../shims/bridge';
@@ -34,7 +34,8 @@ import {
 } from './netease';
 import {
   aggregateProgress, bucketOf, chooseFormat as chooseBilibiliFormat, countDanmaku,
-  downloadBilibili, foldDash, parseContentRangeTotal, parseTarget, probeBilibili, srtTime, toSrt,
+  downloadBilibili, foldDash, parseContentRangeTotal, parseTarget, probeBilibili,
+  srtTime, subtitleSuffix, toSrt, toSubtitleJson, toTxt,
 } from './bilibili';
 import { downloadKuwo, probeKuwo, parseRid, toLrc } from './kuwo';
 import {
@@ -224,6 +225,13 @@ function bilibiliChecks(): Check[] {
   checks.push(check('toSrt 序号与时间轴', srt.split('\n').slice(0, 3).join('|'),
     '1|00:00:01,000 --> 00:00:02,500|第一句'));
   checks.push(check('toSrt 去掉 \\r', srt.includes('\r'), false));
+  checks.push(check('toTxt 按条换行', toTxt([{ content: '第一句\r' }, { content: '第二句' }]), '第一句\n第二句\n'));
+  const subJson = JSON.parse(toSubtitleJson([{ from: 1, to: 2.5, content: '第一句' }], {
+    bvid: 'BV1xx', cid: 111, lang: 'zh-CN', ai: false,
+  }));
+  checks.push(check('toSubtitleJson 元信息与毫秒时间戳',
+    `${subJson.cid}|${subJson.lang}|${subJson.cues[0].from_ms}|${subJson.cues[0].to_ms}`, '111|zh-CN|1000|2500'));
+  checks.push(check('subtitleSuffix 支持多格式', subtitleSuffix('zh-CN', 'json'), '.zh-CN.json'));
 
   checks.push(check('countDanmaku 数 <d 标签', countDanmaku('<d p="1">a</d><d p="2">b</d>'), 2));
   checks.push(check('parseContentRangeTotal 取总数', parseContentRangeTotal('bytes 0-0/21154992'), 21_154_992));
@@ -528,7 +536,10 @@ export type DownloadResult = BiliSidecarStatus & {
 };
 
 /** 附属产物开关：界面提交任务时带上（与桌面端 `/api/jobs` 的字段同名）。 */
-export type SidecarOptions = { subs?: boolean; subLang?: string; chapters?: boolean; danmaku?: boolean; cover?: boolean };
+export type SidecarOptions = {
+  subs?: boolean; subLang?: string; subLangs?: string[]; subFormats?: SubtitleFormat[];
+  chapters?: boolean; danmaku?: boolean; cover?: boolean;
+};
 
 export type DownloadHooks = {
   onProgress?: (bytes: number, total: number) => void;
@@ -699,14 +710,15 @@ export async function downloadAny(
   sidecars: SidecarOptions = {},
 ): Promise<DownloadResult> {
   const target = firstUrl(text) || (text || '').trim();
-  const subLang = subtitleLanguage(sidecars.subLang);
-  if (formatId === 'subtitle' || subLang || sidecars.chapters) requireBili(target);
+  const subOpts = normalizeSubtitleOptions(sidecars.subLang, sidecars.subLangs, sidecars.subFormats);
+  if (formatId === 'subtitle' || subOpts.subLang || subOpts.subLangs?.length || subOpts.subFormats?.length
+    || sidecars.chapters) requireBili(target);
   const platform = platformOf(target);
   if (platform === 'netease') return downloadNetease(target, formatId, hooks);
   if (platform === 'bilibili') {
     return downloadBilibili(target, formatId, hooks, {
       subs: sidecars.subs,
-      subLang,
+      ...subOpts,
       chapters: sidecars.chapters,
       danmaku: sidecars.danmaku,
     });

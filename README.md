@@ -115,14 +115,16 @@ bun ts/src/cli.ts get   "<链接>" --limit 2M
 # 只列当前 P 的语言和章节
 bun ts/src/cli.ts probe "BV15E411p7Da?p=2" --inspect-only --json
 # 只取英文 SRT，无需 ffmpeg
-bun ts/src/cli.ts get "BV15E411p7Da?p=2" --format subtitle --sub-lang en-US --json
+bun ts/src/cli.ts get "BV15E411p7Da?p=2" --format subtitle --sub-lang zh-CN,en-US --sub-format srt,txt,json --json
+# 批量预览或下载分 P 范围（--force 跳过档案复用强制重拉）
+bun ts/src/cli.ts batch "https://www.bilibili.com/video/BV15E411p7Da/" --parts 1-3 --format subtitle --sub-lang zh-CN,en-US --sub-format srt,json --json
 # 音轨加人工中文字幕
 bun ts/src/cli.ts get "BV15E411p7Da?p=1" --format audio --sub-lang zh-CN
 # 正片附带自动选取的字幕，并封装平台提供的章节
 bun ts/src/cli.ts get "BV1d8411e7LV" --subs --chapters
 ```
 
-`--sub-lang` 使用当前 P 的 `media.subtitleTracks[].lang` 原值，指定后只取该语言。人工中文 `zh-CN` 和 AI 中文 `ai-zh` 分别保存。省略语言时依次尝试人工中文、其他人工、AI 中文、其他 AI。单取字幕遇到缺轨会明确失败，随媒体下载时缺件原因见 `artifacts`。
+`--sub-lang` 使用当前 P 的 `media.subtitleTracks[].lang` 原值（支持逗号分隔多选），指定后只取对应语言且不静默退回 AI 轨；`--sub-format` 可选 `srt,txt,json`。人工中文 `zh-CN` 和 AI 中文 `ai-zh` 分别保存。省略语言时依次尝试人工中文、其他人工、AI 中文、其他 AI。至少一轨落盘即完成，缺轨及缺失原因见 `artifacts` 与 `warnings`。
 
 章节封装用于桌面视频，`chapterStatus` 和 `chapterCount` 报告实际结果。Android 本地支持查轨和按语言取字幕，需封装章节时可连接电脑。
 
@@ -268,7 +270,7 @@ vdl serve --allow-origin http://localhost:5173   # 允许 infOS 开发源调用
 
 ## 给 Agent 用（MCP）
 
-`ts/src/mcp.ts` 通过 stdio MCP 提供五个工具。
+`ts/src/mcp.ts` 通过 stdio MCP 提供七个工具。
 
 | 工具 | 作用 |
 |---|---|
@@ -277,6 +279,8 @@ vdl serve --allow-origin http://localhost:5173   # 允许 infOS 开发源调用
 | `get` | 下载；`wait_ms` 内完成就直接回路径，否则回 `job_id` |
 | `album` | 专辑/歌单/收藏夹/合集的一批条目（含 `hasMore`） |
 | `jobs` | 列出最近任务、查单项、取消或重试 |
+| `batch` | 多链接、分 P 范围、收藏夹/合集与歌单的预览、分段入队、取消与按缺件重试 |
+| `read` | 分页读取授权输出目录内已登记的字幕、歌词与弹幕文本（禁止任意路径） |
 
 **同一台电脑上接手任务。** 4.0 起，同一用户、同一份任务历史的 Web 和 MCP 自动共享后台。
 先打开桌面服务时，任务由该服务运行，下载期间请保持服务窗口打开。
@@ -337,7 +341,7 @@ VDACC\
 │  │  ├─ core\        契约层：types / platform / config / http / progress / cancel / rate
 │  │  └─ engines\     douyin / netease / qq / kuwo / kugou / bilibili(_api) / generic(yt-dlp)
 │  ├─ tests\          bun test
-│  └─ src\mcp.ts      MCP server（stdio，五个工具）
+│  └─ src\mcp.ts      MCP server（stdio，七个工具）
 ├─ web\               Vue 3 界面（默认入口 /）
 ├─ legacy\python\     Python 归档：vdl / skill / tests / tools / dy_* / VDACC.bat（冻结）
 ├─ docs\              CHANGELOG.md / music-channels.md / design\

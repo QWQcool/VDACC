@@ -307,20 +307,29 @@
                   </label>
                   <span class="section-label" style="letter-spacing:0">{{ t('partList') }}</span>
                   <span class="num" v-if="isBatch">{{ checkedParts.length }} / {{ result.media.parts.length }}</span>
+                  <div v-if="isBatch && batchesSupported" class="batch-range">
+                    <input class="input" v-model="partRangeInput" :placeholder="t('partRange')" @keyup.enter="applyPartRange">
+                    <button type="button" class="btn ghost sm" @click="applyPartRange">{{ t('applyRange') }}</button>
+                  </div>
                   <span class="num" v-if="estimated" style="margin-left:auto">{{ t('estimated') }} {{ size(estimated) }}</span>
                 </div>
-                <p class="batch-limit" v-if="result.media.parts.length > 20">{{ t('limitHint') }}</p>
-                <div class="subtitle-tools" v-if="result.platform === 'bilibili' && isBatch">
-                  <label v-if="result.media.subtitleTracks?.length">
-                    {{ t('batchLanguage') }}
-                    <select class="input" v-model="batchLanguage" @change="applyLanguage" data-testid="batch-language">
-                      <option value="">{{ t('autoTrack') }}</option>
-                      <option v-for="track in result.media.subtitleTracks" :key="track.lang" :value="track.lang">
-                        {{ track.label }} · {{ track.lang }}
-                      </option>
-                    </select>
-                  </label>
-                  <button class="btn ghost sm" data-testid="batch-subtitles"
+                <p class="batch-limit" v-if="result.media.parts.length > 20 && !batchesSupported">{{ t('limitHint') }}</p>
+                <div class="subtitle-tools" v-if="result.platform === 'bilibili'">
+                  <div class="sub-chip-group" data-testid="sub-formats">
+                    <span>{{ t('subFormats') }}</span>
+                    <button v-for="fmt in ['srt', 'txt', 'json']" :key="fmt" type="button" class="chip"
+                            :data-testid="'sub-format-' + fmt" :class="{ on: subFormats.includes(fmt) }"
+                            @click="toggleSubFormat(fmt)">{{ fmt.toUpperCase() }}</button>
+                  </div>
+                  <div class="sub-chip-group" v-if="isBatch && result.media.subtitleTracks?.length" data-testid="batch-language">
+                    <span>{{ t('batchLanguage') }}</span>
+                    <button type="button" class="chip" :class="{ on: !batchLanguages.length }"
+                            @click="clearBatchLanguages">{{ t('autoTrack') }}</button>
+                    <button v-for="track in result.media.subtitleTracks" :key="track.lang" type="button" class="chip"
+                            :class="{ on: batchLanguages.includes(track.lang) }"
+                            @click="toggleBatchLanguage(track.lang)">{{ track.label }} · {{ track.lang }}</button>
+                  </div>
+                  <button v-if="isBatch" class="btn ghost sm" data-testid="batch-subtitles"
                           :disabled="busy || submitting || !checkedParts.length"
                           @click="downloadBili(['subtitle'])">{{ t('batchSubs') }}</button>
                 </div>
@@ -351,17 +360,18 @@
                               :disabled="partTracks[p.index]?.loading" @click="inspectPart(p)">
                         {{ partTracks[p.index]?.loading ? t('probing') : t('inspectSubs') }}
                       </button>
-                      <select v-if="partTracks[p.index]?.subtitleTracks?.length" class="input"
-                              :aria-label="'P' + p.index + ' ' + t('subs')" :value="optOf(p.index).subLang || ''"
-                              @change="setPartLanguage(p.index, $event.target.value)">
-                        <option value="">{{ t('autoTrack') }}</option>
-                        <option v-for="track in partTracks[p.index].subtitleTracks" :key="track.lang" :value="track.lang">
-                          {{ track.label }} · {{ track.lang }}
-                        </option>
-                        <option v-if="optOf(p.index).subLang && !partTracks[p.index].subtitleTracks.some(x => x.lang === optOf(p.index).subLang)"
-                                :value="optOf(p.index).subLang">{{ optOf(p.index).subLang }} · {{ t('missingTrack') }}</option>
-                      </select>
-                      <span v-else-if="optOf(p.index).subLang">{{ optOf(p.index).subLang }}</span>
+                      <span v-if="partTracks[p.index]?.subtitleTracks?.length" class="sub-chip-group"
+                            :aria-label="'P' + p.index + ' ' + t('subs')">
+                        <button type="button" class="chip" :class="{ on: !(optOf(p.index).subLangs || []).length }"
+                                @click="clearPartLanguages(p.index)">{{ t('autoTrack') }}</button>
+                        <button v-for="track in partTracks[p.index].subtitleTracks" :key="track.lang" type="button" class="chip"
+                                :class="{ on: (optOf(p.index).subLangs || []).includes(track.lang) }"
+                                @click="togglePartLanguage(p.index, track.lang)">{{ track.label }} · {{ track.lang }}</button>
+                        <button v-for="lang in (optOf(p.index).subLangs || []).filter(x => !partTracks[p.index].subtitleTracks.some(t => t.lang === x))"
+                                :key="'missing-' + lang" type="button" class="chip on"
+                                @click="togglePartLanguage(p.index, lang)">{{ lang }} · {{ t('missingTrack') }}</button>
+                      </span>
+                      <span v-else-if="(optOf(p.index).subLangs || []).length">{{ (optOf(p.index).subLangs || []).join(', ') }}</span>
                       <button type="button" class="chip" :disabled="busy || submitting"
                               @click="downloadBili(['subtitle'], p)">{{ t('subsOnly') }}</button>
                       <span class="help" v-if="partTracks[p.index]?.subtitleReason">{{ partTracks[p.index].subtitleReason }}</span>
@@ -478,7 +488,7 @@
             </section>
 
             <!-- 任务 -->
-            <section class="card" id="jobs" v-if="jobs.length">
+            <section class="card" id="jobs" v-if="jobs.length || batches.length">
               <div class="card-head">
                 <h2>{{ t('jobs') }}</h2>
                 <span class="en">QUEUE</span>
@@ -490,6 +500,26 @@
                   {{ t('clearFinished') }}
                 </button>
                 <span class="section-label">{{ jobs.length }}</span>
+              </div>
+
+              <div v-if="batches.length" class="batch-list">
+                <div class="group-label">{{ t('batches') }} · {{ batches.length }}</div>
+                <div class="job" v-for="b in batches" :key="b.id" :data-batch-id="b.id">
+                  <div class="job-top">
+                    <span class="name">{{ b.title }}</span>
+                    <span :class="['state', b.status]">{{ batchStatusLabel(b.status) }}</span>
+                  </div>
+                  <div class="job-meta">
+                    <span>{{ b.counts.done }} / {{ b.counts.total }}</span>
+                    <span v-if="b.counts.skipped">{{ t('batchSkipped') }} {{ b.counts.skipped }}</span>
+                    <span v-if="b.counts.failed">{{ t('batchFailed') }} {{ b.counts.failed }}</span>
+                    <span class="mono">{{ b.id }}</span>
+                  </div>
+                  <div class="job-actions">
+                    <button class="btn ghost sm" v-if="b.status === 'running'" @click="cancelBatch(b.id)">{{ t('batchCancel') }}</button>
+                    <button class="btn ghost sm" v-else-if="b.counts.failed || b.counts.cancelled" @click="retryBatch(b.id)">{{ t('batchRetry') }}</button>
+                  </div>
+                </div>
               </div>
 
               <template v-for="(j, i) in orderedJobs" :key="j.id">
@@ -509,7 +539,7 @@
                   <span>{{ j.formatId || '—' }}</span>
                   <span v-if="j.actualFormat">{{ t('actualQuality') }} {{ j.actualFormat.label }}</span>
                   <span v-if="j.imageFiles">{{ t('savedImages') }} {{ j.imageFiles.length + (j.detailImageFiles || []).length }} · {{ size(j.imageBytes) }}</span>
-                  <span v-if="j.srtLang && j.srtCount">{{ t('subs') }} {{ j.srtLang }}</span>
+                  <span v-if="j.srtLang && j.srtCount">{{ t('subs') }} {{ j.subtitles?.length > 1 ? j.subtitles.filter(s => s.status === 'saved').length + '/' + j.subtitles.length : j.srtLang }}</span>
                   <span v-if="j.chapterStatus === 'embedded'">{{ t('chapterCount') }} {{ j.chapterCount }}</span>
                   <span>{{ size(j.bytes) }}<template v-if="j.total"> / {{ size(j.total) }}</template></span>
                   <span>{{ j.percent }}%</span>
@@ -522,6 +552,14 @@
                   <div class="picture-result" v-for="file in pictureResults(j)" :key="file.kind + file.index">
                     {{ t(file.kind === 'image' ? 'shopImages' : 'shopDetail') }} {{ file.index }} · {{ file.path || file.reason }}
                     <button v-if="file.status === 'missing'" class="btn ghost sm" @click="retry(j.id, file)">{{ t('retryImage') }}</button>
+                  </div>
+                </details>
+                <details v-if="subtitleResults(j).length > 1 || subtitleResults(j).some(s => s.status === 'missing')"
+                         :open="subtitleResults(j).some(s => s.status === 'missing')">
+                  <summary>{{ t('subtitleResults') }}</summary>
+                  <div class="picture-result" v-for="(sub, idx) in subtitleResults(j)"
+                       :key="(sub.language || '') + '-' + (sub.subtitleFormat || sub.ext || idx)">
+                    {{ sub.language || t('autoTrack') }} · {{ (sub.subtitleFormat || sub.ext || 'srt').toUpperCase() }} · {{ sub.path || sub.reason }}
                   </div>
                 </details>
                 <div class="bar" :class="{ done: j.status === 'done', fail: j.status === 'failed' }">

@@ -48,6 +48,12 @@ describe('任务去重判定', () => {
     expect(matchActiveJob(sub, { url: 'u', formatId: 'subtitle', subLang: 'zh-CN' })).toBe('reuse');
     expect(matchActiveJob(sub, { ...sub, subLang: 'en' })).toBeNull();
     expect(matchActiveJob(sub, { ...sub, subLang: 'zh-cn' })).toBe('conflict');
+    const multi = { ...job('running', 'u', 'subtitle'), subLangs: ['zh-CN', 'en'], subFormats: ['srt', 'txt'] as const, subs: true };
+    expect(matchActiveJob(multi, { url: 'u', formatId: 'subtitle', subLangs: ['en', 'zh-CN'], subFormats: ['txt', 'srt'] })).toBe('reuse');
+    expect(matchActiveJob(sub, { url: 'u', formatId: 'subtitle', subLangs: ['zh-CN'] })).toBe('reuse');
+    expect(matchActiveJob(multi, { url: 'u', formatId: 'subtitle', subLang: 'ja' })).toBeNull();
+    expect(matchActiveJob(sub, { url: 'u', formatId: 'subtitle', subLang: 'zh-CN', subFormats: ['txt', 'json'] })).toBeNull();
+    expect(matchActiveJob(multi, { url: 'u', formatId: 'subtitle', subLangs: ['en', 'ja'] })).toBe('conflict');
     const selection = { ...job('running'), imageIndices: [1] };
     expect(matchActiveJob(selection, { ...selection })).toBe('reuse');
     expect(matchActiveJob(selection, { ...selection, imageIndices: [2] })).toBeNull();
@@ -79,6 +85,34 @@ describe('任务去重判定', () => {
       expect(reusableHistory(done, request, root)).toBe(false);
       rmSync(cover);
       expect(reusableHistory(done, request, root)).toBe(false);
+
+      const zhSrt = join(root, 'sub.zh-CN.srt');
+      const zhJson = join(root, 'sub.zh-CN.json');
+      const enSrt = join(root, 'sub.en.srt');
+      const enJson = join(root, 'sub.en.json');
+      for (const f of [zhSrt, zhJson, enSrt, enJson]) writeFileSync(f, 'data');
+      const subBase = {
+        kind: 'subtitle' as const, platform: 'bilibili', sourceId: 'BV1', requestedFormat: 'subtitle',
+        actualFormat: 'subtitle', cid: 111, bytes: 4, status: 'saved' as const, reason: null,
+      };
+      const subReq = { url: 'u', formatId: 'subtitle', subLangs: ['zh-CN', 'en'], subFormats: ['srt', 'json'] as const, subs: true };
+      const subDone: Job = {
+        ...subReq, id: 's1', status: 'done', path: zhSrt, percent: 100, bytes: 16, total: 16,
+        createdAt: 1, finishedAt: Date.now(), artifacts: [
+          { ...subBase, language: 'zh-CN', subtitleFormat: 'srt', ext: 'srt', path: zhSrt },
+          { ...subBase, language: 'zh-CN', subtitleFormat: 'json', ext: 'json', path: zhJson },
+          { ...subBase, language: 'en', subtitleFormat: 'srt', ext: 'srt', path: enSrt },
+          { ...subBase, language: 'en', subtitleFormat: 'json', ext: 'json', path: enJson },
+        ],
+      };
+      expect(reusableHistory(subDone, { ...subReq, subLangs: ['en', 'zh-CN'], subFormats: ['json', 'srt'] }, root)).toBe(true);
+      expect(reusableHistory(subDone, { ...subReq, subFormats: ['srt', 'txt', 'json'] }, root)).toBe(false);
+      expect(reusableHistory({
+        ...subDone,
+        artifacts: [...subDone.artifacts!.slice(0, 3), { ...subBase, language: 'en', subtitleFormat: 'json', ext: 'json', path: null, bytes: null, status: 'missing', reason: 'missing' }],
+      }, subReq, root)).toBe(false);
+      rmSync(enJson);
+      expect(reusableHistory(subDone, subReq, root)).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

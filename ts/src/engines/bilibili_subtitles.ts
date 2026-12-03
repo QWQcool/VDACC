@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 import { request } from '../core/http';
-import { format, type BiliChapter, type BiliSubtitleTrack, type ProbeResult, type SubtitleStatus } from '../core/types';
+import {
+  format, SUBTITLE_FORMATS,
+  type BiliChapter, type BiliSubtitleFile, type BiliSubtitleTrack, type ProbeResult,
+  type SubtitleFormat, type SubtitleStatus,
+} from '../core/types';
 
 const REFERER = 'https://www.bilibili.com/';
 
@@ -30,6 +34,10 @@ export interface SubtitleResult {
   srtCount: number;
   srtLang: string | null;
   srtReason: string | null;
+}
+
+export interface MultiSubtitleResult extends SubtitleResult {
+  subtitles: BiliSubtitleFile[];
 }
 
 export function noSubtitle(cid?: number): SubtitleResult {
@@ -148,8 +156,9 @@ export async function inspectPlayer(probe: ProbeResult, target: SubtitleTarget, 
 }
 
 /** 防止语言码进入路径时与其它语言重名。平台常用语言码保持原样。 */
-export function subtitleSuffix(language?: string): string {
-  return language ? '.' + encodeURIComponent(language).replace(/\./g, '%2E') + '.srt' : '.srt';
+export function subtitleSuffix(language?: string, subtitleFormat: SubtitleFormat = 'srt'): string {
+  const ext = SUBTITLE_FORMATS.includes(subtitleFormat) ? subtitleFormat : 'srt';
+  return language ? '.' + encodeURIComponent(language).replace(/\./g, '%2E') + '.' + ext : '.' + ext;
 }
 
 /** 丢弃空行、倒序或无时间的条目，防止只有序号和时间码的文件被计为成功。 */
@@ -167,54 +176,238 @@ function parseCues(body: unknown): Cue[] {
   return lines.sort((a, b) => a.from - b.from);
 }
 
-/** 下载和端上发布共用校验。写盘失败与轨道无关，此时换语言没有帮助。 */
+function serializeSubtitle(
+  lines: Cue[],
+  subtitleFormat: SubtitleFormat,
+  target: SubtitleTarget,
+  track: Track,
+): string {
+  if (subtitleFormat === 'srt') return toSrt(lines);
+  if (subtitleFormat === 'txt') return toTxt(lines);
+  return toSubtitleJson(lines, {
+    bvid: target.bvid, aid: target.aid, cid: target.cid ?? null, epId: target.epId,
+    lang: track.lang, label: track.label, ai: track.ai,
+  });
+}
+
+async function fetchTrackCues(
+  track: Track,
+  durationMs: number,
+): Promise<{ ok: true; lines: Cue[] } | { ok: false; status: SubtitleStatus; reason: string }> {
+  let response: Response;
+  try {
+    const url = new URL(track.url, REFERER);
+    if (!['http:', 'https:'].includes(url.protocol)) throw new Error('invalid subtitle URL');
+    response = await request(url.href, { headers: { Referer: REFERER } });
+  } catch {
+    return { ok: false, status: 'request_failed', reason: '字幕正文请求失败，稍后可重取' };
+  }
+  if (!response.ok) {
+    return { ok: false, status: 'request_failed', reason: `字幕正文 HTTP ${response.status}` };
+  }
+  const json = await response.json().catch(() => null) as { body?: unknown } | null;
+  const lines = parseCues(json?.body);
+  if (!lines.length) {
+    return { ok: false, status: 'invalid_content', reason: '字幕正文为空或格式无效' };
+  }
+  const fits = subtitleFits(lines, durationMs);
+  if (!fits.ok) {
+    return { ok: false, status: 'invalid_timeline', reason: `平台返回的字幕与本视频对不上：${fits.reason}` };
+  }
+  return { ok: true, lines };
+}
+
+/** 一次播放器查询导出多语言、多格式字幕；指定轨绝不静默回退到其他语言或 AI 轨。 */
+export async function saveBiliSubtitles(
+  target: SubtitleTarget,
+  api: PlayerApi,
+  publish: (language: string | undefined, format: SubtitleFormat, text: string) => Promise<string>,
+  options: {
+    languages?: string[];
+    formats?: SubtitleFormat[];
+    player?: PlayerInfo;
+    existing?: (language: string | undefined, format: SubtitleFormat) => BiliSubtitleFile | null;
+  } = {},
+): Promise<MultiSubtitleResult> {
+  const formats: SubtitleFormat[] = [];
+  for (const item of options.formats || []) {
+    if (SUBTITLE_FORMATS.includes(item) && !formats.includes(item)) formats.push(item);
+  }
+  if (!formats.length) formats.push('srt');
+
+  const languages: string[] = [];
+  for (const item of options.languages || []) {
+    const clean = typeof item === 'string' ? item.trim() : '';
+    if (clean && !languages.includes(clean)) languages.push(clean);
+  }
+
+  const cid = target.cid ?? null;
+  const reused = new Map<string, BiliSubtitleFile>();
+  let allHit = true;
+  if (options.existing) {
+    const probes: Array<string | undefined> = languages.length ? languages : [undefined];
+    for (const lang of probes) {
+      for (const fmt of formats) {
+        const hit = options.existing(lang, fmt);
+        if (hit && hit.status === 'saved' && hit.path) {
+          reused.set(`${lang ?? ''}\0${fmt}`, { ...hit, cid: hit.cid ?? cid, format: fmt, status: 'saved', reason: null, skipped: true });
+        } else {
+          allHit = false;
+        }
+      }
+    }
+  } else {
+    allHit = false;
+  }
+
+  const finalize = (subtitles: BiliSubtitleFile[], fallbackStatus?: SubtitleStatus, fallbackReason?: string | null): MultiSubtitleResult => {
+    const saved = subtitles.filter((s) => s.status === 'saved' && s.path);
+    if (saved.length) {
+      const primary = saved.find((s) => s.format === 'srt') || saved[0];
+      return {
+        srtStatus: 'saved', srtCid: primary.cid, srt: primary.path, srtCount: primary.count,
+        srtLang: primary.lang, srtReason: null, subtitles,
+      };
+    }
+    const first = subtitles[0] || {
+      status: fallbackStatus || ('no_tracks' as SubtitleStatus),
+      lang: null,
+      reason: fallbackReason ?? '没有可用字幕',
+    };
+    return {
+      srtStatus: first.status, srtCid: cid, srt: null, srtCount: 0,
+      srtLang: first.lang, srtReason: first.reason, subtitles,
+    };
+  };
+
+  if (allHit && reused.size) {
+    const ordered: BiliSubtitleFile[] = [];
+    const probes: Array<string | undefined> = languages.length ? languages : [undefined];
+    for (const lang of probes) {
+      for (const fmt of formats) ordered.push(reused.get(`${lang ?? ''}\0${fmt}`)!);
+    }
+    return finalize(ordered);
+  }
+
+  const info = options.player || await readPlayer(target, api);
+  if (info.failure) {
+    const reqList: Array<string | null> = languages.length ? languages : [null];
+    const subtitles: BiliSubtitleFile[] = [];
+    for (const req of reqList) {
+      for (const fmt of formats) {
+        const hit = reused.get(`${req ?? ''}\0${fmt}`);
+        if (hit) { subtitles.push(hit); continue; }
+        subtitles.push({
+          cid, lang: req, requestedLang: req, format: fmt,
+          status: info.failure.srtStatus, path: null, count: 0, reason: info.failure.srtReason,
+        });
+      }
+    }
+    return finalize(subtitles, info.failure.srtStatus, info.failure.srtReason);
+  }
+
+  const subtitles: BiliSubtitleFile[] = [];
+  const writeTrackFormats = async (
+    track: Track,
+    lines: Cue[],
+    publishLang: string | undefined,
+    requestedLang: string | null,
+  ) => {
+    for (const fmt of formats) {
+      const hit = reused.get(`${publishLang ?? ''}\0${fmt}`);
+      if (hit && (!publishLang ? hit.lang === track.lang : true)) {
+        subtitles.push(hit);
+        continue;
+      }
+      const text = serializeSubtitle(lines, fmt, target, track);
+      try {
+        const path = await publish(publishLang, fmt, text);
+        subtitles.push({
+          cid, lang: track.lang, requestedLang, label: track.label, ai: track.ai,
+          format: fmt, status: 'saved', path, count: lines.length, reason: null,
+        });
+      } catch {
+        subtitles.push({
+          cid, lang: track.lang, requestedLang, label: track.label, ai: track.ai,
+          format: fmt, status: 'write_failed', path: null, count: 0,
+          reason: '字幕写入失败，请检查输出目录与可用空间',
+        });
+      }
+    }
+  };
+
+  if (!languages.length) {
+    let firstFailure: { lang: string; label: string; ai: boolean; status: SubtitleStatus; reason: string } | undefined;
+    let resolvedTrack = false;
+    for (const track of info.tracks) {
+      const loaded = await fetchTrackCues(track, target.durationMs);
+      if (!loaded.ok) {
+        firstFailure ??= { lang: track.lang, label: track.label, ai: track.ai, status: loaded.status, reason: loaded.reason };
+        continue;
+      }
+      resolvedTrack = true;
+      await writeTrackFormats(track, loaded.lines, undefined, null);
+      break;
+    }
+    if (!resolvedTrack && firstFailure) {
+      for (const fmt of formats) {
+        const hit = reused.get(`\0${fmt}`);
+        if (hit) { subtitles.push(hit); continue; }
+        subtitles.push({
+          cid, lang: firstFailure.lang, requestedLang: null, label: firstFailure.label, ai: firstFailure.ai,
+          format: fmt, status: firstFailure.status, path: null, count: 0, reason: firstFailure.reason,
+        });
+      }
+    }
+  } else {
+    const availableText = info.tracks.map((t) => t.lang).join('、');
+    for (const reqLang of languages) {
+      if (formats.every((fmt) => reused.has(`${reqLang}\0${fmt}`))) {
+        for (const fmt of formats) subtitles.push(reused.get(`${reqLang}\0${fmt}`)!);
+        continue;
+      }
+      const track = info.tracks.find((t) => t.lang === reqLang);
+      if (!track) {
+        const reason = `没有指定字幕轨 ${reqLang}，可用语言：${availableText}`;
+        for (const fmt of formats) {
+          const hit = reused.get(`${reqLang}\0${fmt}`);
+          if (hit) { subtitles.push(hit); continue; }
+          subtitles.push({
+            cid, lang: reqLang, requestedLang: reqLang, format: fmt,
+            status: 'language_unavailable', path: null, count: 0, reason,
+          });
+        }
+        continue;
+      }
+      const loaded = await fetchTrackCues(track, target.durationMs);
+      if (!loaded.ok) {
+        for (const fmt of formats) {
+          const hit = reused.get(`${reqLang}\0${fmt}`);
+          if (hit) { subtitles.push(hit); continue; }
+          subtitles.push({
+            cid, lang: track.lang, requestedLang: reqLang, label: track.label, ai: track.ai,
+            format: fmt, status: loaded.status, path: null, count: 0, reason: loaded.reason,
+          });
+        }
+        continue;
+      }
+      await writeTrackFormats(track, loaded.lines, reqLang, reqLang);
+    }
+  }
+
+  return finalize(subtitles);
+}
+
+/** 兼容旧单轨接口：下载和端上发布共用校验。 */
 export async function saveBiliSubtitle(
   target: SubtitleTarget, api: PlayerApi, publish: (text: string) => Promise<string>,
   language?: string, player?: PlayerInfo,
 ): Promise<SubtitleResult> {
-  const info = player || await readPlayer(target, api);
-  if (info.failure) return info.failure;
-  const tracks = language ? info.tracks.filter(track => track.lang === language) : info.tracks;
-  if (!tracks.length) return {
-    ...noSubtitle(target.cid), srtStatus: 'language_unavailable',
-    srtReason: `没有指定字幕轨 ${language}，可用语言：${info.tracks.map(t => t.lang).join('、')}`,
-  };
-  let firstFailure: SubtitleResult | undefined;
-  for (const track of tracks) {
-    const result = { ...noSubtitle(target.cid), srtLang: track.lang };
-    const fail = (srtStatus: SubtitleStatus, srtReason: string) => ({ ...result, srtStatus, srtReason });
-    let response: Response;
-    try {
-      const url = new URL(track.url, REFERER);
-      if (!['http:', 'https:'].includes(url.protocol)) throw new Error('invalid subtitle URL');
-      response = await request(url.href, { headers: { Referer: REFERER } });
-    } catch {
-      firstFailure ??= fail('request_failed', '字幕正文请求失败，稍后可重取');
-      continue;
-    }
-    if (!response.ok) {
-      firstFailure ??= fail('request_failed', `字幕正文 HTTP ${response.status}`);
-      continue;
-    }
-    const json = await response.json().catch(() => null) as { body?: unknown } | null;
-    const lines = parseCues(json?.body);
-    if (!lines.length) {
-      firstFailure ??= fail('invalid_content', '字幕正文为空或格式无效');
-      continue;
-    }
-    const fits = subtitleFits(lines, target.durationMs);
-    if (!fits.ok) {
-      firstFailure ??= fail('invalid_timeline', `平台返回的字幕与本视频对不上：${fits.reason}`);
-      continue;
-    }
-    try {
-      const srt = await publish(toSrt(lines));
-      return { ...result, srtStatus: 'saved', srt, srtCount: lines.length };
-    } catch {
-      return fail('write_failed', '字幕写入失败，请检查输出目录与可用空间');
-    }
-  }
-  return firstFailure!;
+  const { subtitles: _all, ...single } = await saveBiliSubtitles(
+    target, api, (_lang, _fmt, text) => publish(text),
+    { languages: language ? [language] : undefined, formats: ['srt'], player },
+  );
+  return single;
 }
 
 /** 两端共用播放器的公开字幕查询格式。取不到参数就明确失败，避免退回会串稿的旧接口。 */
@@ -276,4 +469,38 @@ export function toSrt(body: Array<{ from: number; to: number; content: string }>
   return (body || []).map((line, i) =>
     `${i + 1}\n${srtTime(line.from)} --> ${srtTime(line.to)}\n` +
     `${String(line.content || '').replace(/\r/g, '')}\n`).join('\n');
+}
+
+/** B站字幕 → 纯文本（按条换行，去掉 \\r）。 */
+export function toTxt(body: Array<{ content: string }>): string {
+  const lines = (body || []).map((line) => String(line.content || '').replace(/\r/g, '')).filter(Boolean);
+  return lines.length ? lines.join('\n') + '\n' : '';
+}
+
+/** B站字幕 → 带毫秒与 SRT 时间码的结构化 JSON，供外部 Agent 消费。 */
+export function toSubtitleJson(
+  body: Array<{ from: number; to: number; content: string }>,
+  meta: { bvid?: string; aid?: number; cid?: number | null; epId?: string; lang: string; label?: string; ai: boolean },
+): string {
+  const payload = {
+    schema: 1,
+    platform: 'bilibili',
+    ...(meta.bvid ? { bvid: meta.bvid } : {}),
+    ...(meta.aid ? { aid: meta.aid } : {}),
+    ...(meta.epId ? { epId: meta.epId } : {}),
+    cid: meta.cid ?? null,
+    lang: meta.lang,
+    label: meta.label || meta.lang,
+    ai: meta.ai,
+    count: (body || []).length,
+    cues: (body || []).map((line, i) => ({
+      index: i + 1,
+      from_ms: Math.max(0, Math.round(line.from * 1000)),
+      to_ms: Math.max(0, Math.round(line.to * 1000)),
+      from: srtTime(line.from),
+      to: srtTime(line.to),
+      content: String(line.content || '').replace(/\r/g, ''),
+    })),
+  };
+  return JSON.stringify(payload, null, 2) + '\n';
 }

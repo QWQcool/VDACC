@@ -17,9 +17,9 @@ import { spawn } from 'node:child_process';
 import { discoverBackend, waitForBackend, waitForShutdown, type Endpoint } from './core/backend';
 import { createInterface } from 'node:readline';
 import { firstUrl, platformOf } from './core/platform';
-import { requireBili, subtitleLanguage } from './core/bili_options';
+import { normalizeSubtitleOptions, requireBili, wantsSubtitles } from './core/bili_options';
 import { fail as failBody, VdlError } from './core/errors';
-import { MUSIC_SITES, shopImageFields, type CollectionPage, type Job } from './core/types';
+import { MUSIC_SITES, shopImageFields, SUBTITLE_FORMATS, type CollectionPage, type Job } from './core/types';
 import { shopSelection } from './core/shop_selection';
 import { COLLECTION_PAGE_SIZE } from './engines/bilibili_collection';
 
@@ -76,8 +76,9 @@ export const TOOLS: ToolDef[] = [
     name: 'get',
     description:
       '按档位下载到本机输出目录。B站 会本地合并音视频（需要 ffmpeg）；'
+      + 'B站字幕支持 sub_langs 多语言和 sub_formats 多格式（srt/txt/json）；'
       + '商城图片按 imageFiles、detailImageFiles 查实际路径，两组图片合计 imageBytes 字节。'
-      + '完成后逐项核对 artifacts 的来源、请求和实际档位、路径、字节数。status=missing 时读 reason，旧记录清单可能为 null。done 只表示主任务完成，要求字幕时核对 srt、srtCount 和 srtReason。wait_ms>0 时最多等这么久拿结果，'
+      + '完成后逐项核对 artifacts 的来源、请求和实际档位、路径、字节数。status=missing 时读 reason，旧记录清单可能为 null。done 只表示主任务完成，要求字幕时核对 artifacts、srt、srtCount 和 srtReason。wait_ms>0 时最多等这么久拿结果，'
       + '否则立刻返回 job_id，用 jobs 查进度。',
     inputSchema: {
       type: 'object',
@@ -86,6 +87,8 @@ export const TOOLS: ToolDef[] = [
         format_id: { type: 'string', description: 'probe 返回的 formats[].id；留空用推荐档' },
         subs: { type: 'boolean', description: 'B站随视频或音轨下载字幕。只取 SRT 时设置 format_id 为 subtitle' },
         sub_lang: { type: 'string', description: '精确选择当前 P 的 subtitleTracks[].lang，如 zh-CN、en-US 或 ai-zh。指定即取字幕，缺轨时报告原因' },
+        sub_langs: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string' }, description: 'B站同一 P 多选字幕语言码，如 ["zh-CN", "en-US"]。逐轨保存，缺失轨不静默改用 AI' },
+        sub_formats: { type: 'array', minItems: 1, maxItems: 3, items: { type: 'string', enum: ['srt', 'txt', 'json'] }, description: 'B站字幕导出格式，默认 ["srt"]，可选 srt、txt 和带时间戳的 json' },
         chapters: { type: 'boolean', description: '将平台提供的当前 P 章节封装进视频，结果见 chapterStatus' },
         danmaku: { type: 'boolean', description: 'B站：同时下载弹幕（.xml + .ass）' },
         cover: { type: 'boolean', description: '抖音/B站：同时下载封面' },
@@ -129,6 +132,69 @@ export const TOOLS: ToolDef[] = [
         id: { type: 'string', description: 'get、cancel、retry 必填，传下载时返回的 job_id' },
         image_kind: { type: 'string', enum: ['image', 'detail_image'], description: 'retry 单张失败图片时与 image_index 一起传' },
         image_index: { type: 'integer', minimum: 1, description: '原任务 artifacts 里失败图片的 index' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'batch',
+    description:
+      '统一批量任务工具：支持多链接、B 站分 P 范围（part_range/parts）、收藏夹/合集、专辑/歌单的预览（preview）与分段入队提交（submit）。'
+      + '服务侧按 window_size 滚动入队并独立持久化，list/get 查状态，cancel 取消，retry 按 mode=incomplete/failed/missing/all 重试。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['preview', 'submit', 'list', 'get', 'cancel', 'retry'] },
+        id: { type: 'string', description: 'get/cancel/retry 必填，传 submit 返回的 batch_id（b_ 开头）' },
+        url: { type: 'string', description: '单个入口链接（B 站分 P/番剧/收藏夹/合集或音乐专辑/歌单）' },
+        urls: { type: 'array', minItems: 1, maxItems: 200, items: { type: 'string' }, description: '多链接数组（最多 200 条）' },
+        kind: { type: 'string', enum: ['urls', 'parts', 'collection', 'album', 'playlist'] },
+        part_range: { type: 'string', description: '1-based 序号范围，如 "1-10,15"' },
+        parts: { type: 'array', minItems: 1, maxItems: 200, items: { type: 'integer', minimum: 1 } },
+        offset: { type: 'integer', minimum: 0, description: '分页起点（默认 0）' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: '预览默认 20（上限 100），提交默认 200' },
+        title: { type: 'string', description: '自定义批次显示名' },
+        window_size: { type: 'integer', minimum: 1, maximum: 20, description: '滚动入队窗口大小（默认 8，上限 20）' },
+        format_id: { type: 'string', description: '统一下载档位；纯字幕传 subtitle' },
+        subs: { type: 'boolean' },
+        sub_lang: { type: 'string' },
+        sub_langs: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string' } },
+        sub_formats: { type: 'array', minItems: 1, maxItems: 3, items: { type: 'string', enum: [...SUBTITLE_FORMATS] } },
+        chapters: { type: 'boolean' },
+        danmaku: { type: 'boolean' },
+        cover: { type: 'boolean' },
+        lyrics_only: { type: 'boolean' },
+        lyrics_translate: { type: 'boolean' },
+        force: { type: 'boolean' },
+        status: { type: 'string', enum: ['all', 'pending', 'queued', 'running', 'done', 'failed', 'cancelled'], description: 'get 时按成员状态过滤' },
+        mode: { type: 'string', enum: ['incomplete', 'failed', 'missing', 'all'], description: 'retry 模式，默认 incomplete；missing 会一并补齐缺件' },
+        wait_ms: { type: 'number', minimum: 0, maximum: 600000, description: 'submit/get/retry 最多等待毫秒数' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'read',
+    description:
+      '受限文本读取：仅按 job_id、batch_id+item_index 或 source_id（+cid）读取授权输出目录内已登记的字幕、歌词或弹幕文本产物。'
+      + '禁止传任意文件路径；SRT/字幕 JSON 自动按带毫秒时间轴分页返回。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: { type: 'string', description: '按单个任务 ID 定位产物' },
+        batch_id: { type: 'string', description: '按批次 ID 定位（需同时传 item_index）' },
+        item_index: { type: 'integer', minimum: 1, description: '配合 batch_id 的 1-based 条目序号' },
+        source_id: { type: 'string', description: '按平台资源 ID 从持久档案定位（如 BV 号/曲目 ID）' },
+        platform: { type: 'string', description: '可选平台过滤（配合 source_id）' },
+        cid: { type: 'integer', minimum: 1, description: 'B 站分 P CID（配合 source_id）' },
+        kind: { type: 'string', enum: ['subtitle', 'lyrics', 'lyrics_translation', 'danmaku_xml', 'danmaku_ass'] },
+        language: { type: 'string', description: '字幕语言筛选，如 zh-CN、en-US' },
+        subtitle_format: { type: 'string', enum: [...SUBTITLE_FORMATS], description: '字幕格式筛选' },
+        artifact_index: { type: 'integer', minimum: 0, description: '按产物下标精确读取' },
+        cursor: { type: 'integer', minimum: 0, description: '分页起点（cue 或行下标，默认 0）' },
+        limit: { type: 'integer', minimum: 1, maximum: 500, description: '每次最多返回条数或行数（默认 100）' },
+        max_chars: { type: 'integer', minimum: 200, maximum: 40000, description: '字符预算上限（默认 12000）' },
+        raw: { type: 'boolean', description: 'true 时关闭 SRT/JSON 结构化解析，直接按原始文本行分页' },
       },
       additionalProperties: false,
     },
@@ -225,6 +291,9 @@ export function summarizeJob(job: Job | null | undefined) {
     srt: job.srt ?? null,
     srtStatus: job.srtStatus ?? null,
     subLang: job.subLang ?? null,
+    subLangs: job.subLangs ?? null,
+    subFormats: job.subFormats ?? null,
+    subtitles: job.subtitles ?? null,
     chapterStatus: job.chapterStatus ?? null, chapterCount: job.chapterCount ?? null,
     chapterReason: job.chapterReason ?? null,
     srtCid: job.srtCid ?? null,
@@ -239,6 +308,47 @@ export function summarizeJob(job: Job | null | undefined) {
     danmakuCount: job.danmakuCount ?? null,
     warnings: job.warnings || [],
     error: job.error || null,
+  };
+}
+
+export function summarizeBatch(batch: any) {
+  if (!batch) return null;
+  return {
+    id: batch.id,
+    batch_id: batch.id,
+    kind: batch.kind ?? null,
+    title: batch.title || '',
+    sourceUrl: batch.sourceUrl ?? null,
+    status: batch.status,
+    windowSize: batch.windowSize ?? null,
+    counts: batch.counts ?? null,
+    warnings: batch.warnings || [],
+    createdAt: batch.createdAt ?? null,
+    finishedAt: batch.finishedAt ?? null,
+    ...(batch.itemsTotal !== undefined ? {
+      itemsTotal: batch.itemsTotal,
+      offset: batch.offset ?? 0,
+      limit: batch.limit ?? null,
+      hasMore: !!batch.hasMore,
+      nextOffset: batch.nextOffset ?? null,
+    } : {}),
+    ...(Array.isArray(batch.items) ? {
+      items: batch.items.map((item: any) => ({
+        index: item.index,
+        name: item.name || '',
+        url: item.url,
+        cid: item.cid ?? null,
+        partIndex: item.partIndex ?? null,
+        status: item.status,
+        job_id: item.jobId ?? null,
+        reused: !!item.reused,
+        skipped: item.skipped ?? null,
+        path: item.path ?? null,
+        artifacts: item.artifacts ?? null,
+        warnings: item.warnings || [],
+        error: item.error ?? null,
+      })),
+    } : {}),
   };
 }
 
@@ -259,6 +369,8 @@ export interface RpcDeps {
   call: (path: string, init?: { method?: string; body?: unknown }) => Promise<{ status: number; data: any }>;
   /** 等任务到终态（`get` 的 wait_ms 用）；测试里可立即返回。 */
   waitForJob?: (id: string, timeoutMs: number) => Promise<any>;
+  /** 等批次到终态（`batch` 的 wait_ms 用）；测试里可立即返回。 */
+  waitForBatch?: (id: string, timeoutMs: number, query?: string) => Promise<any>;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -270,24 +382,53 @@ function checkJobResponse(status: number, data: any) {
   throw new VdlError(error?.code || `http_${status}`, error?.message || `接口返回 HTTP ${status}`, error?.next_action);
 }
 
+async function pollUntil<T extends { status?: string }>(
+  timeoutMs: number,
+  fetchOne: () => Promise<T | undefined>,
+  isDone: (item: T) => boolean,
+  missingMessage: string,
+): Promise<T> {
+  const until = Date.now() + Math.max(0, timeoutMs);
+  for (;;) {
+    const item = await fetchOne();
+    if (!item?.status) throw new VdlError('unexpected', missingMessage);
+    const remaining = until - Date.now();
+    if (isDone(item) || remaining <= 0) return item;
+    await sleep(Math.min(500, remaining));
+  }
+}
+
 /** 默认的「等任务到终态」：每 500ms 查一次，超时就把当前快照还回去（不假装成功）。 */
 export function makeWaiter(deps: Pick<RpcDeps, 'call'>) {
-  return async (id: string, timeoutMs: number) => {
-    const until = Date.now() + Math.max(0, timeoutMs);
-    for (;;) {
+  return (id: string, timeoutMs: number) => pollUntil<any>(
+    timeoutMs,
+    async () => {
       const { status, data } = await deps.call(`/api/jobs/${id}`);
       checkJobResponse(status, data);
-      const job = data?.job;
-      if (!job?.status) throw new VdlError('unexpected', '查询没有返回任务状态');
-      const remaining = until - Date.now();
-      if (['done', 'failed', 'cancelled'].includes(job.status) || remaining <= 0) return job;
-      await sleep(Math.min(500, remaining));
-    }
-  };
+      return data?.job;
+    },
+    (job) => ['done', 'failed', 'cancelled'].includes(job.status!),
+    '查询没有返回任务状态',
+  );
+}
+
+/** 默认的「等批次到终态」：每 500ms 查一次，超时返回当前批次快照。 */
+export function makeBatchWaiter(deps: Pick<RpcDeps, 'call'>) {
+  return (id: string, timeoutMs: number, query = '') => pollUntil<any>(
+    timeoutMs,
+    async () => {
+      const { status, data } = await deps.call(`/api/batches/${id}${query}`);
+      checkJobResponse(status, data);
+      return data?.batch;
+    },
+    (batch) => batch.status !== 'running',
+    '查询没有返回批次状态',
+  );
 }
 
 async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolResult> {
   let jobId: string | undefined;
+  let batchId: string | undefined;
   try {
     if (name === 'search') {
       const { status, data } = await deps.call('/api/search', { method: 'POST', body: args });
@@ -312,13 +453,14 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
       if ((args?.lyrics_only || args?.lyrics_translate) && platformOf(url) !== 'netease') {
         throw new VdlError('bad_input', '歌词选项仅支持网易云');
       }
-      const subLang = subtitleLanguage(args?.sub_lang);
-      if (subLang || args?.chapters === true || args?.format_id === 'subtitle') requireBili(url);
+      const subOpts = normalizeSubtitleOptions(args?.sub_lang, args?.sub_langs, args?.sub_formats);
+      if (subOpts.subLang || subOpts.subLangs?.length || subOpts.subFormats?.length
+        || args?.chapters === true || args?.format_id === 'subtitle') requireBili(url);
       const body = {
         url,
         formatIds: [String(args?.format_id || '')],
-        subs: args?.subs === true || !!subLang || args?.format_id === 'subtitle',
-        ...(subLang ? { subLang } : {}),
+        subs: wantsSubtitles({ subs: args?.subs === true, ...subOpts }, args?.format_id),
+        ...subOpts,
         ...(args?.chapters === true ? { chapters: true } : {}),
         danmaku: args?.danmaku === true,
         cover: args?.cover === true,
@@ -400,11 +542,186 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
       return okText(summary);
     }
 
+    if (name === 'batch') {
+      if (args?.id !== undefined && typeof args.id !== 'string') throw new VdlError('bad_input', '批次 id 必须是字符串');
+      const id = args?.id?.trim() || '';
+      const action = args?.action === undefined ? (id ? 'get' : 'list') : args.action;
+      if (!['preview', 'submit', 'list', 'get', 'cancel', 'retry'].includes(action)) {
+        throw new VdlError('bad_input', 'action 必须是 preview、submit、list、get、cancel 或 retry');
+      }
+      const waitMs = Math.min(600_000, Math.max(0, Number(args?.wait_ms) || 0));
+
+      if (action === 'preview' || action === 'submit') {
+        if (args?.url !== undefined && args?.urls !== undefined) {
+          throw new VdlError('bad_input', 'url 与 urls 不能同时指定');
+        }
+        const sourceBody: Record<string, unknown> = {
+          ...(args?.url !== undefined ? { url: String(args.url).trim() } : {}),
+          ...(args?.urls !== undefined ? { urls: args.urls } : {}),
+          ...(args?.kind !== undefined ? { kind: args.kind } : {}),
+          ...(args?.part_range !== undefined ? { partRange: args.part_range } : {}),
+          ...(args?.parts !== undefined ? { parts: args.parts } : {}),
+          ...(args?.offset !== undefined ? { offset: args.offset } : {}),
+          ...(args?.limit !== undefined ? { limit: args.limit } : {}),
+          ...(args?.title !== undefined ? { title: args.title } : {}),
+        };
+        if (action === 'preview') {
+          const { status, data } = await deps.call('/api/batches/preview', { method: 'POST', body: sourceBody });
+          checkJobResponse(status, data);
+          return okText(data);
+        }
+        const subOpts = normalizeSubtitleOptions(args?.sub_lang, args?.sub_langs, args?.sub_formats);
+        if (typeof args?.url === 'string' && args.url.trim() && args?.urls === undefined) {
+          if ((args?.lyrics_only || args?.lyrics_translate) && platformOf(args.url) !== 'netease') {
+            throw new VdlError('bad_input', '歌词选项仅支持网易云');
+          }
+          if (subOpts.subLang || subOpts.subLangs?.length || subOpts.subFormats?.length
+            || args?.chapters === true || args?.format_id === 'subtitle') {
+            requireBili(args.url);
+          }
+        }
+        const submitBody: Record<string, unknown> = {
+          ...sourceBody,
+          ...(args?.window_size !== undefined ? { windowSize: args.window_size } : {}),
+          formatId: String(args?.format_id || ''),
+          subs: wantsSubtitles({ subs: args?.subs === true, ...subOpts }, args?.format_id),
+          ...subOpts,
+          ...(args?.chapters === true ? { chapters: true } : {}),
+          ...(args?.danmaku === true ? { danmaku: true } : {}),
+          ...(args?.cover === true ? { cover: true } : {}),
+          ...(args?.lyrics_only === true ? { lyricsOnly: true } : {}),
+          ...(args?.lyrics_translate === true ? { lyricsTranslate: true } : {}),
+          ...(args?.force === true ? { force: true } : {}),
+        };
+        const { status, data } = await deps.call('/api/batches', { method: 'POST', body: submitBody });
+        checkJobResponse(status, data);
+        if (!data.batch?.id) throw new VdlError('unexpected', '创建批次没有返回 id');
+        batchId = data.batch.id;
+        if (!waitMs) {
+          if (data.batch.status === 'failed' || data.batch.status === 'cancelled') {
+            return { ...okText(summarizeBatch(data.batch)), isError: true };
+          }
+          return okText({
+            id: data.batch.id,
+            batch_id: data.batch.id,
+            status: data.batch.status,
+            counts: data.batch.counts,
+            hint: '用 batch(action="get", id=...) 查进度',
+          });
+        }
+        const waiter = deps.waitForBatch || makeBatchWaiter(deps);
+        const done = await waiter(data.batch.id, waitMs);
+        const summary = summarizeBatch(done);
+        if (done.status === 'failed' || done.status === 'cancelled') {
+          return { ...okText(summary), isError: true };
+        }
+        if (done.status === 'running') {
+          return okText({ ...summary, hint: `等满 ${waitMs}ms 仍在进行中，用 batch(action="get", id="${data.batch.id}") 继续查` });
+        }
+        return okText(summary);
+      }
+
+      if (action === 'list') {
+        if (id) throw new VdlError('bad_input', 'list 不接受 id，请用 get 查询单项');
+        const { status, data } = await deps.call('/api/batches');
+        checkJobResponse(status, data);
+        const all = Array.isArray(data.batches) ? data.batches : [];
+        return okText({ count: all.length, recent: all.slice(-20).map(summarizeBatch) });
+      }
+
+      if (!/^b_[0-9a-f]+$/.test(id)) throw new VdlError('bad_input', `${action} 需要有效的 batch_id`);
+      batchId = id;
+
+      if (action === 'get') {
+        const qp = new URLSearchParams();
+        if (args?.offset !== undefined) qp.set('offset', String(args.offset));
+        if (args?.limit !== undefined) qp.set('limit', String(args.limit));
+        if (args?.status !== undefined) qp.set('status', String(args.status));
+        const query = qp.size ? `?${qp}` : '';
+        if (waitMs > 0) {
+          const waiter = deps.waitForBatch || makeBatchWaiter(deps);
+          const done = await waiter(id, waitMs, query);
+          const summary = summarizeBatch(done);
+          if (done.status === 'running') {
+            return okText({ ...summary, hint: `等满 ${waitMs}ms 仍在进行中，用 batch(action="get", id="${id}") 继续查` });
+          }
+          return okText(summary);
+        }
+        const { status, data } = await deps.call(`/api/batches/${id}${query}`);
+        checkJobResponse(status, data);
+        if (!data.batch?.id) throw new VdlError('unexpected', '查询没有返回批次详情');
+        return okText(summarizeBatch(data.batch));
+      }
+
+      if (action === 'cancel') {
+        const { status, data } = await deps.call(`/api/batches/${id}/cancel`, { method: 'POST' });
+        checkJobResponse(status, data);
+        if (!data.batch?.id) throw new VdlError('unexpected', '取消没有返回批次状态');
+        return okText(summarizeBatch(data.batch));
+      }
+
+      const retryBody: Record<string, unknown> = {
+        ...(args?.mode !== undefined ? { mode: args.mode } : {}),
+        ...(args?.force !== undefined ? { force: args.force } : {}),
+      };
+      const { status, data } = await deps.call(`/api/batches/${id}/retry`, { method: 'POST', body: retryBody });
+      checkJobResponse(status, data);
+      if (!data.batch?.id) throw new VdlError('unexpected', '重试没有返回批次状态');
+      if (waitMs > 0 && Number(data.retried || 0) > 0) {
+        const waiter = deps.waitForBatch || makeBatchWaiter(deps);
+        const done = await waiter(id, waitMs);
+        const summary = { ...summarizeBatch(done), retried: data.retried ?? 0 };
+        if (done.status === 'failed' || done.status === 'cancelled') return { ...okText(summary), isError: true };
+        if (done.status === 'running') {
+          return okText({ ...summary, hint: `等满 ${waitMs}ms 仍在进行中，用 batch(action="get", id="${id}") 继续查` });
+        }
+        return okText(summary);
+      }
+      return okText({ ...summarizeBatch(data.batch), retried: data.retried ?? 0 });
+    }
+
+    if (name === 'read') {
+      if (args && typeof args === 'object' && 'path' in args) {
+        throw new VdlError('bad_input', '安全边界：禁止直接传入文件路径，请用 job_id / batch_id / source_id 引用已登记产物');
+      }
+      const body: Record<string, unknown> = {};
+      const mapField = (from: string, to = from) => {
+        if (args?.[from] !== undefined) body[to] = args[from];
+      };
+      mapField('job_id', 'jobId');
+      mapField('batch_id', 'batchId');
+      mapField('item_index', 'itemIndex');
+      mapField('source_id', 'sourceId');
+      mapField('platform');
+      mapField('cid');
+      mapField('kind');
+      mapField('language');
+      mapField('subtitle_format', 'subtitleFormat');
+      mapField('artifact_index', 'artifactIndex');
+      mapField('cursor');
+      mapField('limit');
+      mapField('max_chars', 'maxChars');
+      mapField('raw');
+      const { status, data } = await deps.call('/api/artifacts/read', { method: 'POST', body });
+      if (!data?.ok) {
+        const error = data?.error || { code: `http_${status}`, message: `接口返回 HTTP ${status}`, next_action: '' };
+        return {
+          ...okText({ error, ...(data?.available ? { available: data.available } : {}) }),
+          isError: true,
+        };
+      }
+      return okText(data);
+    }
+
     return errText(`unknown_tool: ${name}`);
   } catch (err) {
     if (name === 'jobs' || name === 'get') {
       const { error } = failBody('ts', 'mcp', err);
       return { ...okText({ id: jobId, job_id: jobId, error }), isError: true };
+    }
+    if (name === 'batch' || name === 'read') {
+      const { error } = failBody('ts', 'mcp', err);
+      return { ...okText({ ...(batchId ? { id: batchId, batch_id: batchId } : {}), error }), isError: true };
     }
     return errText(`error: ${(err as Error).message || String(err)}`);
   }

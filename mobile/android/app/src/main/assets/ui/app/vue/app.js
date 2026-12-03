@@ -28,6 +28,9 @@ createApp({
     const result = ref(null);
     const selected = ref([]);
     const jobs = ref([]);
+    const batches = ref([]);
+    const batchesSupported = ref(false);
+    const partRangeInput = ref('');
     const busy = ref(false);
     const submitting = ref(false);
     const reconnecting = ref(false);
@@ -86,7 +89,8 @@ createApp({
     // 每 P 的附属产物选择：{ [index]: { cover, subs, danmaku } }
     const partOpts = ref({});
     const partTracks = ref({});
-    const batchLanguage = ref('');
+    const batchLanguages = ref([]);
+    const subFormats = ref(['srt']);
     const withChapters = ref(false);
     const canInspectBili = computed(() => /bilibili\.com|b23\.tv|^BV[0-9A-Za-z]{10}/i.test(url.value.trim()));
     const canEmbedChapters = !window.VDACC_ENGINE;
@@ -119,14 +123,47 @@ createApp({
     function toggleAll() {
       if (!result.value) return;
       const parts = result.value.media.parts;
-      checkedParts.value = allChecked.value ? [] : parts.slice(0, 20).map((p) => p.index);
+      const max = batchesSupported.value ? 200 : 20;
+      checkedParts.value = allChecked.value ? [] : parts.slice(0, max).map((p) => p.index);
     }
 
     function togglePart(index) {
       const at = checkedParts.value.indexOf(index);
       if (at >= 0) { checkedParts.value.splice(at, 1); return; }
-      if (checkedParts.value.length >= 20) { message.value = t('limitHint'); return; }
+      const max = batchesSupported.value ? 200 : 20;
+      if (checkedParts.value.length >= max) { message.value = t('limitHint'); return; }
       checkedParts.value.push(index);
+    }
+
+    function applyPartRange() {
+      if (!result.value?.media?.parts?.length) return;
+      const parts = result.value.media.parts;
+      const raw = String(partRangeInput.value || '').replace(/，/g, ',').trim();
+      if (!raw) { message.value = t('partRange'); return; }
+      const byIndex = new Map(parts.map((p, i) => [Number(p.index || i + 1), p.index]));
+      const picks = [];
+      const seen = new Set();
+      for (const seg of raw.split(',')) {
+        const tok = seg.trim();
+        const m = /^(\d+)(?:\s*-\s*(\d+))?$/.exec(tok);
+        if (!m) { message.value = `${t('partRange')}: ${tok}`; return; }
+        const start = Number(m[1]);
+        const end = m[2] !== undefined ? Number(m[2]) : start;
+        if (start < 1 || end < start || end > parts.length) {
+          message.value = `${t('partRange')}: 1-${parts.length}`;
+          return;
+        }
+        for (let k = start; k <= end; k++) {
+          const idx = byIndex.get(k);
+          if (idx !== undefined && !seen.has(idx)) {
+            seen.add(idx);
+            picks.push(idx);
+          }
+        }
+      }
+      const max = batchesSupported.value ? 200 : 20;
+      checkedParts.value = picks.slice(0, max);
+      if (picks.length > max) message.value = t('limitHint');
     }
 
     // ── 每 P 的附属产物（弹幕 / 字幕 / 封面）──
@@ -142,8 +179,10 @@ createApp({
 
     // 每次解析重新绑定稿件，避免上一份稿件的 P1 语言被套到下一份。
     function initPartOpts(parts, platform) {
-      partOpts.value = Object.fromEntries(parts.map(p => [p.index, enabledSidecars(platform)]));
-      batchLanguage.value = '';
+      partOpts.value = Object.fromEntries(parts.map(p => [p.index, { ...enabledSidecars(platform), subLangs: [] }]));
+      partRangeInput.value = '';
+      batchLanguages.value = [];
+      subFormats.value = ['srt'];
       partTracks.value = {};
       withChapters.value = false;
       const current = parts.find(p => p.selected) || parts[0];
@@ -162,17 +201,54 @@ createApp({
       tracks[part.index] = data.ok ? data.media : { subtitleReason: errorText(data) };
     }
 
-    function setPartLanguage(index, lang) {
+    function toggleSubFormat(fmt) {
+      const next = [...subFormats.value];
+      const at = next.indexOf(fmt);
+      if (at >= 0) {
+        if (next.length === 1) return;
+        next.splice(at, 1);
+      } else {
+        next.push(fmt);
+      }
+      subFormats.value = next;
+    }
+
+    function togglePartLanguage(index, lang) {
       const opts = optOf(index);
-      partOpts.value[index] = { ...opts, subLang: lang || undefined, subs: !!lang || opts.subs };
+      const next = [...(opts.subLangs || [])];
+      const at = next.indexOf(lang);
+      if (at >= 0) next.splice(at, 1);
+      else next.push(lang);
+      partOpts.value = {
+        ...partOpts.value,
+        [index]: { ...opts, subLangs: next, subs: next.length > 0 || opts.subs },
+      };
     }
 
-    function applyLanguage() {
-      for (const p of result.value.media.parts) setPartLanguage(p.index, batchLanguage.value);
-      if (batchLanguage.value) withSubs.value = true;
+    function clearPartLanguages(index) {
+      const opts = optOf(index);
+      partOpts.value = { ...partOpts.value, [index]: { ...opts, subLangs: [] } };
     }
 
-    const optOf = (index) => partOpts.value[index] || enabledSidecars(result.value?.platform);
+    function toggleBatchLanguage(lang) {
+      const next = [...batchLanguages.value];
+      const at = next.indexOf(lang);
+      if (at >= 0) next.splice(at, 1);
+      else next.push(lang);
+      batchLanguages.value = next;
+      for (const p of result.value?.media?.parts || []) {
+        const opts = optOf(p.index);
+        partOpts.value[p.index] = { ...opts, subLangs: [...next], subs: next.length > 0 || opts.subs };
+      }
+      if (next.length) withSubs.value = true;
+    }
+
+    function clearBatchLanguages() {
+      batchLanguages.value = [];
+      for (const p of result.value?.media?.parts || []) clearPartLanguages(p.index);
+    }
+
+    const optOf = (index) => partOpts.value[index] || { ...enabledSidecars(result.value?.platform), subLangs: [] };
 
     function togglePartOpt(index, kind) {
       const current = { ...optOf(index) };
@@ -245,6 +321,14 @@ createApp({
     const forceCheck = ref(false);
     const historyReuse = ref(false);
     const pictureResults = job => (job.artifacts || []).filter(a => a.index && ['image', 'detail_image'].includes(a.kind));
+    const subtitleResults = (job) => {
+      const items = (job.artifacts || []).filter((a) => a.kind === 'subtitle');
+      if (items.length) return items;
+      return (job.subtitles || []).map((s) => ({
+        kind: 'subtitle', status: s.status, language: s.lang ?? s.requestedLang ?? null,
+        subtitleFormat: s.format, ext: s.format, path: s.path, reason: s.reason,
+      }));
+    };
 
     // ── 收藏夹 / 合集：列表入口，逐条勾选后下载 ──
     const collection = ref(null);
@@ -538,18 +622,42 @@ createApp({
     const audioFormat = computed(() => (result.value?.formats || [])
       .find((f) => f.id === 'audio' && f.available));
 
-    // 行内按钮只作用于所在 P。批量按钮按勾选范围提交，同一语言不可用时交由引擎明确报错。
+    // 行内按钮只作用于所在 P。批量按钮按勾选范围提交，选项一致且支持批次数时合并走服务端批量队列。
     function downloadBili(formatIds, singlePart) {
       const media = result.value.media;
       const parts = singlePart ? [singlePart] : media.parts.filter(p => !isBatch.value || checkedParts.value.includes(p.index));
-      const requests = parts.map(part => {
+      const formats = subFormats.value.length ? [...subFormats.value] : ['srt'];
+      const hasCustomFormats = !(formats.length === 1 && formats[0] === 'srt');
+      const buildOpts = (part) => {
         const opts = optOf(part.index);
+        const langs = Array.isArray(opts.subLangs) ? opts.subLangs : [];
         const onlySubs = formatIds[0] === 'subtitle';
-        const selectedOptions = onlySubs
-          ? { subs: true, subLang: opts.subLang }
-          : { ...opts, subLang: opts.subs ? opts.subLang : undefined, chapters: withChapters.value };
-        return { url: part.url || media.source_url, name: part.title, formatIds, ...selectedOptions };
-      });
+        const includeSubs = onlySubs || opts.subs;
+        const langOpts = includeSubs
+          ? (langs.length === 1 ? { subLang: langs[0] } : langs.length > 1 ? { subLangs: langs } : {})
+          : {};
+        const formatOpts = includeSubs && hasCustomFormats ? { subFormats: formats } : {};
+        return onlySubs
+          ? { subs: true, ...langOpts, ...formatOpts }
+          : { cover: opts.cover, subs: opts.subs, danmaku: opts.danmaku, ...langOpts, ...formatOpts, chapters: withChapters.value };
+      };
+      if (!singlePart && batchesSupported.value && parts.length > 1 && formatIds.length === 1) {
+        const optionRows = parts.map(buildOpts);
+        const firstSig = JSON.stringify(optionRows[0]);
+        if (optionRows.every((o) => JSON.stringify(o) === firstSig)) {
+          return submitBatchRequest({
+            url: media.source_url,
+            kind: 'parts',
+            parts: parts.map((p) => p.index),
+            formatId: formatIds[0],
+            ...optionRows[0],
+            ...(forceCheck.value ? { force: true } : {}),
+          });
+        }
+      }
+      const requests = parts.map(part => ({
+        url: part.url || media.source_url, name: part.title, formatIds, ...buildOpts(part),
+      }));
       return submitDownloads(requests);
     }
 
@@ -653,6 +761,49 @@ createApp({
 
     function upsert(job) {
       window.VDACC_JOBS.upsert(jobs.value, job);
+    }
+
+    function upsertBatch(batch) {
+      const at = batches.value.findIndex((b) => b.id === batch.id);
+      if (at >= 0) batches.value[at] = batch;
+      else batches.value.unshift(batch);
+    }
+
+    const batchStatusLabel = (status) => ({
+      running: t('batchRunning'), done: t('batchDone'), partial: t('batchPartial'),
+      failed: t('failed'), cancelled: t('cancelled'),
+    }[status] || status);
+
+    async function submitBatchRequest(body) {
+      if (busy.value || submitting.value) return;
+      submitting.value = true;
+      try {
+        const data = await api('/api/batches', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
+        });
+        if (data.ok && data.batch) {
+          upsertBatch(data.batch);
+          message.value = `${t('batchSubmit')} (${data.batch.counts?.total || 0})`;
+        } else {
+          message.value = errorText(data);
+        }
+      } finally {
+        submitting.value = false;
+      }
+    }
+
+    async function cancelBatch(id) {
+      const data = await api(`/api/batches/${id}/cancel`, { method: 'POST' });
+      if (data.ok && data.batch) upsertBatch(data.batch);
+      else message.value = errorText(data);
+    }
+
+    async function retryBatch(id) {
+      const data = await api(`/api/batches/${id}/retry`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: { mode: 'incomplete' },
+      });
+      if (data.ok && data.batch) upsertBatch(data.batch);
+      else message.value = errorText(data);
     }
 
     async function removeJob(job) {
@@ -1059,7 +1210,12 @@ createApp({
         upsert(data.job);
         // 字幕拿不到时要说原因：是「平台没有」还是「平台给的是别的稿件的字幕，已丢弃」
         const parts = [];
-        if (data.srt) parts.push(`${data.srtCount || 0} 行（${data.srtLang || '未知轨'}）`);
+        const list = Array.isArray(data.subtitles) ? data.subtitles : [];
+        if (list.length > 1) {
+          const saved = list.filter((s) => s.status === 'saved').length;
+          const missing = list.length - saved;
+          parts.push(`字幕已保存 ${saved} 份${missing ? `，缺失 ${missing} 份` : ''}`);
+        } else if (data.srt) parts.push(`${data.srtCount || 0} 行（${data.srtLang || '未知轨'}）`);
         else if (data.srtReason) parts.push(`字幕未写入：${data.srtReason}`);
         if (data.danmaku) parts.push(`弹幕 ${data.danmakuCount || 0} 条`);
         message.value = `${t('sidecarDone')}：${parts.join(' · ') || '无变化'}`;
@@ -1119,6 +1275,7 @@ createApp({
         qrSites.value = Array.isArray(health.capabilities?.qrSites) ? health.capabilities.qrSites : [];
         musicSites.value = Array.isArray(health.capabilities?.musicSearch) ? health.capabilities.musicSearch : [];
         historyReuse.value = health.capabilities?.historyReuse === true;
+        batchesSupported.value = health.capabilities?.batches === true;
         document.documentElement.dataset.theme =
           localStorage.getItem('vdl-theme') || health.theme || 'light';
       } else {
@@ -1130,6 +1287,10 @@ createApp({
       refreshComponents();
       // 剪贴板监听：只在用户上次明确打开过时才恢复
       initClipWatch();
+      if (batchesSupported.value) {
+        const batchList = await api('/api/batches');
+        if (batchList.ok) batches.value = (batchList.batches || []).slice().reverse();
+      }
       const list = await api('/api/jobs');
       if (list.ok) {
         jobs.value = (list.jobs || []).slice().reverse();
@@ -1141,6 +1302,10 @@ createApp({
       events.onmessage = (ev) => {
         try {
           const data = JSON.parse(ev.data);
+          if (data.type === 'batch' && data.batch) {
+            upsertBatch(data.batch);
+            return;
+          }
           if (data.type === 'job-removed') {
             const gone = new Set(data.ids || []);
             jobs.value = jobs.value.filter((j) => !gone.has(j.id));
@@ -1172,6 +1337,7 @@ createApp({
       diagRows, diagBusy, runDiagnostics,
       isBiliJob, refetchJobSidecars,
       checkedParts, isBatch, allChecked, someChecked, estimated, toggleAll, togglePart,
+      batches, batchesSupported, partRangeInput, applyPartRange, cancelBatch, retryBatch, batchStatusLabel,
       partOpts, optOf, togglePartOpt, applySidecarsToAll, chosenFormat,
       collection, collectionChecked, collectionBusy, collectionMore,
       allCollChecked, someCollChecked, collableItems, toggleColl, toggleAllColl,
@@ -1181,7 +1347,9 @@ createApp({
       album, albumTracks, checkedTracks, allTracks, toggleTrack, toggleAllTracks,
       loadingMore, loadMoreTracks,
       toggleLang, toggleTheme, toggleFormat, persistSidecars, probe, probePart, download, downloadBili,
-      canInspectBili, inspectBili, inspectPart, partTracks, setPartLanguage, batchLanguage, applyLanguage, withChapters, canEmbedChapters,
+      canInspectBili, inspectBili, inspectPart, partTracks, subFormats, toggleSubFormat,
+      togglePartLanguage, clearPartLanguages, batchLanguages, toggleBatchLanguage, clearBatchLanguages,
+      withChapters, canEmbedChapters, subtitleResults,
       downloadLyricsOnly,
       isShop, shopGroups, shopPicks, selectPictures, qualityFormats, downloadButtonText, formatSub, pictureResults, forceCheck, historyReuse,
       audioFormat, cancel, retry,

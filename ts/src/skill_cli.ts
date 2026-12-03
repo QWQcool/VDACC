@@ -4,6 +4,7 @@ import { getDouyin, probeDouyin } from './engines/douyin';
 import { getNetease, probeNetease } from './engines/netease';
 import { getBilibiliApi, inspectBilibiliApi, probeBilibiliApi } from './engines/bilibili_api';
 import { requireBili } from './core/bili_options';
+import { recordArtifacts } from './core/archive';
 import { fail, VdlError } from './core/errors';
 import { platformOf } from './core/platform';
 import type { ProbeResult } from './core/types';
@@ -38,7 +39,7 @@ async function probe(url: string): Promise<ProbeResult> {
 async function main() {
   const url = positional[0];
   if (!url || !['probe', 'get'].includes(cmd)) {
-    console.error('用法: vdl probe|get <url> [--inspect-only] [--format id] [-o dir] [--cover] [--subs] [--sub-lang 语言码] [--chapters] [--danmaku] [--lyrics] [--lyrics-translate]');
+    console.error('用法: vdl probe|get <url> [--inspect-only] [--format id] [-o dir] [--cover] [--subs] [--sub-lang 语言码[,语言码]] [--sub-format srt,txt,json] [--chapters] [--danmaku] [--lyrics] [--lyrics-translate] [--force]');
     process.exit(2);
   }
 
@@ -46,7 +47,7 @@ async function main() {
     const format = flag('--format');
     const opts = cliOptions(argv);
     const inspect = argv.includes('--inspect-only');
-    if (inspect || format === 'subtitle' || opts.subLang || opts.chapters) requireBili(url);
+    if (inspect || format === 'subtitle' || opts.subLang || opts.subLangs?.length || opts.subFormats?.length || opts.chapters) requireBili(url);
     if (inspect && cmd !== 'probe') throw new VdlError('bad_input', '--inspect-only 只用于 probe，单取字幕请用 get --format subtitle');
     if (cmd === 'probe') {
       const result = inspect ? await inspectBilibiliApi(url) : await probe(url);
@@ -59,9 +60,16 @@ async function main() {
     const out = platform === 'douyin'
       ? await getDouyin(url, format, outDir, opts)
       : platform === 'netease'
-        ? await getNetease(url, format, outDir, { lyricsOnly: opts.lyricsOnly, translateLyrics: opts.lyricsTranslate })
+        ? await getNetease(url, format, outDir, {
+          lyricsOnly: opts.lyricsOnly, translateLyrics: opts.lyricsTranslate, force: opts.force,
+        })
         : await getBilibiliApi(url, format, outDir, opts);
-    console.log(JSON.stringify(downloadJson(out, format, opts), null, 2));
+    const payload = downloadJson(out, format, opts);
+    recordArtifacts(payload.artifacts, outDir, {
+      subtitles: (out as any).subtitles,
+      chaptersEmbedded: (out as any).chapterStatus === 'embedded',
+    });
+    console.log(JSON.stringify(payload, null, 2));
     process.exit(0);
   } catch (err) {
     console.log(JSON.stringify(fail(platformOf(url), 'ts-skill', err), null, 2));

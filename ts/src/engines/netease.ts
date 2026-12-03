@@ -1,7 +1,8 @@
 import { operationState, scopedOperation } from '../core/operation';
+import { findArchivedArtifact } from '../core/archive';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 import type { AlbumInfo, AlbumTrack } from '../core/album';
 import { throwIfCancelled } from '../core/cancel';
@@ -433,6 +434,8 @@ export interface NeteaseGetOptions {
   lyricsOnly?: boolean;
   /** 同时保存翻译歌词（`get --lyrics-translate` → `.zh.lrc`） */
   translateLyrics?: boolean;
+  /** 跳过档案与已存在文件，强制重新拉取。 */
+  force?: boolean;
 }
 
 /** 与音频同名的歌词路径（`.lrc` / `.zh.lrc`）；只下歌词时 base 是「歌手 - 歌名」。 */
@@ -451,10 +454,26 @@ export function lyricsPaths(base: string): { lrc: string; translation: string } 
  */
 export async function writeLyrics(
   base: string, id: string, opts: NeteaseGetOptions = {}, doFetch: typeof fetch = fetch,
-): Promise<{ files: string[]; warnings: string[]; lyrics: LyricOutputs }> {
+  archive?: { outDir: string; actualFormat: string | null },
+): Promise<{ files: string[]; warnings: string[]; lyrics: LyricOutputs; allSkipped?: boolean }> {
   const files: string[] = [];
   const warnings: string[] = [];
   const lyrics: LyricOutputs = {};
+  const origHit = archive && !opts.force
+    ? findArchivedArtifact({ platform: 'netease', sourceId: id, kind: 'lyrics', actualFormat: archive.actualFormat, outDir: archive.outDir })
+    : null;
+  const transHit = opts.translateLyrics && archive && !opts.force
+    ? findArchivedArtifact({ platform: 'netease', sourceId: id, kind: 'lyrics_translation', actualFormat: archive.actualFormat, outDir: archive.outDir })
+    : null;
+  if (origHit && (!opts.translateLyrics || transHit)) {
+    files.push(origHit.path);
+    lyrics.original = origHit.path;
+    if (transHit) {
+      files.push(transHit.path);
+      lyrics.translation = transHit.path;
+    }
+    return { files, warnings, lyrics, allSkipped: true };
+  }
   // 逐份记录，歌名本身可能以 .zh 结尾，不能从文件名推断是否翻译。
   function save(kind: 'original' | 'translation', path: string, text: string) {
     const label = kind === 'original' ? '歌词' : '翻译歌词';
@@ -475,16 +494,38 @@ export async function writeLyrics(
   try {
     const json = await getJson(`/api/song/lyric?id=${id}&lv=1&kv=1&tv=-1`, cookieHeader(), doFetch);
     const paths = lyricsPaths(base);
-    save('original', paths.lrc, String(json.lrc?.lyric || '').trim());
+    if (origHit) {
+      files.push(origHit.path);
+      lyrics.original = origHit.path;
+    } else {
+      save('original', paths.lrc, String(json.lrc?.lyric || '').trim());
+    }
     if (opts.translateLyrics) {
-      save('translation', paths.translation, String(json.tlyric?.lyric || '').trim());
+      if (transHit) {
+        files.push(transHit.path);
+        lyrics.translation = transHit.path;
+      } else {
+        save('translation', paths.translation, String(json.tlyric?.lyric || '').trim());
+      }
     }
   } catch (err) {
-    lyrics.reason = '歌词获取失败';
-    if (opts.translateLyrics) lyrics.translationReason = lyrics.reason;
+    if (origHit) {
+      files.push(origHit.path);
+      lyrics.original = origHit.path;
+    } else {
+      lyrics.reason = '歌词获取失败';
+    }
+    if (opts.translateLyrics) {
+      if (transHit) {
+        files.push(transHit.path);
+        lyrics.translation = transHit.path;
+      } else {
+        lyrics.translationReason = '歌词获取失败';
+      }
+    }
     warnings.push(`歌词获取失败：${(err as Error).message}`);
   }
-  return { files, warnings, lyrics };
+  return { files, warnings, lyrics, allSkipped: false };
 }
 
 async function getNeteaseImpl(input: string, formatId: string | null, outDir: string,
@@ -496,13 +537,13 @@ async function getNeteaseImpl(input: string, formatId: string | null, outDir: st
     const title = safeName(detail.title);
     const author = safeName(detail.author);
     const base = join(outDir, author ? `${author} - ${title}` : title);
-    const ly = await writeLyrics(base, detail.sid, opts);
+    const ly = await writeLyrics(base, detail.sid, opts, fetch, { outDir, actualFormat: null });
     if (!ly.files.length) {
       throw new VdlError('no_lyrics', ly.warnings.join('；') || '没有拿到歌词',
         '这首可能没有时间轴歌词；换一首或稍后重试');
     }
     return {
-      path: ly.files[0], bytes: statSync(ly.files[0]).size, skipped: false,
+      path: ly.files[0], bytes: statSync(ly.files[0]).size, skipped: !!ly.allSkipped,
       source: { platform: 'netease', sourceId: detail.sid, primary: null, actualFormat: null },
       lyricsFiles: ly.files, warnings: ly.warnings, lyrics: ly.lyrics,
     };
@@ -516,14 +557,18 @@ async function getNeteaseImpl(input: string, formatId: string | null, outDir: st
 
   mkdirSync(outDir, { recursive: true });
   const label = safeName(fmt.label, 14, fmt.id);
-  const dest = reserveDest(outDir,
-    `${probe.media!.id}_${safeName(probe.media!.title)}_${label}.${fmt.ext}`);
+  const archived = !opts.force
+    ? findArchivedArtifact({ platform: 'netease', sourceId: probe.media!.id, kind: 'audio', actualFormat: fmt.id, outDir })
+    : null;
+  const dest = archived
+    ? reserveDest(dirname(archived.path), basename(archived.path))
+    : reserveDest(outDir, `${probe.media!.id}_${safeName(probe.media!.title)}_${label}.${fmt.ext}`);
   try {
-  if (existsSync(dest)) {
+  if (archived || (!opts.force && existsSync(dest))) {
     await verifyFlacFile(dest, fmt.ext);
     // 音频已存在时**补写缺失的歌词**：老版本只在下音频时顺带写，
     // 用户重跑一次不该因为「音频已在」而永远拿不到 .lrc
-    const ly = await writeLyrics(dest, probe.media!.id, opts);
+    const ly = await writeLyrics(dest, probe.media!.id, opts, fetch, { outDir, actualFormat: fmt.id });
     // 只回传本次成功写入的歌词，避免把上一次残留的同名译文算作本次产物。
     return {
       source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size, skipped: true,
@@ -548,7 +593,9 @@ async function getNeteaseImpl(input: string, formatId: string | null, outDir: st
 
   await verifyFlacFile(part, fmt.ext, true);
   // 歌词单独落 .lrc（ID3 的 USLT 各播放器支持不一）；失败只记 warning
-  const { files: lyricsFiles, warnings, lyrics } = await writeLyrics(dest, probe.media!.id, opts);
+  const { files: lyricsFiles, warnings, lyrics } = await writeLyrics(
+    dest, probe.media!.id, opts, fetch, { outDir, actualFormat: fmt.id },
+  );
   // 临时封面必须跟着目标文件走：固定名在并发下载时会互相覆盖
   const rawCover = dest + '.cover.img';
   const smallCover = dest + '.cover.jpg';

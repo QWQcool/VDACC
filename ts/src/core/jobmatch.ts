@@ -1,6 +1,7 @@
 import { lstatSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import type { DownloadOptions, Job } from './types';
+import { canonicalSubFormats, canonicalSubLangs, wantsSubtitles } from './bili_options';
+import type { DownloadArtifact, DownloadOptions, Job, SubtitleFormat } from './types';
 import { jailedPath } from './security';
 
 export type JobRequest = Pick<Job, 'url' | 'name'> & { formatId?: string } & DownloadOptions;
@@ -8,8 +9,15 @@ export type JobRequest = Pick<Job, 'url' | 'name'> & { formatId?: string } & Dow
 const switches = ['cover', 'danmaku', 'lyricsOnly', 'lyricsTranslate', 'chapters'] as const;
 
 function sameOptions(a: JobRequest, b: JobRequest): boolean {
-  const subs = (r: JobRequest) => !!(r.subs || r.subLang || r.formatId === 'subtitle');
-  return switches.every(key => !!a[key] === !!b[key]) && subs(a) === subs(b) && (a.subLang || '') === (b.subLang || '')
+  const aSubs = wantsSubtitles(a, a.formatId);
+  const bSubs = wantsSubtitles(b, b.formatId);
+  if (!switches.every(key => !!a[key] === !!b[key]) || aSubs !== bSubs) return false;
+  const aLangs = [...canonicalSubLangs(a)].sort();
+  const bLangs = [...canonicalSubLangs(b)].sort();
+  const aFormats = aSubs ? [...canonicalSubFormats(a)].sort() : [];
+  const bFormats = bSubs ? [...canonicalSubFormats(b)].sort() : [];
+  return JSON.stringify(aLangs) === JSON.stringify(bLangs)
+    && JSON.stringify(aFormats) === JSON.stringify(bFormats)
     && JSON.stringify(a.imageIndices) === JSON.stringify(b.imageIndices)
     && JSON.stringify(a.detailIndices) === JSON.stringify(b.detailIndices)
     && JSON.stringify(a.imageKeys) === JSON.stringify(b.imageKeys);
@@ -32,7 +40,19 @@ export function matchActiveJob(
   }
   // 老任务缺少后来增加的开关，按关闭处理。显示名只影响任务卡。
   if (sameOptions(job, request)) return 'reuse';
-  if (current === 'subtitle' && job.subLang && request.subLang && job.subLang.toLowerCase() !== request.subLang.toLowerCase()) return null;
+  if (current === 'subtitle') {
+    const jobLangs = canonicalSubLangs(job);
+    const reqLangs = canonicalSubLangs(request);
+    if (jobLangs.length && reqLangs.length) {
+      const jobTargets = new Set<string>();
+      for (const lang of jobLangs) {
+        for (const fmt of canonicalSubFormats(job)) jobTargets.add(`${lang.toLowerCase()}\0${fmt}`);
+      }
+      const overlaps = reqLangs.some((lang) =>
+        canonicalSubFormats(request).some((fmt) => jobTargets.has(`${lang.toLowerCase()}\0${fmt}`)));
+      if (!overlaps) return null;
+    }
+  }
   return 'conflict';
 }
 
@@ -47,9 +67,25 @@ export function reusableHistory(job: Job, request: JobRequest, outDir: string): 
   if (artifacts.some(a => a.platform === 'douyin-shop')) return false;
   const has = (kind: string) => artifacts.some(a => a.kind === kind);
   if ((request.chapters && job.chapterStatus !== 'embedded')
-    || (request.cover && !has('cover')) || ((request.subs || request.subLang || request.formatId === 'subtitle') && !has('subtitle'))
+    || (request.cover && !has('cover'))
     || (request.danmaku && (!has('danmaku_xml') || !has('danmaku_ass')))
     || (request.lyricsOnly && !has('lyrics')) || (request.lyricsTranslate && !has('lyrics_translation'))) return false;
+  if (wantsSubtitles(request, request.formatId)) {
+    const reqLangs = canonicalSubLangs(request);
+    const reqFormats = canonicalSubFormats(request);
+    const savedSubs = artifacts.filter((a) => a.kind === 'subtitle' && a.status === 'saved');
+    if (!savedSubs.length) return false;
+    const matchesFormat = (a: DownloadArtifact, fmt: SubtitleFormat) => (a.subtitleFormat || a.ext) === fmt;
+    if (!reqLangs.length) {
+      if (!reqFormats.every((fmt) => savedSubs.some((a) => matchesFormat(a, fmt)))) return false;
+    } else {
+      for (const lang of reqLangs) {
+        for (const fmt of reqFormats) {
+          if (!savedSubs.some((a) => a.language === lang && matchesFormat(a, fmt))) return false;
+        }
+      }
+    }
+  }
   return artifacts.every(file => {
     if (file.status !== 'saved' || !file.path || !file.bytes || !jailedPath(outDir, file.path)) return false;
     try {

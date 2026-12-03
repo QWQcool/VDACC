@@ -7,6 +7,32 @@
 > **这是唯一的事实来源**：表中写着「未验证」的，就是没验过，不要当成结论用。
 > 新增事实请加在这里（红线级别的才回写 `AGENTS.md` §二）。
 
+## 2026-12-03 · 4.2 第三、四阶段在线实测
+
+复用同一临时隔离环境中的 B 站登录态与真实本地 HTTP 服务（`concurrency=2`），通过两个独立 `stdio` MCP 客户端接入实测 [TED 语言学习合集](https://www.bilibili.com/video/BV15E411p7Da/)（45 个分 P）及编译产物握手：
+
+- **MCP 编译版握手**：`bun build ts/src/mcp.ts --compile` 产出的独立可执行文件完成 `initialize` 与 `tools/list`，退出码 0，暴露全部 7 个工具（`search`、`probe`、`get`、`album`、`jobs`、`batch`、`read`）。
+- **统一批量预览与分段提交（客户端 1）**：`batch(action="preview", offset=0, limit=20)` 返回 `total=45`、`hasMore=true`、`nextOffset=20`（P1 CID `370690024`、P2 CID `364757093`）；`batch(action="submit", part_range="1-3", format_id="subtitle", sub_langs=["zh-CN", "en-US"], sub_formats=["srt", "json"], window_size=2, wait_ms=60000)` 完成后 `counts.done=3/3`，输出目录仅生成 12 份字幕文件（0 个音视频文件）。
+- **跨端续查与受限文本读取（客户端 2）**：第二个独立客户端 `batch(action="get")` 读回一致进度；`read(batch_id, item_index=1)` 未指定语言/格式时返回 `ambiguous_artifact` 与 4 条候选；指定 `zh-CN`/`json` 分页读取前 5 条返回 `total=74`、`hasMore=true`、`nextCursor=5`（首条 `6660-10830` ms、`cid=370690024`）；指定 `en-US`/`srt` 分页读取前 3 条返回 `total=74`（首条 `from_ms=6910`）；直接传任意 `path` 被 `bad_input` 拒绝。
+- **跨端缺件回补**：删除 P1 的 `en-US.srt` 后由客户端 2 触发 `batch(action="retry", mode="missing", wait_ms=30000)`，返回 `retried=1`、`status=done`，`en-US.srt` 重新落盘，P1 其余 3 份文件的 `mtimeMs` 保持不变。
+
+## 2026-12-03 · 4.2 第二阶段在线实测
+
+复用同一临时隔离环境中的 B 站登录态与 `BV15E411p7Da/?p=1`（CID `370690024`），开启独立持久档案库后连续四次执行 `--format subtitle --sub-lang zh-CN,en-US --sub-format srt,json --json`：
+
+- **首次全量**：`ok=true`、`skipped=false`，4 份文件落盘且 `artifacts` 均为 `status=saved`、`skipped` 未置位（`zh-CN` 分别 6,851 / 16,115 字节，`en-US` 分别 6,792 / 16,049 字节，输出目录 0 个音视频文件）。
+- **单件缺损补齐**：删除 `en-US.srt` 后重复执行，返回 `ok=true`、`skipped=false`，仅重新生成 `en-US.srt`（74 条、6,792 字节，与 `en-US.json` 的 `count=74` 一致）；其余 3 份文件的 `artifacts` 均标记 `skipped=true` 且文件修改时间戳与首次逐 tick 一致。
+- **全齐复用**：完整保留全部文件再次执行，返回 `ok=true`、`skipped=true`，4 项 `artifacts` 均为 `skipped=true`，4 份文件时间戳全部保持不变。
+- **`--force` 强制重拉**：追加 `--force` 执行，返回 `ok=true`、`skipped=false`，4 项 `artifacts` 均重新落盘（无 `skipped=true`）且 4 份文件时间戳全部更新。
+
+## 2026-12-03 · 4.2 第一阶段在线实测
+
+在临时隔离环境扫码登录 B 站后，复核 [TED 语言学习合集](https://www.bilibili.com/video/BV15E411p7Da/)（本次仍为 45 个分 P）：P1（CID `370690024`）与 P2（CID `364757093`）均列出 `zh-CN`、`en-US`、`ai-zh` 三条轨道。
+
+- **CLI P1 多选语言与多格式**：指定 `--format subtitle --sub-lang zh-CN,en-US --sub-format srt,txt,json`，返回 `ok=true`，`artifacts` 共 6 项均 `status=saved`（无警告，输出目录 0 个音视频文件）。`zh-CN` 与 `en-US` 均验证 SRT 条数、TXT 行数与 JSON `count` 一致（各 74 条，`schema=1`、`cid=370690024`、`ai=false`，首条毫秒起止分别为 `6660-10830` 与 `6910-10830`；`zh-CN` 分别 6,851 / 4,345 / 16,115 字节，`en-US` 分别 6,792 / 4,286 / 16,049 字节）。
+- **CLI P2 方案 A 部分缺轨**：指定 `--format subtitle --sub-lang zh-CN,en-US,fr-FR --sub-format srt,json`，返回 `ok=true`，`artifacts` 为 4 项 `saved`（`zh-CN`、`en-US` 各 374 条，CID `364757093`，首条毫秒 `12910-14110`；`zh-CN` 28,069 / 74,211 字节，`en-US` 27,864 / 74,043 字节）加 2 项 `missing`（`fr-FR` 的 `srt`/`json`，`code=language_unavailable`），`warnings` 明确列出缺失轨 `fr-FR` 及可用轨道列表且未静默退回 `ai-zh`（全目录合计 10 份字幕文件、0 个音视频文件）。
+- **HTTP 队列与多轨历史复用**：向常驻共享服务 `POST /api/jobs` 提交 P1 的 `zh-CN`/`en-US` × `srt`/`txt`/`json` 纯字幕任务，完成态 `done`（`subtitles=6`、`artifacts=6` 全 `saved`、`srtCid=370690024`、`srtLang=zh-CN`）；同参数再次提交 `created=0` 并命中 `reused` 复用原任务。
+
 ## 2026-12-03 · 4.1 实测
 
 [TED 语言学习合集](https://www.bilibili.com/video/BV15E411p7Da/) 本次返回 45 个分 P。匿名播放器提示登录，扫码后前两集均有三条轨道。逐份核对 CID、语言、条数、每条正文及毫秒起止时间，六份 SRT 共 1354 条与平台返回一致。仅取字幕期间未请求播放流。Web 实测从 P2 进入，批量选英文、单独把 P1 改为中文，最终取得 P1 中文和 P2 英文。

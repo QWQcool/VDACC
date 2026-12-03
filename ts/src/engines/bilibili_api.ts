@@ -1,6 +1,9 @@
 import { operationState, scopedOperation } from '../core/operation';
+import { findArchivedArtifact, findArchiveOwnerByPath, recordArtifacts } from '../core/archive';
+import { buildArtifacts } from '../core/artifacts';
 import { saveCover } from '../core/sidecar';
-import type { BiliChapterResult, BiliSidecarStatus, DownloadOptions } from '../core/types';
+import { canonicalSubFormats, canonicalSubLangs, wantsSubtitles } from '../core/bili_options';
+import type { BiliChapterResult, BiliSidecarStatus, BiliSubtitleFile, DownloadOptions, SubtitleFormat } from '../core/types';
 import { releaseDest, reserveDest } from '../core/dest';
 import { runFfmpeg } from '../core/ffmpeg';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -21,9 +24,9 @@ import { format, mediaSource, type Format, type ProbeResult } from '../core/type
 import { biliStem, loadBiliMedia } from './bilibili_target';
 import { embedBiliChapters } from './bilibili_chapters';
 import {
-  inspectPlayer, noSubtitle, readPlayer, saveBiliSubtitle, subtitleSuffix, type PlayerInfo, type SubtitleTarget,
+  inspectPlayer, noSubtitle, readPlayer, saveBiliSubtitles, subtitleSuffix, type PlayerInfo, type SubtitleTarget,
 } from './bilibili_subtitles';
-export { pickSubtitle, subtitleFits, srtTime, toSrt } from './bilibili_subtitles';
+export { pickSubtitle, subtitleFits, srtTime, toSrt, toTxt, toSubtitleJson } from './bilibili_subtitles';
 
 const API = 'https://api.bilibili.com';
 const BUCKETS: Array<[number, string]> = [
@@ -395,11 +398,14 @@ export const inspectBilibiliApi = scopedOperation(async (input: string) => {
   return inspectPlayer(probe, sub, apiJson);
 });
 
+/** 仅拉取稿件基础信息与分 P 列表（含 CID），不请求 playurl，供批量预览与分 P 范围选择。 */
+export const loadBiliParts = scopedOperation(async (input: string) => loadBiliMedia(input, apiJson));
+
 /** 下载按需请求字幕。单独 probe 才主动展示可选轨道，避免下载时重复查询。 */
-async function resolveStreams(input: string) {
+async function resolveStreams(input: string, loaded?: Awaited<ReturnType<typeof loadBiliMedia>>) {
   urlCache().clear();
   refresher().value = null;
-  const { probe, sub, playPath } = await loadBiliMedia(input, apiJson);
+  const { probe, sub, playPath } = loaded ?? await loadBiliMedia(input, apiJson);
   const media = probe.media!;
   const referer = media.source_url;
 
@@ -576,13 +582,50 @@ export function countDanmaku(xml: string): number {
   return (xml.match(/<d /g) || []).length;
 }
 
+interface ArchiveCtx {
+  outDir: string;
+  sourceId: string;
+  actualFormat: string;
+  force?: boolean;
+}
+
+/** 分 P 换序后旧文件仍在原名下时改用带 CID 的文件名，防止误覆盖或误复用旧 P。 */
+function avoidArchiveCollision(
+  dir: string, filename: string, altFilename: string, sourceId: string, cid?: number | null,
+): string {
+  if (cid && existsSync(join(dir, filename))) {
+    const owner = findArchiveOwnerByPath(join(dir, filename));
+    if (owner && owner.platform === 'bilibili' && (owner.sourceId !== sourceId || (owner.cid > 0 && owner.cid !== cid))) {
+      return altFilename;
+    }
+  }
+  return filename;
+}
+
 /**
  * 弹幕 XML 落盘。只有普通视频（有 cid）支持；番剧的分段弹幕接口还没验，直接说「不支持」，
  * 不要用空文件冒充。
  */
-async function saveDanmaku(videoPath: string, subCtx: SubtitleTarget) {
+async function saveDanmaku(videoPath: string, subCtx: SubtitleTarget, archive?: ArchiveCtx) {
   const empty = { xml: null, ass: null, count: 0, rendered: 0, skipped: 0 };
   if (!subCtx?.bvid || !subCtx.cid) return { ...empty, supported: false, reason: '番剧弹幕暂不支持' };
+  if (archive && !archive.force) {
+    const xmlHit = findArchivedArtifact({
+      platform: 'bilibili', sourceId: archive.sourceId, cid: subCtx.cid,
+      kind: 'danmaku_xml', actualFormat: archive.actualFormat, outDir: archive.outDir,
+    });
+    const assHit = findArchivedArtifact({
+      platform: 'bilibili', sourceId: archive.sourceId, cid: subCtx.cid,
+      kind: 'danmaku_ass', actualFormat: archive.actualFormat, outDir: archive.outDir,
+    });
+    if (xmlHit && assHit) {
+      const count = countDanmaku(readFileSync(xmlHit.path, 'utf8'));
+      const rendered = (readFileSync(assHit.path, 'utf8').match(/^Dialogue:/gm) || []).length;
+      if (count > 0 && rendered > 0) {
+        return { xml: xmlHit.path, ass: assHit.path, count, rendered, skipped: 0, supported: true, reason: null };
+      }
+    }
+  }
   let xml: string | null = null;
   let count = 0;
   let failure = '弹幕请求失败';
@@ -619,24 +662,66 @@ async function saveDanmaku(videoPath: string, subCtx: SubtitleTarget) {
 }
 
 /** 语言指定时单独命名；写入失败保留上次成功的字幕，补取也不能覆盖主文件。 */
-async function saveSubtitle(stem: string, target: SubtitleTarget, language?: string, player?: PlayerInfo) {
-  const path = reserveDest(dirname(stem), basename(stem) + subtitleSuffix(language));
-  const tmp = path + '.' + randomUUID() + '.tmp';
-  try {
-    return await saveBiliSubtitle(target, apiJson, async text => {
+async function saveSubtitles(
+  stem: string, target: SubtitleTarget, opts: DownloadOptions, player?: PlayerInfo, archive?: ArchiveCtx,
+) {
+  const languages = canonicalSubLangs(opts);
+  const formats = canonicalSubFormats(opts);
+  const existing = archive && !archive.force && target.cid
+    ? (language: string | undefined, subtitleFormat: SubtitleFormat): BiliSubtitleFile | null => {
+      const hit = findArchivedArtifact({
+        platform: 'bilibili',
+        sourceId: archive.sourceId,
+        cid: target.cid,
+        kind: 'subtitle',
+        ...(language ? { language } : {}),
+        ext: subtitleFormat,
+        actualFormat: archive.actualFormat,
+        outDir: archive.outDir,
+        requestedLang: language ?? '',
+      });
+      if (!hit) return null;
+      return {
+        cid: target.cid ?? null,
+        lang: hit.language || language || null,
+        requestedLang: language ?? null,
+        label: hit.subtitleLabel ?? undefined,
+        ai: hit.subtitleAi ?? undefined,
+        format: subtitleFormat,
+        status: 'saved',
+        path: hit.path,
+        count: hit.subtitleCount ?? 1,
+        reason: null,
+        skipped: true,
+      };
+    }
+    : undefined;
+  return saveBiliSubtitles(target, apiJson, async (language, subtitleFormat, text) => {
+    const baseName = basename(stem);
+    const rawName = baseName + subtitleSuffix(language, subtitleFormat);
+    const altName = `${baseName}_cid${target.cid || 0}${subtitleSuffix(language, subtitleFormat)}`;
+    const chosenName = archive
+      ? avoidArchiveCollision(dirname(stem), rawName, altName, archive.sourceId, target.cid)
+      : rawName;
+    const path = reserveDest(dirname(stem), chosenName);
+    const tmp = path + '.' + randomUUID() + '.tmp';
+    try {
       writeFileSync(tmp, text, 'utf8');
       renameSync(tmp, path);
       return path;
-    }, language, player);
-  } finally {
-    try { unlinkSync(tmp); } catch { /* 临时文件未创建或已发布 */ }
-    releaseDest(path);
-  }
+    } finally {
+      try { unlinkSync(tmp); } catch { /* 临时文件未创建或已发布 */ }
+      releaseDest(path);
+    }
+  }, { languages, formats, player, existing });
 }
 
 export const refetchSidecars = scopedOperation(async (
   input: string, videoPath: string,
-  opts: { subs?: boolean; subLang?: string; danmaku?: boolean; expectedCid?: number | null } = {},
+  opts: {
+    subs?: boolean; subLang?: string; subLangs?: string[]; subFormats?: SubtitleFormat[];
+    danmaku?: boolean; expectedCid?: number | null;
+  } = {},
 ) => {
   const { probe, sub } = await loadBiliMedia(input, apiJson);
   // 稿件可能改过分 P 顺序，短链也可能重新指向别处。补取时必须仍是原下载的那一 P。
@@ -645,21 +730,27 @@ export const refetchSidecars = scopedOperation(async (
   }
   return {
     sourceId: probe.media?.id || null,
-    ...await saveSidecars(videoPath, sub, { ...opts, subs: opts.subs !== false }),
+    // 显式补取必须真正向平台重拉，不走旧字幕档案缓存。
+    ...await saveSidecars(videoPath, sub, { ...opts, subs: opts.subs !== false, force: true }),
   };
 });
 
 /** 首次下载和补取共用相同的结果，失败也要覆盖旧路径和计数。 */
-async function saveSidecars(mediaPath: string, target: SubtitleTarget, opts: DownloadOptions, player?: PlayerInfo) {
+async function saveSidecars(
+  mediaPath: string, target: SubtitleTarget, opts: DownloadOptions, player?: PlayerInfo, archive?: ArchiveCtx,
+) {
   const ext = extname(mediaPath);
   const stem = ext && ext.toLowerCase() !== '.srt' ? mediaPath.slice(0, -ext.length) : mediaPath;
-  const sub = opts.subs || opts.subLang
-    ? await saveSubtitle(stem, target, opts.subLang, player) : noSubtitle(target.cid);
-  const dm = opts.danmaku ? await saveDanmaku(mediaPath, target) : null;
+  const sub = wantsSubtitles(opts)
+    ? await saveSubtitles(stem, target, opts, player, archive) : noSubtitle(target.cid);
+  const dm = opts.danmaku ? await saveDanmaku(mediaPath, target, archive) : null;
   return sidecarResult(sub, dm);
 }
 
-function sidecarResult(sub: ReturnType<typeof noSubtitle>, dm: Awaited<ReturnType<typeof saveDanmaku>> | null) {
+function sidecarResult(
+  sub: ReturnType<typeof noSubtitle> & { subtitles?: BiliSubtitleFile[] },
+  dm: Awaited<ReturnType<typeof saveDanmaku>> | null,
+) {
   return {
     ...sub,
     danmaku: dm?.xml || null, danmakuCount: dm?.count || 0,
@@ -673,9 +764,30 @@ function sidecarResult(sub: ReturnType<typeof noSubtitle>, dm: Awaited<ReturnTyp
 /** 补取时可按旧状态精确替换字幕和弹幕提示，保留封面、音轨等独立警告。 */
 export function sidecarWarnings(result: BiliSidecarStatus): string[] {
   const warnings: string[] = [];
-  if (result.srtReason) warnings.push(`没有可用字幕：${result.srtReason}（主文件已保留）`);
-  if (result.srt && /^ai-/i.test(result.srtLang || '')) {
-    warnings.push(`字幕来自平台 AI 自动生成（${result.srtLang}），可能与音频不完全一致`);
+  if (result.subtitles?.length) {
+    const missingSeen = new Set<string>();
+    const aiSeen = new Set<string>();
+    const langs = new Set(result.subtitles.map((item) => item.requestedLang ?? item.lang ?? ''));
+    for (const item of result.subtitles) {
+      const langKey = item.requestedLang ?? item.lang ?? '';
+      if (item.status !== 'saved') {
+        const key = `${langKey}|${item.status}|${item.reason || ''}`;
+        if (!missingSeen.has(key) && item.reason) {
+          missingSeen.add(key);
+          warnings.push(langs.size > 1 && langKey
+            ? `没有可用字幕（${langKey}）：${item.reason}（已保留其余可用文件）`
+            : `没有可用字幕：${item.reason}（主文件已保留）`);
+        }
+      } else if (item.lang && /^ai-/i.test(item.lang) && !aiSeen.has(item.lang)) {
+        aiSeen.add(item.lang);
+        warnings.push(`字幕来自平台 AI 自动生成（${item.lang}），可能与音频不完全一致`);
+      }
+    }
+  } else {
+    if (result.srtReason) warnings.push(`没有可用字幕：${result.srtReason}（主文件已保留）`);
+    if (result.srt && /^ai-/i.test(result.srtLang || '')) {
+      warnings.push(`字幕来自平台 AI 自动生成（${result.srtLang}），可能与音频不完全一致`);
+    }
   }
   if (result.danmakuSupported != null && !result.danmakuCount) {
     warnings.push(result.danmakuSupported
@@ -714,18 +826,87 @@ async function getBilibiliApiImpl(
   if (formatId === 'subtitle') {
     const { probe, sub } = await loadBiliMedia(input, apiJson);
     mkdirSync(outDir, { recursive: true });
-    const subtitle = await saveSubtitle(join(outDir, biliStem(probe.media!) + '_subtitle'), sub, opts.subLang);
-    if (!subtitle.srt) throw new VdlError(subtitle.srtStatus, subtitle.srtReason || '字幕获取失败');
+    const archive: ArchiveCtx = { outDir, sourceId: probe.media!.id, actualFormat: 'subtitle', force: opts.force };
+    const subtitle = await saveSubtitles(join(outDir, biliStem(probe.media!) + '_subtitle'), sub, opts, undefined, archive);
+    const saved = subtitle.subtitles.filter((item) => item.status === 'saved' && item.path);
+    if (!saved.length) throw new VdlError(subtitle.srtStatus, subtitle.srtReason || '字幕获取失败');
     const source = { platform: 'bilibili', sourceId: probe.media!.id, actualFormat: 'subtitle', primary: null };
     const warnings = sidecarWarnings(subtitle);
     if (noChapters.chapterReason) warnings.push(noChapters.chapterReason);
-    return {
-      source, path: subtitle.srt, bytes: statSync(subtitle.srt).size, skipped: false, warnings,
+    const uniquePaths = [...new Set(saved.map((item) => item.path!))];
+    const bytes = uniquePaths.reduce((total, file) => total + statSync(file).size, 0);
+    const allSkipped = saved.length === subtitle.subtitles.length && saved.every((item) => item.skipped === true);
+    const out = {
+      source, path: subtitle.srt!, bytes, skipped: allSkipped, warnings,
       ...sidecarResult(subtitle, null), ...noChapters,
     };
+    recordArtifacts(buildArtifacts(out, 'subtitle', opts), outDir, { subtitles: subtitle.subtitles });
+    return out;
   }
 
-  const { probe, sub } = await resolveStreams(input);
+  let loaded: Awaited<ReturnType<typeof loadBiliMedia>> | undefined;
+  if (formatId && !opts.force && !opts.chapters) {
+    loaded = await loadBiliMedia(input, apiJson);
+    const fastAudioOnly = formatId === AUDIO_FORMAT_ID || formatId === AUDIO_FLAC_FORMAT_ID;
+    const fastKind = fastAudioOnly ? 'audio' : 'video';
+    const fastHit = loaded.sub.cid
+      ? findArchivedArtifact({
+        platform: 'bilibili',
+        sourceId: loaded.probe.media!.id,
+        cid: loaded.sub.cid,
+        kind: fastKind,
+        actualFormat: formatId,
+        outDir,
+      })
+      : null;
+    if (fastHit) {
+      mkdirSync(outDir, { recursive: true });
+      const source = {
+        platform: 'bilibili',
+        sourceId: loaded.probe.media!.id,
+        actualFormat: formatId,
+        primary: fastKind,
+      } as const;
+      const archive: ArchiveCtx = { outDir, sourceId: loaded.probe.media!.id, actualFormat: formatId, force: false };
+      const dest = reserveDest(dirname(fastHit.path), basename(fastHit.path));
+      try {
+        if (fastAudioOnly) {
+          const sidecars = await saveSidecars(dest, loaded.sub, { ...opts, danmaku: false }, undefined, archive);
+          if (opts.danmaku) sidecars.danmakuReason = '仅音频档下载时不取弹幕';
+          const warnings = [...sidecarWarnings(sidecars)];
+          const out = {
+            source, path: dest, bytes: statSync(dest).size, skipped: true, warnings, ...sidecars, ...noChapters,
+          };
+          recordArtifacts(buildArtifacts(out, formatId, opts), outDir, { subtitles: sidecars.subtitles });
+          return out;
+        }
+        const sidecars = await saveSidecars(dest, loaded.sub, opts, undefined, archive);
+        const archivedCover = opts.cover && loaded.sub.cid
+          ? findArchivedArtifact({
+            platform: 'bilibili', sourceId: loaded.probe.media!.id, cid: loaded.sub.cid,
+            kind: 'cover', actualFormat: formatId, outDir,
+          })
+          : null;
+        const cover = opts.cover
+          ? (archivedCover ? { cover: archivedCover.path, warnings: [] }
+            : await saveCover(dest, loaded.probe.media!.thumbnail, loaded.probe.media!.source_url))
+          : { cover: null, warnings: [] };
+        const warnings = [...cover.warnings, ...sidecarWarnings(sidecars)];
+        const out = {
+          source, path: dest, bytes: statSync(dest).size, skipped: true, ...cover, warnings, ...sidecars, ...noChapters,
+        };
+        recordArtifacts(buildArtifacts(out, formatId, opts), outDir, {
+          subtitles: sidecars.subtitles,
+          chaptersEmbedded: fastHit.chaptersEmbedded,
+        });
+        return out;
+      } finally {
+        releaseDest(dest);
+      }
+    }
+  }
+
+  const { probe, sub } = await resolveStreams(input, loaded);
   const fmt = chooseFormat(probe.formats, formatId);
   const urls = urlCache().get(fmt.id);
   if (!urls) throw new VdlError('no_stream', '该档位没有可用地址');
@@ -733,10 +914,22 @@ async function getBilibiliApiImpl(
   mkdirSync(outDir, { recursive: true });
   const stem = biliStem(probe.media!) + '_' + safeName(fmt.label, 16, fmt.id);
   const isAudioOnly = fmt.id === AUDIO_FORMAT_ID || fmt.id === AUDIO_FLAC_FORMAT_ID;
-  const source = mediaSource(probe, fmt, isAudioOnly ? 'audio' : 'video');
+  const primaryKind = isAudioOnly ? 'audio' : 'video';
+  const source = mediaSource(probe, fmt, primaryKind);
+  const archive: ArchiveCtx = { outDir, sourceId: probe.media!.id, actualFormat: fmt.id, force: opts.force };
   // 音轨是无损/环绕时容器必须是 mkv（flac-in-mp4 与 ec-3-in-mp4 的播放器支持都很差）
   const destExt = isAudioOnly ? fmt.ext : containerFor(fmt.acodec);
-  const dest = reserveDest(outDir, `${stem}.${destExt}`);
+  const archivedMedia = !opts.force && sub.cid
+    ? findArchivedArtifact({
+      platform: 'bilibili', sourceId: probe.media!.id, cid: sub.cid,
+      kind: primaryKind, actualFormat: fmt.id, outDir,
+    })
+    : null;
+  const rawDestName = `${stem}.${destExt}`;
+  const altDestName = `${stem}_cid${sub.cid || 0}.${destExt}`;
+  const dest = archivedMedia
+    ? reserveDest(dirname(archivedMedia.path), basename(archivedMedia.path))
+    : reserveDest(outDir, avoidArchiveCollision(outDir, rawDestName, altDestName, probe.media!.id, sub.cid));
   try {
   // 两种仅音频档都只下音轨。显式要求附属时让 CLI、Web、MCP 得到同一提示。
   if (isAudioOnly) {
@@ -744,13 +937,15 @@ async function getBilibiliApiImpl(
     if (!audioUrl) throw new VdlError('no_stream', '这个视频没有音频轨，不能单独下载音频');
     const warnings: string[] = [];
     const finishAudio = async (skipped: boolean) => {
-      const sidecars = await saveSidecars(dest, sub, { ...opts, danmaku: false });
+      const sidecars = await saveSidecars(dest, sub, { ...opts, danmaku: false }, undefined, archive);
       if (opts.danmaku) sidecars.danmakuReason = '仅音频档下载时不取弹幕';
       if (noChapters.chapterReason) warnings.push(noChapters.chapterReason);
       warnings.push(...sidecarWarnings(sidecars));
-      return { source, path: dest, bytes: statSync(dest).size, skipped, warnings, ...sidecars, ...noChapters };
+      const out = { source, path: dest, bytes: statSync(dest).size, skipped, warnings, ...sidecars, ...noChapters };
+      recordArtifacts(buildArtifacts(out, formatId, opts), outDir, { subtitles: sidecars.subtitles });
+      return out;
     };
-    if (existsSync(dest)) return await finishAudio(true);
+    if (archivedMedia || (!opts.force && existsSync(dest))) return await finishAudio(true);
 
     const aPart = dest + '.audio.m4s';
     const planned = await probeStreamSize(audioUrl);
@@ -782,15 +977,23 @@ async function getBilibiliApiImpl(
   }
   const completed = async (parts?: string[]) => {
     // 视频已存在也要让 --subs / --danmaku 生效：附属产物不能因为跳过视频就一起跳过
-    const player = opts.chapters ? await readPlayer(sub, apiJson, !!(opts.subs || opts.subLang)) : undefined;
+    const player = opts.chapters ? await readPlayer(sub, apiJson, wantsSubtitles(opts)) : undefined;
     // 新下载的章节随音视频一次合并。章节不可用或封装失败时仍交付普通视频。
     const chapters = player ? await embedBiliChapters(dest, player, parts) : noChapters;
     if (parts) {
       if (chapters.chapterStatus !== 'embedded') await mergeVideo(parts, dest);
       for (const part of parts) { try { unlinkSync(part); } catch { /* 已交付成片 */ } }
     }
-    const sidecars = await saveSidecars(dest, sub, opts, player);
-    const cover = opts.cover ? await saveCover(dest, probe.media!.thumbnail, probe.media!.source_url)
+    const sidecars = await saveSidecars(dest, sub, opts, player, archive);
+    const archivedCover = opts.cover && !opts.force && sub.cid
+      ? findArchivedArtifact({
+        platform: 'bilibili', sourceId: probe.media!.id, cid: sub.cid,
+        kind: 'cover', actualFormat: fmt.id, outDir,
+      })
+      : null;
+    const cover = opts.cover
+      ? (archivedCover ? { cover: archivedCover.path, warnings: [] }
+        : await saveCover(dest, probe.media!.thumbnail, probe.media!.source_url))
       : { cover: null, warnings: [] };
     const warnings = [...cover.warnings, ...sidecarWarnings(sidecars)];
     if (chapters.chapterReason) warnings.push(chapters.chapterReason);
@@ -800,12 +1003,17 @@ async function getBilibiliApiImpl(
     } else if (fmt.acodec === 'eac3') {
       warnings.push('已合入杜比全景声（ec-3）音轨；容器为 mkv，需要支持杜比解码的播放器');
     }
-    return {
+    const out = {
       source, path: dest, bytes: statSync(dest).size, skipped: !parts, ...cover, warnings,
       ...sidecars, ...chapters,
     };
+    recordArtifacts(buildArtifacts(out, formatId, opts), outDir, {
+      subtitles: sidecars.subtitles,
+      chaptersEmbedded: chapters.chapterStatus === 'embedded',
+    });
+    return out;
   };
-  if (existsSync(dest)) return await completed();
+  if (archivedMedia || (!opts.force && existsSync(dest))) return await completed();
 
   const vPart = dest + '.video.m4s';
   const aPart = dest + '.audio.m4s';

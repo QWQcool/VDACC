@@ -1,0 +1,314 @@
+/**
+ * 持久下载档案（`ts-archive.sqlite`）：独立于最近 100 条任务热历史，按稳定资源标识和产物维度登记已核对的文件。
+ *
+ * 为什么按需打开并在 finally 关闭连接：Windows 下单测和短命令频繁创建、清理临时目录，
+ * 持有常驻 SQLite 句柄会在清理目录时触发 EBUSY。只在读写期间短暂持锁，进程崩了也不会坏库。
+ */
+import { Database } from 'bun:sqlite';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { jobStorePath } from './backend';
+import { jailedPath } from './security';
+import type { BiliSubtitleFile, DownloadArtifact } from './types';
+
+const HASH_MAX_BYTES = 4 * 1024 * 1024;
+
+export const archivePath = () => resolve(
+  process.env.VDL_ARCHIVE || joinPath(dirname(jobStorePath()), 'ts-archive.sqlite'),
+);
+
+function joinPath(dir: string, file: string): string {
+  return dir.endsWith('\\') || dir.endsWith('/') ? dir + file : dir + '/' + file;
+}
+
+/** 规范化路径键，屏蔽 Windows 盘符大小写与斜杠差异。 */
+export function normalizePathKey(p: string): string {
+  const abs = resolve(p);
+  let real = abs;
+  try { real = realpathSync(abs); } catch { /* 目标尚未创建时退回规范绝对路径 */ }
+  const slash = real.replace(/\\/g, '/');
+  return process.platform === 'win32' ? slash.toLowerCase() : slash;
+}
+
+export interface ArchiveRecord {
+  platform: string;
+  sourceId: string;
+  cid: number;
+  kind: string;
+  language: string;
+  ext: string;
+  actualFormat: string;
+  outDir: string;
+  path: string;
+  pathNorm: string;
+  bytes: number;
+  mtimeMs: number;
+  sha256: string | null;
+  subtitleCount: number | null;
+  subtitleAi: boolean | null;
+  subtitleLabel: string | null;
+  requestedLang: string;
+  chaptersEmbedded: boolean;
+  recordedAt: number;
+}
+
+export interface ArchiveQuery {
+  platform: string;
+  sourceId: string;
+  cid?: number | null;
+  kind: string;
+  language?: string;
+  ext?: string;
+  actualFormat?: string | null;
+  outDir: string;
+  requestedLang?: string;
+  requireChapters?: boolean;
+}
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS artifacts (
+  platform          TEXT NOT NULL,
+  source_id         TEXT NOT NULL,
+  cid               INTEGER NOT NULL DEFAULT 0,
+  kind              TEXT NOT NULL,
+  language          TEXT NOT NULL DEFAULT '',
+  ext               TEXT NOT NULL DEFAULT '',
+  actual_format     TEXT NOT NULL DEFAULT '',
+  out_dir           TEXT NOT NULL,
+  path              TEXT NOT NULL,
+  path_norm         TEXT NOT NULL,
+  bytes             INTEGER NOT NULL,
+  mtime_ms          INTEGER NOT NULL,
+  sha256            TEXT,
+  subtitle_count    INTEGER,
+  subtitle_ai       INTEGER,
+  subtitle_label    TEXT,
+  requested_lang    TEXT NOT NULL DEFAULT '',
+  chapters_embedded INTEGER NOT NULL DEFAULT 0,
+  recorded_at       INTEGER NOT NULL,
+  PRIMARY KEY (platform, source_id, cid, kind, language, ext, actual_format, out_dir)
+);
+CREATE INDEX IF NOT EXISTS idx_archive_lookup ON artifacts (platform, source_id, cid, out_dir);
+CREATE INDEX IF NOT EXISTS idx_archive_path ON artifacts (path_norm);
+`;
+
+function withDb<T>(create: boolean, fallback: T, fn: (db: Database) => T): T {
+  const file = archivePath();
+  if (!create && !existsSync(file)) return fallback;
+  let db: Database | null = null;
+  try {
+    if (create) mkdirSync(dirname(file), { recursive: true });
+    db = new Database(file, create ? { create: true } : { readonly: true });
+    db.exec('PRAGMA busy_timeout=3000');
+    if (create) db.exec(SCHEMA);
+    return fn(db);
+  } catch (err) {
+    console.error('[archive]', (err as Error).message);
+    return fallback;
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
+function sha256File(filePath: string): string {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+}
+
+function rowToRecord(row: any): ArchiveRecord {
+  return {
+    platform: String(row.platform),
+    sourceId: String(row.source_id),
+    cid: Number(row.cid || 0),
+    kind: String(row.kind),
+    language: String(row.language || ''),
+    ext: String(row.ext || ''),
+    actualFormat: String(row.actual_format || ''),
+    outDir: String(row.out_dir),
+    path: String(row.path),
+    pathNorm: String(row.path_norm),
+    bytes: Number(row.bytes),
+    mtimeMs: Number(row.mtime_ms),
+    sha256: row.sha256 == null ? null : String(row.sha256),
+    subtitleCount: row.subtitle_count == null ? null : Number(row.subtitle_count),
+    subtitleAi: row.subtitle_ai == null ? null : row.subtitle_ai === 1,
+    subtitleLabel: row.subtitle_label == null ? null : String(row.subtitle_label),
+    requestedLang: String(row.requested_lang || ''),
+    chaptersEmbedded: row.chapters_embedded === 1,
+    recordedAt: Number(row.recorded_at),
+  };
+}
+
+/** 核对归档文件仍在输出目录 jail 内、大小匹配且未被篡改。 */
+export function verifyArchivedFile(record: ArchiveRecord, outDir: string): boolean {
+  if (!jailedPath(outDir, record.path)) return false;
+  try {
+    const stat = lstatSync(record.path);
+    if (!stat.isFile() || stat.size <= 0 || stat.size !== record.bytes) return false;
+    if (record.sha256) return sha256File(record.path) === record.sha256;
+    return Math.abs(Math.floor(stat.mtimeMs) - record.mtimeMs) <= 2;
+  } catch {
+    return false;
+  }
+}
+
+/** 将本次已验证落盘的产物写入持久档案；商城沿用商品目录内清单，B站缺有效 CID 不登记。 */
+export function recordArtifacts(
+  artifacts: DownloadArtifact[],
+  outDir: string,
+  meta?: { subtitles?: BiliSubtitleFile[]; chaptersEmbedded?: boolean },
+): number {
+  const candidates = (artifacts || []).filter((a) => {
+    if (a.status !== 'saved' || !a.path || !a.sourceId || a.platform === 'douyin-shop') return false;
+    if (a.platform === 'bilibili' && !(Number(a.cid) > 0)) return false;
+    return true;
+  });
+  if (!candidates.length) return 0;
+
+  const outKey = normalizePathKey(outDir);
+  const subs = meta?.subtitles || [];
+  const rows: Array<Record<string, string | number | null>> = [];
+
+  for (const a of candidates) {
+    const filePath = resolve(a.path!);
+    if (!jailedPath(outDir, filePath)) continue;
+    let stat: ReturnType<typeof lstatSync>;
+    try {
+      stat = lstatSync(filePath);
+    } catch { continue; }
+    if (!stat.isFile() || stat.size <= 0) continue;
+
+    const pathNorm = normalizePathKey(filePath);
+    const ext = (a.subtitleFormat || a.ext || '').toLowerCase();
+    const cid = a.platform === 'bilibili' ? Number(a.cid) : 0;
+    const sha256 = stat.size <= HASH_MAX_BYTES ? sha256File(filePath) : null;
+    const subMeta = a.kind === 'subtitle'
+      ? subs.find((s) => s.status === 'saved' && s.path && normalizePathKey(s.path) === pathNorm && s.format === ext)
+      : undefined;
+
+    rows.push({
+      $platform: a.platform,
+      $source_id: a.sourceId!,
+      $cid: cid,
+      $kind: a.kind,
+      $language: a.language || '',
+      $ext: ext,
+      $actual_format: a.actualFormat || '',
+      $out_dir: outKey,
+      $path: filePath,
+      $path_norm: pathNorm,
+      $bytes: stat.size,
+      $mtime_ms: Math.floor(stat.mtimeMs),
+      $sha256: sha256,
+      $subtitle_count: subMeta ? subMeta.count : null,
+      $subtitle_ai: subMeta?.ai === undefined ? null : (subMeta.ai ? 1 : 0),
+      $subtitle_label: subMeta?.label ?? null,
+      $requested_lang: subMeta ? (subMeta.requestedLang || '') : (a.kind === 'subtitle' ? (a.language || '') : ''),
+      $chapters_embedded: (a.kind === 'video' && meta?.chaptersEmbedded) ? 1 : 0,
+      $recorded_at: Date.now(),
+    });
+  }
+  if (!rows.length) return 0;
+
+  return withDb(true, 0, (db) => {
+    const stmt = db.query(`
+      INSERT OR REPLACE INTO artifacts (
+        platform, source_id, cid, kind, language, ext, actual_format, out_dir,
+        path, path_norm, bytes, mtime_ms, sha256, subtitle_count, subtitle_ai,
+        subtitle_label, requested_lang, chapters_embedded, recorded_at
+      ) VALUES (
+        $platform, $source_id, $cid, $kind, $language, $ext, $actual_format, $out_dir,
+        $path, $path_norm, $bytes, $mtime_ms, $sha256, $subtitle_count, $subtitle_ai,
+        $subtitle_label, $requested_lang, $chapters_embedded, $recorded_at
+      )
+    `);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const row of rows) stmt.run(row);
+      db.exec('COMMIT');
+      return rows.length;
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
+    }
+  });
+}
+
+/** 按稳定资源标识查找并核验磁盘上仍完好的历史产物。 */
+export function findArchivedArtifact(query: ArchiveQuery): ArchiveRecord | null {
+  if (!query.sourceId || !query.outDir) return null;
+  if (query.platform === 'bilibili' && !(Number(query.cid) > 0)) return null;
+  const outKey = normalizePathKey(query.outDir);
+  const cid = query.platform === 'bilibili' ? Number(query.cid) : 0;
+
+  return withDb(false, null, (db) => {
+    const clauses = ['platform = $platform', 'source_id = $source_id', 'cid = $cid', 'kind = $kind', 'out_dir = $out_dir'];
+    const params: Record<string, string | number> = {
+      $platform: query.platform,
+      $source_id: query.sourceId,
+      $cid: cid,
+      $kind: query.kind,
+      $out_dir: outKey,
+    };
+    if (query.language !== undefined) {
+      clauses.push('language = $language');
+      params.$language = query.language;
+    }
+    if (query.ext !== undefined) {
+      clauses.push('ext = $ext');
+      params.$ext = query.ext.toLowerCase();
+    }
+    if (query.actualFormat !== undefined) {
+      clauses.push('actual_format = $actual_format');
+      params.$actual_format = query.actualFormat || '';
+    }
+    if (query.requestedLang !== undefined) {
+      clauses.push('requested_lang = $requested_lang');
+      params.$requested_lang = query.requestedLang;
+    }
+    if (query.requireChapters) {
+      clauses.push('chapters_embedded = 1');
+    }
+    const rows = db.query(`SELECT * FROM artifacts WHERE ${clauses.join(' AND ')} ORDER BY recorded_at DESC`).all(params);
+    for (const raw of rows) {
+      const record = rowToRecord(raw);
+      if (verifyArchivedFile(record, query.outDir)) return record;
+    }
+    return null;
+  });
+}
+
+/** 按磁盘路径反查档案登记归属，避免分 P 换序后误覆盖或误复用其他 CID 的文件。 */
+export function findArchiveOwnerByPath(
+  filePath: string,
+): { platform: string; sourceId: string; cid: number; kind: string } | null {
+  const norm = normalizePathKey(filePath);
+  return withDb(false, null, (db) => {
+    const row = db.query('SELECT platform, source_id, cid, kind FROM artifacts WHERE path_norm = ? ORDER BY recorded_at DESC LIMIT 1').get(norm) as any;
+    if (!row) return null;
+    return {
+      platform: String(row.platform),
+      sourceId: String(row.source_id),
+      cid: Number(row.cid || 0),
+      kind: String(row.kind),
+    };
+  });
+}
+
+/** 列出归档产物，供诊断和后续批次核对。 */
+export function listArchivedArtifacts(
+  filter: { platform?: string; sourceId?: string; cid?: number; outDir?: string; limit?: number } = {},
+): ArchiveRecord[] {
+  return withDb(false, [], (db) => {
+    const clauses: string[] = [];
+    const params: Record<string, string | number> = {};
+    if (filter.platform) { clauses.push('platform = $platform'); params.$platform = filter.platform; }
+    if (filter.sourceId) { clauses.push('source_id = $source_id'); params.$source_id = filter.sourceId; }
+    if (filter.cid !== undefined) { clauses.push('cid = $cid'); params.$cid = filter.cid; }
+    if (filter.outDir) { clauses.push('out_dir = $out_dir'); params.$out_dir = normalizePathKey(filter.outDir); }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(500, Math.trunc(filter.limit || 200)));
+    const rows = db.query(`SELECT * FROM artifacts ${where} ORDER BY recorded_at DESC LIMIT ${limit}`).all(params);
+    return rows.map(rowToRecord);
+  });
+}
