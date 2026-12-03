@@ -5,6 +5,7 @@ import { join } from 'node:path';
 
 import { runOperation } from '../src/core/operation';
 import { saveShopMedia, type ShopInfo } from '../src/engines/douyin_shop';
+import { buildArtifacts } from '../src/core/artifacts';
 
 describe('商城图片逐张续传', () => {
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
@@ -121,8 +122,17 @@ describe('商城图片逐张续传', () => {
     expect(both[0].bytes).toBe(video.length);
     expect(both[0].imageBytes).toBe(3 * png.length);
     expect(both[0].imageFiles).toEqual(both[1].imageFiles);
+    expect(buildArtifacts(both[0], null, {})).toMatchObject([
+      { kind: 'video', actualFormat: 'shop-video', bytes: video.length, sourceId: info.productId },
+      { kind: 'image', actualFormat: 'shop-images', path: both[0].imageFiles[0], bytes: png.length },
+      { kind: 'image', path: both[0].imageFiles[1] },
+      { kind: 'detail_image', actualFormat: 'shop-detail', path: both[0].detailImageFiles[0] },
+    ]);
     const other = await saveShopMedia({ ...info, productId: '654321' }, 'shop-detail', root);
     expect(other.detailImageFiles).not.toEqual(both[0].detailImageFiles);
+    expect(buildArtifacts(other, 'shop-detail', {})).toMatchObject([
+      { kind: 'detail_image', sourceId: '654321', requestedFormat: 'shop-detail', ext: 'png' },
+    ]);
     expect(readFileSync(other.detailImageFiles[0])).toEqual(png);
   });
 });

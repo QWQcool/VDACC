@@ -1,10 +1,12 @@
 /** Skill 专用入口：只含 probe/get，不引 auth/playwright，保持单文件体积可控。 */
+import { resolve } from 'node:path';
 import { getDouyin, probeDouyin } from './engines/douyin';
 import { getNetease, probeNetease } from './engines/netease';
 import { getBilibiliApi, probeBilibiliApi } from './engines/bilibili_api';
 import { fail, VdlError } from './core/errors';
 import { platformOf } from './core/platform';
 import type { ProbeResult } from './core/types';
+import { cliOptions, downloadJson } from './core/cli_download';
 
 const argv = Bun.argv.slice(2);
 const cmd = argv[0] || '';
@@ -39,7 +41,7 @@ async function probe(url: string): Promise<ProbeResult> {
 async function main() {
   const url = positional[0];
   if (!url || !['probe', 'get'].includes(cmd)) {
-    console.error('用法: vdl probe|get <url> [--format id] [-o dir]');
+    console.error('用法: vdl probe|get <url> [--format id] [-o dir] [--cover] [--subs] [--danmaku] [--lyrics] [--lyrics-translate]');
     process.exit(2);
   }
 
@@ -51,18 +53,15 @@ async function main() {
     }
 
     const platform = skillPlatform(url);
-    const outDir = flag('-o', '下载') || '下载';
+    const outDir = resolve(flag('-o', '下载') || '下载');
+    const format = flag('--format');
+    const opts = cliOptions(argv);
     const out = platform === 'douyin'
-      ? await getDouyin(url, flag('--format'), outDir)
+      ? await getDouyin(url, format, outDir, opts)
       : platform === 'netease'
-        ? await getNetease(url, flag('--format'), outDir)
-        : await getBilibiliApi(url, flag('--format'), outDir);
-    console.log(JSON.stringify({
-      schema: 2, ok: true, path: out.path, bytes: out.bytes,
-      skipped: 'skipped' in out ? out.skipped : false,
-      ...('actualFormat' in out ? { actualFormat: out.actualFormat } : {}),
-      warnings: 'warnings' in out ? out.warnings : [],
-    }, null, 2));
+        ? await getNetease(url, format, outDir, { lyricsOnly: opts.lyricsOnly, translateLyrics: opts.lyricsTranslate })
+        : await getBilibiliApi(url, format, outDir, opts);
+    console.log(JSON.stringify(downloadJson(out, format, opts), null, 2));
     process.exit(0);
   } catch (err) {
     console.log(JSON.stringify(fail(platformOf(url), 'ts-skill', err), null, 2));

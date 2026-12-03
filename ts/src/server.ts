@@ -4,9 +4,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
 import { dirname, join, normalize, resolve } from 'node:path';
 
+import { claimStore, jobStorePath, waitForBackend } from './core/backend';
+import { bundledPage } from './web_assets';
 import { planAlbum } from './core/album';
 import { DownloadCancelled } from './core/cancel';
-import { configPath, loadConfig, saveConfig } from './core/config';
+import { loadConfig, saveConfig } from './core/config';
 import { fail, VdlError } from './core/errors';
 import { fetchMediaStream, jailedPath, originAllowed } from './core/security';
 import { writeJsonAtomic } from './core/storage';
@@ -39,6 +41,7 @@ import { renewStatus } from './auth_renew';
 import { fetchCollection, parseCollectionTarget } from './engines/bilibili_collection';
 import { componentPath, genericInstalled, getGeneric, probeGeneric } from './engines/generic';
 import { shopImageFields, type DownloadOptions, type Job, type ProbeResult } from './core/types';
+import { buildArtifacts, refreshArtifacts } from './core/artifacts';
 
 const argv = process.argv.slice(2);
 const flag = (name: string, def: string) => {
@@ -46,29 +49,17 @@ const flag = (name: string, def: string) => {
   return i >= 0 && argv[i + 1] ? argv[i + 1] : def;
 };
 
-// 这三个不是 const：`startServer({...})` 要在**导入方进程内**覆盖它们（MCP 就是这么用的），
-// 否则「编成单文件」只能靠 spawn 自己，而 spawn 出去又拿不到源码路径。
-let PORT = Number(flag('--port', '8780'));
-let TOKEN = flag('--token', randomBytes(8).toString('hex'));
+let PORT = Number(flag('--port', argv.includes('--open') ? '8765' : '8780'));
+let TOKEN = flag('--token', randomBytes(24).toString('hex'));
 // 双击启动器时用：服务起来后把带 token 的地址交给默认浏览器，省掉手动复制
-let OPEN = argv.includes('--open');
+const OPEN = argv.includes('--open');
 const CONFIG = loadConfig();
 // --concurrency N：启动时一次性覆盖设置里的并发（仍夹在 1–4），落盘后设置面板也能看到
 const CONCURRENCY_FLAG = Number(flag('--concurrency', ''));
-if (Number.isInteger(CONCURRENCY_FLAG) && CONCURRENCY_FLAG >= 1 && CONCURRENCY_FLAG <= 4) {
-  try {
-    saveConfig({ concurrency: CONCURRENCY_FLAG });
-    console.log(`  并发: ${CONCURRENCY_FLAG}（已写入设置，可在界面修改）`);
-  } catch {
-    console.warn(`  --concurrency ${CONCURRENCY_FLAG} 未写入配置（用户目录不可写），本次按配置原值运行`);
-  }
-}
 const OUT = resolve(flag('-o', CONFIG.outDir || join(process.cwd(), '下载')));
 const WEB = join(import.meta.dir, '..', '..', 'web');
-const STORE = process.env.VDL_STORE ||
-  join(dirname(configPath()), 'ts-jobs.json');
-mkdirSync(OUT, { recursive: true });
-// 限速是进程级全局状态（下载器单 worker 串行），启动时按配置装一次
+const STORE = jobStorePath();
+// 限速是进程级配置，每条下载流单独执行。
 setLimitBytesPerSec(CONFIG.limitRate || 0);
 
 const jobs = new Map<string, Job>();
@@ -82,12 +73,14 @@ const encoder = new TextEncoder();
 
 function loadStore() {
   if (!existsSync(STORE)) return;
+  let interrupted = false;
   try {
     const data = JSON.parse(readFileSync(STORE, 'utf8'));
     if (!Array.isArray(data.jobs)) throw new Error('invalid job store');
     for (const job of data.jobs) {
       if (!job || !job.id) continue;
       if (job.status === 'queued' || job.status === 'running') {
+        interrupted = true;
         job.status = 'failed';
         job.error = { code: 'interrupted', message: '上次会话中断，未完成' };
         job.finishedAt = Date.now();
@@ -99,6 +92,8 @@ function loadStore() {
     // 损坏时停止启动，避免一次新下载覆盖用户仍可能恢复的历史。
     throw new VdlError('history_invalid', '任务历史无法读取或格式无效', '备份并修复 ts-jobs.json 后重启；原文件未改动');
   }
+  // 首次接管即固定中断时间，避免每次重启都重写这些任务的结束时间。
+  if (interrupted) writeJsonAtomic(STORE, { jobs: Array.from(jobs.values()) });
 }
 
 function saveStore() {
@@ -122,7 +117,6 @@ function scheduleSave() {
   }
 }
 
-loadStore();
 
 function emit(job: Job) {
   const payload = `data: ${JSON.stringify({ type: 'job', job })}\n\n`;
@@ -230,7 +224,12 @@ function submitJobs(requests: JobRequest[]): { created: Job[]; reused: Job[] } {
         throw new VdlError('job_conflict', '同一链接的下载选项或档位冲突，本批未创建新任务',
           '等待同链接任务结束，或将不同选项的任务分开重试');
       }
-      if (match === 'reuse') duplicate = job;
+      if (match === 'reuse') {
+        if (job.cancelRequested) {
+          throw new VdlError('job_conflict', `任务 ${job.id} 正在取消`, '等待该任务结束后重试');
+        }
+        duplicate = job;
+      }
     }
     if (duplicate) { reused.push(duplicate); continue; }
     const job = createJob(request);
@@ -284,27 +283,19 @@ async function runOne(): Promise<void> {
 }
 
 /** 只复制引擎确认的附属结果，保留任务自己的下载开关。补取失败时也要同步空值。 */
-function jobSidecars(out: Awaited<ReturnType<typeof refetchSidecars>>) {
+function jobSidecars(out: Omit<Awaited<ReturnType<typeof refetchSidecars>>, 'sourceId'>) {
   return {
     srtStatus: out.srtStatus, srtCid: out.srtCid,
     srt: out.srt, srtCount: out.srtCount, srtLang: out.srtLang, srtReason: out.srtReason,
     danmakuXml: out.danmaku, danmakuAss: out.danmakuAss, danmakuCount: out.danmakuCount,
     danmakuRendered: out.danmakuRendered, danmakuSkipped: out.danmakuSkipped,
     danmakuSupported: out.danmakuSupported,
+    danmakuReason: out.danmakuReason, danmakuAssReason: out.danmakuAssReason,
   };
 }
 
 async function runJob(job: Job): Promise<void> {
   if (job) {
-    if (job.cancelRequested) {
-      job.status = 'cancelled';
-      job.error = { code: 'cancelled', message: '用户取消' };
-      job.finishedAt = Date.now();
-      emit(job);
-      scheduleSave();
-      return;
-    }
-
     job.status = 'running';
     scheduleSave();
     emit(job);
@@ -324,6 +315,7 @@ async function runJob(job: Job): Promise<void> {
       Object.assign(job, {
         status: 'done', percent: 100, bytes: out.bytes, total: out.bytes,
         path: out.path, skipped: out.skipped, finishedAt: Date.now(),
+        artifacts: buildArtifacts(out, job.formatId, job),
         ...('cover' in out ? { coverPath: out.cover } : {}),
         ...('actualFormat' in out ? { actualFormat: out.actualFormat } : {}),
         ...('lyricsFiles' in out ? { lyricsFiles: out.lyricsFiles } : {}),
@@ -356,27 +348,31 @@ function authorized(req: Request, url: URL): boolean {
 let LAN = argv.includes('--lan');
 
 export interface ServeOptions {
-  /** 0 = 让系统分配（MCP 内嵌时用） */
   port?: number;
   token?: string;
   lan?: boolean;
-  /** 默认 false：导入方（MCP）不需要弹浏览器 */
+  /** 直接调用 startServer 时可要求打开页面。 */
   open?: boolean;
+  instance?: string;
+  background?: boolean;
 }
 
-/**
- * 起 HTTP 服务并返回 Bun 的 server 句柄。
- *
- * 抽成函数是为了**在别的进程里直接用**：`mcp.ts` 导入它、`--port 0` 内嵌一个后端，
- * 这样 `bun build --compile` 出来的单文件才真的能跑（以前它 spawn 一个 `server.ts`，
- * 编成 exe 后既没有源码也没有 bun）。直接跑本文件时行为不变（见文件末尾的 `import.meta.main`）。
- */
+/** 仅持有历史写锁的入口加载队列。测试可在隔离目录直接启动服务。 */
 export function startServer(opts: ServeOptions = {}) {
   if (opts.port !== undefined) PORT = opts.port;
   if (opts.token !== undefined) TOKEN = opts.token;
   if (opts.lan !== undefined) LAN = opts.lan;
-  if (opts.open !== undefined) OPEN = opts.open;
 
+  if (!TOKEN) throw new Error('本地服务需要非空令牌');
+  loadStore();
+  mkdirSync(OUT, { recursive: true });
+  if (Number.isInteger(CONCURRENCY_FLAG) && CONCURRENCY_FLAG >= 1 && CONCURRENCY_FLAG <= 4) {
+    try { saveConfig({ concurrency: CONCURRENCY_FLAG }); }
+    catch { console.warn('并发设置未写入，本次按原配置运行'); }
+  }
+  let lastActivity = Date.now();
+  let stopping = false;
+  const busy = () => activeWorkers > 0 || queue.length > 0 || authLogins.size > 0;
   const server = Bun.serve({
   hostname: LAN ? '0.0.0.0' : '127.0.0.1',
   port: PORT,
@@ -384,17 +380,23 @@ export function startServer(opts: ServeOptions = {}) {
   // 到点就把连接掐掉（浏览器报 ERR_INCOMPLETE_CHUNKED_ENCODING），前端只能不停重连。
   // 这里放宽到 120s，给心跳留出余量。
   idleTimeout: 120,
-  async fetch(req) {
+  async fetch(req, listener) {
     return runOperation(async () => {
     try {
     const url = new URL(req.url);
     const path = url.pathname;
+
+    if (path === '/.well-known/vdacc-instance' && opts.instance) {
+      return new Response(opts.instance, { headers: { 'Cache-Control': 'no-store' } });
+    }
+    if (stopping) return new Response('stopping', { status: 503 });
 
     // 静态页不需要 token（前端自己带 token 调接口）
     if (!path.startsWith('/api/')) {
       if (req.method !== 'GET') return new Response('method not allowed', { status: 405 });
       let rel = path === '/' ? '/vue/index.html' : path;
       if (rel.endsWith('/')) rel += 'index.html';
+      if (Bun.embeddedFiles.length) return bundledPage(rel);
       const file = jailedPath(WEB, normalize(join(WEB, rel)));
       if (!file) {
         return new Response('not found', { status: 404 });
@@ -405,10 +407,23 @@ export function startServer(opts: ServeOptions = {}) {
     if (!authorized(req, url)) return json({ ok: false, error: { code: 'unauthorized', message: 'token 无效' } }, 401);
     if (!originAllowed(req, process.env.VDL_ALLOW_ORIGIN)) return json({ ok: false, error: { code: 'forbidden', message: 'Origin 不被允许' } }, 403);
 
+    lastActivity = Date.now();
+    if (path === '/api/backend/stop' && req.method === 'POST') {
+      if (!opts.background || busy() || listener.pendingRequests > clients.size + 1) {
+        return json({ ok: false, error: { code: 'busy', message: '仅可停止没有在途任务或请求的自动后台。前台服务请在原窗口关闭。' } }, 409);
+      }
+      stopping = true;
+      for (const client of clients) {
+        try { client.close(); } catch { /* 浏览器已断开 */ }
+      }
+      void listener.stop(false);
+      return json({ ok: true });
+    }
+
     if (path === '/api/health') {
       return json({
         // 与根 package.json / ts/package.json 保持一致（server 要能单独编译成 exe，不读文件）
-        ok: true, version: '3.9.0', schema: 2, outDir: OUT,
+        ok: true, version: '4.0.0', schema: 2, outDir: OUT,
         jobs: order.length, engine: 'ts',
         theme: (loadConfig().theme || 'light'),
         limitRate: currentLimitBytesPerSec(),
@@ -432,6 +447,7 @@ export function startServer(opts: ServeOptions = {}) {
             try { c.enqueue(encoder.encode(': ping\n\n')); }
             catch { clearInterval(timer); clients.delete(c); }
           }, 15000);
+          timer.unref();
         },
         cancel() { clearInterval(timer); clients.delete(controller); },
       });
@@ -684,11 +700,13 @@ export function startServer(opts: ServeOptions = {}) {
         });
         const previous = sidecarWarnings(job);
         const retained = (job.warnings || []).filter((warning) => !previous.includes(warning));
-        Object.assign(job, jobSidecars(out), { warnings: [...retained, ...sidecarWarnings(out)] });
+        Object.assign(job, jobSidecars(out), {
+          artifacts: refreshArtifacts(job, out), warnings: [...retained, ...sidecarWarnings(out)],
+        });
         scheduleSave();
         emit(job);
         return json({
-          ok: true, job, ...out,
+          ok: true, job, artifacts: job.artifacts, ...out,
         });
       } catch (err) {
         return json(failBody('ts', err));
@@ -876,7 +894,7 @@ export function startServer(opts: ServeOptions = {}) {
     const jobMatch = /^\/api\/jobs\/([0-9a-f]+)$/.exec(path);
     if (jobMatch && req.method === 'GET') {
       const job = jobs.get(jobMatch[1]);
-      return job ? json({ ok: true, job }) : json({ ok: false, error: { code: 'not_found' } }, 404);
+      return job ? json({ ok: true, job }) : json({ ok: false, error: { code: 'not_found', message: '任务不存在' } }, 404);
     }
 
     // 删除单条历史：只允许已结束的任务，避免把正在写的文件留在半截
@@ -927,10 +945,13 @@ export function startServer(opts: ServeOptions = {}) {
 
       if (actionMatch[2] === 'cancel') {
         if (['done', 'failed', 'cancelled'].includes(job.status)) {
-          return json({ ok: false, error: { code: 'bad_input', message: '任务已结束' } }, 400);
+          throw new VdlError('bad_input', `任务已结束（${job.status}）`, '查询该任务查看结果');
         }
         job.cancelRequested = true;
         if (job.status === 'queued') {
+          // 排队任务当场结束，移出队列以免 worker 再发一次终态并改写结束时间。
+          const index = queue.indexOf(job.id);
+          if (index >= 0) queue.splice(index, 1);
           job.status = 'cancelled';
           job.error = { code: 'cancelled', message: '用户取消' };
           job.finishedAt = Date.now();
@@ -941,10 +962,10 @@ export function startServer(opts: ServeOptions = {}) {
       }
 
       if (!['done', 'failed', 'cancelled'].includes(job.status)) {
-        throw new VdlError('bad_input', '任务尚未结束，不能重复重试');
+        throw new VdlError('bad_input', `任务尚未结束（${job.status}）`, '等待该任务结束后重试');
       }
       const { created, reused } = submitJobs([job]);
-      return json({ ok: true, job: created[0] || reused[0] }, 202);
+      return json({ ok: true, job: created[0] || reused[0], reused: reused.length > 0 }, 202);
     }
 
     const fileMatch = /^\/api\/files\/([0-9a-f]+)$/.exec(path);
@@ -988,23 +1009,34 @@ export function startServer(opts: ServeOptions = {}) {
   },
 });
 
-console.log(`vdl-ts ${server.port} 已启动`);
-// 内嵌服务的地址由调用方持有，避免把本地访问令牌写进 Agent 宿主日志。
-if (import.meta.main) console.log(`  地址: http://127.0.0.1:${server.port}/?token=${TOKEN}`);
-if (LAN) {
-  // 只报内网地址（10/8、172.16/12、192.168/16）：VPN/虚拟网卡的地址手机连不上，列出来只会误导
-  const lan = Object.values(networkInterfaces()).flat()
-    .filter((x): x is NonNullable<typeof x> => !!x && x.family === 'IPv4' && !x.internal)
-    .map((x) => x.address)
-    .filter((ip) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip));
-  console.warn('');
-  console.warn('  ⚠️  --lan：服务已绑定 0.0.0.0，同一局域网内的设备都能访问（仍需 token）。');
-  console.warn('      公共网络下不要开；用完记得关掉服务。');
-  console.warn('      Windows 首次运行可能弹防火墙授权，需允许「专用网络」。');
-  for (const ip of lan) console.log(`  手机访问: http://${ip}:${server.port}/?token=${TOKEN}`);
-  console.warn('');
+  // 空闲退出前同时检查任务和连接。下载、长请求及打开的 Web 事件流都保持后台存活。
+  if (opts.background) {
+    setInterval(() => {
+      if (busy() || server.pendingRequests || clients.size) lastActivity = Date.now();
+      if (!stopping && Date.now() - lastActivity >= 10 * 60_000) {
+        stopping = true;
+        void server.stop(false);
+      }
+    }, 15_000).unref();
+  }
+  console.log(`vdl-ts ${server.port} 已启动`);
+  if (LAN) {
+    // 只报内网地址（10/8、172.16/12、192.168/16）：VPN/虚拟网卡的地址手机连不上，列出来只会误导
+    const lan = Object.values(networkInterfaces()).flat()
+      .filter((x): x is NonNullable<typeof x> => !!x && x.family === 'IPv4' && !x.internal)
+      .map((x) => x.address)
+      .filter((ip) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip));
+    console.warn('');
+    console.warn('  ⚠️  --lan：服务已绑定 0.0.0.0，同一局域网内的设备都能访问（仍需 token）。');
+    console.warn('      公共网络下不要开；用完记得关掉服务。');
+    console.warn('      Windows 首次运行可能弹防火墙授权，需允许「专用网络」。');
+    for (const ip of lan) console.log(`  手机访问: ${webAddress(`http://${ip}:${server.port}`, TOKEN)}`);
+    console.warn('');
+  }
+  console.log(`  输出: ${OUT}`);
+  if (opts.open) openBrowser(webAddress(`http://127.0.0.1:${server.port}`, TOKEN));
+  return server;
 }
-console.log(`  输出: ${OUT}`);
 
 /**
  * 找系统 Edge；找不到返回 undefined（回退系统默认浏览器）。
@@ -1032,7 +1064,7 @@ function findEdge(): string | undefined {
  * 而且 Edge 已开着时会在现有实例里开新标签（Chromium 单例机制）。
  * 打开失败不致命——地址已经打印在控制台，复制粘贴照样能用。
  */
-function openBrowser(url: string) {
+export function openBrowser(url: string) {
   const pref = (process.env.VDL_BROWSER || '').trim();
   if (process.platform === 'win32') {
     const exe = pref === 'default' ? '' : (pref || findEdge() || '');
@@ -1059,9 +1091,46 @@ function openBrowser(url: string) {
   }
 }
 
-  if (OPEN) openBrowser(`http://127.0.0.1:${server.port}/?token=${TOKEN}`);
-  return server;
+export function webAddress(base: string, token: string) {
+  return base + '/?' + new URLSearchParams({ token });
 }
 
-// 直接跑本文件（`bun ts/src/server.ts` / 双击启动）时行为与以前一致
-if (import.meta.main) startServer();
+/** 桌面与独立后台竞争同一份历史的写权，输掉竞争的进程只连接已有服务。 */
+export async function serveShared(background = false) {
+  const owner = claimStore();
+  if (!owner) {
+    if (background) return;
+    const existing = await waitForBackend();
+    if (LAN || argv.includes('-o') || argv.includes('--concurrency')
+        || (argv.includes('--token') && existing.token !== TOKEN)
+        || (argv.includes('--port') && existing.base !== `http://127.0.0.1:${PORT}`)) {
+      throw new Error('已有服务管理此队列。要更改启动参数，请先结束该服务或使用独立的 VDL_STORE。');
+    }
+    const url = webAddress(existing.base, existing.token);
+    console.log(`复用已有队列：${url}`);
+    if (OPEN) openBrowser(url);
+    return;
+  }
+  try {
+    const server = startServer({
+      port: background ? 0 : PORT, lan: !background && LAN,
+      instance: owner.instance, background,
+    });
+    owner.publish(server.port!, TOKEN);
+    if (!background) {
+      const url = webAddress(`http://127.0.0.1:${server.port}`, TOKEN);
+      console.log(`  地址: ${url}`);
+      if (OPEN) openBrowser(url);
+    }
+  } catch (err) {
+    owner.release();
+    throw err;
+  }
+}
+
+if (import.meta.main) {
+  serveShared().catch(err => {
+    console.error((err as Error).message);
+    process.exit(1);
+  });
+}

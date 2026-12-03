@@ -8,7 +8,6 @@
  */
 import { operationState, scopedOperation } from '../core/operation';
 import { closeSync, existsSync, mkdirSync, openSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
 
 import { streamToFile, tagAudio, verifyFlacFile } from '../core/audio';
 import { releaseDest, reserveDest } from '../core/dest';
@@ -17,7 +16,7 @@ import { httpHint } from '../core/hints';
 import { UA, request } from '../core/http';
 import { safeName } from '../core/naming';
 import { readId3v2 } from '../core/tags';
-import { audioFormat, format, type Format, type Media, type ProbeResult } from '../core/types';
+import { mediaSource, type LyricOutputs, audioFormat, format, type Format, type Media, type ProbeResult } from '../core/types';
 
 const SEARCH = 'http://search.kuwo.cn/r.s?ft=music&itemset=web_2013&client=kt&pn=0&rn=10&rformat=json&encoding=utf8&all=';
 const SONG_INFO = 'https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=';
@@ -360,7 +359,11 @@ async function getKuwoImpl(input: string, formatId: string | null, outDir: strin
   try {
   if (existsSync(dest)) {
     await verifyFlacFile(dest, fmt.ext);
-    return { path: dest, bytes: statSync(dest).size, skipped: true, actualFormat: audioFormat(fmt), warnings: [] };
+    return {
+      source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size,
+      skipped: true, actualFormat: audioFormat(fmt), warnings: [], lyricsFiles: [],
+      lyrics: { reason: '已复用音频，本次未取歌词' },
+    };
   }
 
   const part = dest + '.part';
@@ -399,14 +402,26 @@ async function getKuwoImpl(input: string, formatId: string | null, outDir: strin
   await verifyFlacFile(part, fmt.ext, true);
   renameSync(part, dest);
 
+  const lyrics: LyricOutputs = {};
   if (info.lrc) {
-    try { writeFileSync(join(outDir, `${stem}.lrc`), info.lrc + '\n', 'utf8'); } catch { /* 歌词失败不影响音频 */ }
-  }
+    const path = dest.replace(/\.\w+$/, '.lrc');
+    try {
+      writeFileSync(path, info.lrc + '\n', 'utf8');
+      lyrics.original = path;
+    } catch {
+      lyrics.reason = '歌词写入失败，主文件已保留';
+      warnings.push(lyrics.reason);
+    }
+  } else lyrics.reason = '没有取到可用歌词';
   warnings.push(...await tagAudio({
     dest, title: info.title, artist: info.artist, album: info.album,
     coverUrl: info.cover, referer: REFERER,
   }));
-  return { path: dest, bytes: statSync(dest).size, skipped: false, actualFormat: audioFormat(fmt), warnings };
+  return {
+    source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size,
+    skipped: false, actualFormat: audioFormat(fmt), warnings, lyrics,
+    lyricsFiles: lyrics.original ? [lyrics.original] : [],
+  };
   } finally {
     releaseDest(dest);
   }

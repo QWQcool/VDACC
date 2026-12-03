@@ -30,8 +30,8 @@
 >
 > 首次运行 `auth` 前需要装依赖：`cd ts && bun install`（只装 `playwright-core`，复用系统 Edge）。
 >
-> TS 版独立包：`python tools/build_skill_ts.py --zip` → `dist/video-acquire-ts.zip`
-> （3.7.1 实测 zip 52.2MB，内含 110.0MB 的 `vdl.exe` + `README.txt`，不需要 Python/Node；包内有 `manifest.json` 与 `SHA256SUMS`）。
+> Windows 独立包用 `python tools/build_skill_ts.py --target all --zip` 构建。
+> Agent 使用 `dist/vdacc-mcp.zip`（含 Web），精简命令行使用 `dist/video-acquire-ts.zip`。各包附使用说明和校验清单。
 >
 > 前端：`/` 是 **Vue 3** 界面，已按 **infOS 风格 V2** 重做（侧栏 + 双栏、浅槽画质、开关、Slide-over 设置）；
 > 解析/多选/分P批量/专辑/下载/SSE/主题/中英切换/下载前预览都在。旧版原生界面已删除，Vue 是唯一入口。
@@ -74,7 +74,7 @@ bun ts/src/cli.ts auth qq          # QQ 音乐：会员档位
 ```bash
 bun test ts/tests
 node tools/accept_regression_ui.cjs         # Edge + 临时用户目录 + 本地媒体
-python tools/build_skill_ts.py --zip        # 独立包编译与组装（exe + README.txt + manifest.json / SHA256SUMS）
+python tools/build_skill_ts.py --target all --zip   # 构建 CLI 和 MCP 两个独立包
 python tools/verify_skill_ts.py dist/video-acquire-ts   # 解压后核对每个文件的 SHA256
 ```
 
@@ -92,7 +92,7 @@ python tools/verify_skill_ts.py dist/video-acquire-ts   # 解压后核对每个�
 
 ## 怎么用
 
-**双击 `VDACC.bat`**：启动本地服务（默认 8765）并自动用浏览器打开带 token 的地址。
+**双击 `VDACC.bat`** 会打开当前队列。首次启动桌面服务默认使用 8765 端口。
 
 1. 粘贴抖音 / B站 / 网易云链接（B站 分P 会列出集数，默认 1080P）
 2. 选画质（可多选），点「下载选中」
@@ -248,14 +248,19 @@ vdl serve --allow-origin http://localhost:5173   # 允许 infOS 开发源调用
 | `probe` | 解析链接，列出档位（只读，不下载） |
 | `get` | 下载；`wait_ms` 内完成就直接回路径，否则回 `job_id` |
 | `album` | 专辑/歌单/收藏夹/合集的一批条目（含 `hasMore`） |
-| `jobs` | 查任务进度与产物 |
+| `jobs` | 列出最近任务、查单项、取消或重试 |
 
-单独使用时，MCP 默认启动内嵌后端。下载期间保持连接，进程退出时后端也会关闭。
-未设置输出目录时，文件保存在启动工作目录的 `下载/` 下。
+**同一台电脑上接手任务。** 4.0 起，同一用户、同一份任务历史的 Web 和 MCP 自动共享后台。
+先打开桌面服务时，任务由该服务运行，下载期间请保持服务窗口打开。
+先启动 MCP 时，它会在本机回环地址启动独立后台。提交任务的 Agent 可以退出，其他客户端凭任务 ID 接手。
+再次双击启动器会打开同一队列。命令行 `cli.ts get` 仍直接下载。
 
-多个 Agent 或 Web 同时使用时，先启动一个常驻 VDACC 服务，在各宿主的 MCP 环境中设置相同的
-`VDACC_BASE_URL`（实际本机地址）和 `VDACC_TOKEN`（该实例的令牌）。这样各端查询同一队列，
-宿主断开后下载也能继续。独立启动多个后台会争用同一任务历史文件。
+自动后台在没有任务、请求或 Web 事件连接约十分钟后退出。下一次调用会自动重连或启动后台。
+要立即停止空闲后台，运行 `bun ts/src/mcp.ts --stop` 或 `vdacc-mcp.exe --stop`。
+升级时先等旧服务完成任务再退出。意外中断的任务会在重启后标记为失败，可按原选项重试。
+
+默认输出在启动后台的工作目录下的 `下载/`，建议多个工作目录共用时在设置中指定固定目录。
+要连接指定实例，配置 `VDACC_BASE_URL` 和 `VDACC_TOKEN`。需要独立队列时给各进程指定不同的 `VDL_STORE` 历史文件。
 
 Claude Desktop / Claude Code 的 `mcpServers` 配置（路径换成你的仓库位置）：
 
@@ -275,17 +280,15 @@ Claude Desktop / Claude Code 的 `mcpServers` 配置（路径换成你的仓库�
 
 1. `probe {"url":"<视频链接>"}`。多 P 取目标 `parts[].url`。按 `available`、实际标签、格式、码率及警告选档，`id` 用于传参。
 2. `get {"url":"<分P链接>","format_id":"<档位ID>","subs":true,"wait_ms":30000}`。收到 `job_id` 时，用 `jobs {"id":"<job_id>"}` 续查。
-3. 主任务完成后读 `path`。B 站分享短链可直接传入，指定分 P 时保留 `p` 参数。用 `srtCid` 核对分 P，`srtStatus` 区分未请求、零轨、失败和保存成功。字幕路径、语言、行数见 `srt`、`srtLang`、`srtCount`，失败原因见 `srtReason` 和 `warnings`。
+3. 主任务完成后读 `artifacts`。每项标明种类、来源平台和 ID、请求及实际档位。保存成功时读绝对路径、扩展名和字节数，缺件时读 `reason`。清单记录交付时的状态。旧任务可能缺少清单，可继续读 `path` 和已有附属字段。
+   B 站分享短链可直接传入，指定分 P 时保留 `p` 参数。用 `srtCid` 核对分 P，`srtStatus` 区分未请求、零轨、失败和保存成功。字幕路径、语言、行数见 `srt`、`srtLang`、`srtCount`，失败原因见 `srtReason` 和 `warnings`。
    音乐任务用 `formatId` 核对请求档位，`actualFormat` 查看实际档位。旧任务缺少该字段时音质未知。
    封面与弹幕看 `coverPath`、`danmakuXml`、`danmakuAss`。旧任务未记录的字段可能为 `null`。
 4. 网易云只取歌词时可直接调用 `get {"url":"<歌曲链接>","lyrics_only":true,"lyrics_translate":true}`，完成后从 `lyricsFiles` 取本次保存的歌词。
 5. 浏览歌单或 B 站收藏夹、合集时，先用 `album`。当 `hasMore` 为真时，将 `nextOffset` 原样作为下一次的 `offset`，按需对所选条目调用 `get`。
+6. `jobs {"action":"cancel","id":"<job_id>"}` 请求取消。运行中以最终 `status` 为准。`jobs {"action":"retry","id":"<job_id>"}` 按原选项重试，继续追踪返回的 `job_id`。相同任务已在运行时可复用，见 `reused`。
 
-也可以编成单文件，省掉 bun（3.8.0 起可用：MCP 在**本进程内**起后端，不再 spawn 自己）：
-
-```bash
-bun run build:mcp   # 生成 dist/vdacc-mcp.exe；宿主 command 填此文件的完整路径，args 留空
-```
+**Windows 单文件**。运行 `bun run build:mcp` 生成 `dist/vdacc-mcp.zip`。解压后将宿主的 `command` 设为 `vdacc-mcp.exe` 的完整路径，`args` 留空。运行 `vdacc-mcp.exe --open` 打开内置 Web。DASH 合并、HLS 和音频处理仍需可用的 ffmpeg。若需要商城抓取或依赖外部脚本的登录，先用源码启动桌面服务，再启动 MCP。
 
 > 2026-11-23 起**不再维护 SKILL.md**：那种「给 Agent 看的说明文档」会随发版腐化
 > （删之前它把 QQ/酷我/酷狗 都写成不支持了）。Agent 入口统一走 MCP——

@@ -15,7 +15,7 @@ import { safeName } from '../core/naming';
 import { firstUrl } from '../core/platform';
 import { report } from '../core/progress';
 import { throttle } from '../core/rate';
-import { format, type Format, type ProbeResult } from '../core/types';
+import { mediaSource, format, type Format, type ProbeResult } from '../core/types';
 
 const HOST = 'https://www.douyin.com';
 const DETAIL = HOST + '/aweme/v1/web/aweme/detail/';
@@ -371,6 +371,7 @@ async function getDouyinImpl(input: string, formatId: string | null, outDir: str
   const dest = reserveDest(outDir, `${stem}.mp4`);
   try {
   const completed = async (skipped: boolean) => ({
+    source: mediaSource(probe, fmt, 'video'),
     path: dest, bytes: statSync(dest).size, skipped,
     ...(opts.cover ? await saveCover(dest, probe.media!.thumbnail, probe.media!.source_url) : { warnings: [] }),
   });

@@ -15,7 +15,7 @@ import { safeName } from '../core/naming';
 import { report } from '../core/progress';
 import { currentLimitBytesPerSec, throttle } from '../core/rate';
 import { parseDanmakuXml, toAss } from '../core/danmaku';
-import { format, type Format, type Media, type Part, type ProbeResult } from '../core/types';
+import { format, mediaSource, type Format, type Media, type Part, type ProbeResult } from '../core/types';
 
 import { resolveBiliTarget, selectPage, type BilibiliTarget } from './bilibili_target';
 import { noSubtitle, saveBiliSubtitle, type SubtitleTarget } from './bilibili_subtitles';
@@ -658,24 +658,27 @@ export function countDanmaku(xml: string): number {
  * 弹幕 XML 落盘。只有普通视频（有 cid）支持；番剧的分段弹幕接口还没验，直接说「不支持」，
  * 不要用空文件冒充。
  */
-async function saveDanmaku(videoPath: string): Promise<{
-  xml: string | null; ass: string | null; count: number;
-  rendered: number; skipped: number; supported: boolean;
-}> {
+async function saveDanmaku(videoPath: string) {
   const empty = { xml: null, ass: null, count: 0, rendered: 0, skipped: 0 };
   const subCtx = subtitleState().value;
-  if (!subCtx?.bvid || !subCtx.cid) return { ...empty, supported: false };
+  if (!subCtx?.bvid || !subCtx.cid) return { ...empty, supported: false, reason: '番剧弹幕暂不支持' };
+  let xml: string | null = null;
+  let count = 0;
+  let failure = '弹幕请求失败';
   try {
     const res = await fetch(`https://api.bilibili.com/x/v1/dm/list.so?oid=${subCtx.cid}`,
       { headers: { 'User-Agent': UA, Referer: 'https://www.bilibili.com/' } });
-    if (!res.ok) return { ...empty, supported: true };
+    if (!res.ok) return { ...empty, supported: true, reason: failure + '（HTTP ' + res.status + '）' };
     const text = await res.text();
-    const count = countDanmaku(text);
-    if (!count) return { ...empty, supported: true };
+    count = countDanmaku(text);
+    if (!count) return { ...empty, supported: true, reason: '没有可用弹幕' };
     // 容器可能是 mkv（合入无损音轨时），不能再按 .mp4 推名字——否则会覆盖视频本身
     const base = videoPath.replace(/\.[^.]+$/, '');
     const target = `${base}.danmaku.xml`;
+    failure = '弹幕 XML 写入失败';
     writeFileSync(target, text, 'utf8');
+    xml = target;
+    failure = '弹幕 ASS 生成或写入失败';
     // 同时落一份 ASS：XML 只有专用播放器认，ASS 几乎所有播放器都能挂
     const { ass, stats } = toAss(parseDanmakuXml(text));
     let assPath: string | null = null;
@@ -686,9 +689,11 @@ async function saveDanmaku(videoPath: string): Promise<{
     return {
       xml: target, ass: assPath, count,
       rendered: stats.rendered, skipped: stats.skipped, supported: true,
+      reason: assPath ? null : '没有可转换为 ASS 的弹幕',
     };
   } catch {
-    return { ...empty, supported: true };
+    // ASS 失败时保留先前已交付的 XML。
+    return { ...empty, xml, count: xml ? count : 0, supported: true, reason: failure };
   }
 }
 
@@ -710,12 +715,12 @@ async function saveSubtitle(mediaPath: string, target: SubtitleTarget) {
 export const refetchSidecars = scopedOperation(async (
   input: string, videoPath: string, opts: { subs?: boolean; danmaku?: boolean; expectedCid?: number | null } = {},
 ) => {
-  await probeBilibiliApi(input);
+  const probe = await probeBilibiliApi(input);
   // 稿件可能改过分 P 顺序，短链也可能重新指向别处。补取时必须仍是原下载的那一 P。
   if (opts.expectedCid && opts.expectedCid !== subtitleState().value?.cid) {
     throw new VdlError('identity_mismatch', '当前分 P 的 CID 与原下载不同，已停止补取');
   }
-  return saveSidecars(videoPath, opts.subs !== false, !!opts.danmaku);
+  return { sourceId: probe.media?.id || null, ...await saveSidecars(videoPath, opts.subs !== false, !!opts.danmaku) };
 });
 
 /** 首次下载和补取共用相同的结果，失败也要覆盖旧路径和计数。 */
@@ -728,6 +733,8 @@ async function saveSidecars(mediaPath: string, subs: boolean, danmaku: boolean) 
     danmaku: dm?.xml || null, danmakuCount: dm?.count || 0,
     danmakuAss: dm?.ass || null, danmakuRendered: dm?.rendered || 0, danmakuSkipped: dm?.skipped || 0,
     danmakuSupported: dm ? dm.supported : null,
+    danmakuReason: dm && !dm.xml ? dm.reason : null,
+    danmakuAssReason: dm && !dm.ass ? dm.reason : null,
   };
 }
 
@@ -742,6 +749,8 @@ export function sidecarWarnings(result: BiliSidecarStatus): string[] {
     warnings.push(result.danmakuSupported
       ? '没有可用弹幕或弹幕获取失败，主文件已保留' : '番剧弹幕暂不支持，主文件已保留');
   }
+  if (result.danmakuSupported == null && result.danmakuReason) warnings.push(result.danmakuReason);
+  if (result.danmakuCount && result.danmakuAssReason) warnings.push(result.danmakuAssReason);
   return warnings;
 }
 
@@ -778,6 +787,7 @@ async function getBilibiliApiImpl(
     ? `_${probe.media!.id.startsWith('ep') ? 'EP' : 'P'}${selected.index}` : '';
   const stem = `${probe.media!.id}_${safeName(probe.media!.title)}${suffix}_${safeName(fmt.label, 16, fmt.id)}`;
   const isAudioOnly = fmt.id === AUDIO_FORMAT_ID || fmt.id === AUDIO_FLAC_FORMAT_ID;
+  const source = mediaSource(probe, fmt, isAudioOnly ? 'audio' : 'video');
   // 音轨是无损/环绕时容器必须是 mkv（flac-in-mp4 与 ec-3-in-mp4 的播放器支持都很差）
   const destExt = isAudioOnly ? fmt.ext : containerFor(fmt.acodec);
   const dest = reserveDest(outDir, `${stem}.${destExt}`);
@@ -791,9 +801,9 @@ async function getBilibiliApiImpl(
       sidecars.srtStatus = 'unsupported';
       sidecars.srtReason = '仅音频档下载时不取字幕，可在任务完成后单独补取';
     }
+    if (opts.danmaku) sidecars.danmakuReason = '仅音频档下载时不取弹幕';
     const warnings = sidecarWarnings(sidecars);
-    if (opts.danmaku) warnings.push('仅音频档下载时不取弹幕');
-    if (existsSync(dest)) return { path: dest, bytes: statSync(dest).size, skipped: true, warnings, ...sidecars };
+    if (existsSync(dest)) return { source, path: dest, bytes: statSync(dest).size, skipped: true, warnings, ...sidecars };
 
     const aPart = dest + '.audio.m4s';
     const planned = await probeStreamSize(audioUrl);
@@ -821,7 +831,7 @@ async function getBilibiliApiImpl(
         ? `没有找到 ffmpeg：已保留 DASH 原始音频（仍是 fMP4 容器，部分播放器可能不识别 .${destExt}）`
         : `转封装为 ${destExt} 失败（ffmpeg 退出码 ${run.code}）：已保留 DASH 原始音频`);
     }
-    return { path: dest, bytes: statSync(dest).size, skipped: false, warnings, ...sidecars };
+    return { source, path: dest, bytes: statSync(dest).size, skipped: false, warnings, ...sidecars };
   }
   const completed = async (skipped: boolean) => {
     // 视频已存在也要让 --subs / --danmaku 生效：附属产物不能因为跳过视频就一起跳过
@@ -836,7 +846,7 @@ async function getBilibiliApiImpl(
       warnings.push('已合入杜比全景声（ec-3）音轨；容器为 mkv，需要支持杜比解码的播放器');
     }
     return {
-      path: dest, bytes: statSync(dest).size, skipped, cover: cover.cover, warnings,
+      source, path: dest, bytes: statSync(dest).size, skipped, ...cover, warnings,
       ...sidecars,
     };
   };

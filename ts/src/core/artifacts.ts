@@ -1,0 +1,91 @@
+import { statSync } from 'node:fs';
+import { extname, resolve } from 'node:path';
+import type {
+  ArtifactKind, ArtifactSource, BiliSidecarStatus, DownloadArtifact, DownloadOptions, Job, LyricOutputs, ShopImageFiles,
+} from './types';
+
+interface Sidecars extends BiliSidecarStatus {
+  danmaku?: string | null;
+}
+
+export interface ArtifactInput extends Sidecars, Partial<ShopImageFiles> {
+  source: ArtifactSource;
+  path: string;
+  cover?: string | null;
+  coverReason?: string;
+  warnings?: string[];
+  lyrics?: LyricOutputs;
+}
+
+/** 只核对引擎明确交付的文件。目录、空文件及先前遗留的同名附属都不能算本次成功。 */
+function recorder(source: ArtifactSource, requested: string | null, cid?: number | null) {
+  const files: DownloadArtifact[] = [];
+  function add(kind: ArtifactKind, file?: string | null, reason?: string | null, actual = source.actualFormat) {
+    const item: DownloadArtifact = {
+      kind, platform: source.platform, sourceId: source.sourceId,
+      requestedFormat: requested || null, actualFormat: actual,
+      status: 'missing', path: null, bytes: null, ext: null, reason: reason || '当前平台或档位不支持此项',
+    };
+    if (source.platform === 'bilibili') item.cid = cid ?? null;
+    if (file) {
+      const path = resolve(file);
+      try {
+        const stat = statSync(path);
+        if (stat.isFile() && stat.size > 0) {
+          item.status = 'saved';
+          item.path = path;
+          item.ext = extname(path).slice(1).toLowerCase() || null;
+          item.bytes = stat.size;
+          item.reason = null;
+        } else item.reason = '文件为空或路径指向目录';
+      } catch {
+        item.reason = '文件不存在或无法读取';
+      }
+    }
+    files.push(item);
+    return item;
+  }
+  return { files, add };
+}
+
+function addSidecars(add: ReturnType<typeof recorder>['add'], out: Sidecars, opts: DownloadOptions) {
+  if (opts.subs) add('subtitle', out.srt, out.srtReason).language = out.srtLang ?? null;
+  if (opts.danmaku) {
+    add('danmaku_xml', out.danmaku, out.danmakuReason);
+    add('danmaku_ass', out.danmakuAss, out.danmakuAssReason || out.danmakuReason);
+  }
+}
+
+/** 三个入口共用。纯歌词的 path 指向第一份歌词，商城的 path 还可能是目录，都不能重复列为媒体。 */
+export function buildArtifacts(out: ArtifactInput, requested: string | null, opts: DownloadOptions): DownloadArtifact[] {
+  const { files, add } = recorder(out.source, requested, out.srtCid);
+  if (out.source.primary) add(out.source.primary, out.path);
+  for (const path of out.imageFiles || []) add('image', path, null, 'shop-images');
+  for (const path of out.detailImageFiles || []) add('detail_image', path, null, 'shop-detail');
+  if (opts.cover) add('cover', out.cover, out.coverReason);
+  addSidecars(add, out, opts);
+  if (out.lyrics || opts.lyricsOnly) add('lyrics', out.lyrics?.original, out.lyrics?.reason);
+  if (opts.lyricsTranslate) add('lyrics_translation', out.lyrics?.translation, out.lyrics?.translationReason);
+  return files;
+}
+
+/** 补取只更新这次尝试的种类。旧记录仅沿用已知主文件，不能把当时请求的档位当成实际档位。 */
+export function refreshArtifacts(job: Job, out: Sidecars & { sourceId: string | null }): DownloadArtifact[] {
+  const main = job.artifacts?.find(file => ['audio', 'video', 'media'].includes(file.kind));
+  const source: ArtifactSource = {
+    platform: 'bilibili', sourceId: out.sourceId, actualFormat: main?.actualFormat ?? null, primary: null,
+  };
+  const { files, add } = recorder(source, job.formatId, out.srtCid);
+  addSidecars(add, out, { subs: true, danmaku: job.danmaku === true });
+  const replaced = new Set(files.map(file => file.kind));
+  const retained = job.artifacts?.filter(file => !replaced.has(file.kind)) ?? [];
+  if (!job.artifacts && job.path) {
+    const old = recorder({ ...source, sourceId: null }, job.formatId, job.srtCid);
+    old.add('media', job.path);
+    if (job.coverPath) old.add('cover', job.coverPath);
+    if (!replaced.has('danmaku_xml') && job.danmakuXml) old.add('danmaku_xml', job.danmakuXml);
+    if (!replaced.has('danmaku_ass') && job.danmakuAss) old.add('danmaku_ass', job.danmakuAss);
+    retained.push(...old.files);
+  }
+  return [...retained, ...files];
+}

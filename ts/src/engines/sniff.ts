@@ -18,7 +18,7 @@ import { UA, request } from '../core/http';
 import { releaseDest, reserveDest } from '../core/dest';
 import { safeName } from '../core/naming';
 import { report } from '../core/progress';
-import { format, type Format, type ProbeResult } from '../core/types';
+import { mediaSource, format, type Format, type ProbeResult } from '../core/types';
 
 const DIRECT_EXT = new Set(['mp4', 'webm', 'mov', 'mkv', 'm4v', 'flv', 'm3u8']);
 const MEDIA_TYPE = /^(?:video\/|audio\/(?:mpeg|mp4|aac)|application\/vnd\.apple\.mpegurl|application\/octet-stream)/i;
@@ -261,12 +261,13 @@ async function getSniffImpl(input: string, formatId: string | null, outDir: stri
   if (!cached) throw new VdlError('no_stream', '该档位没有可用地址');
 
   mkdirSync(outDir, { recursive: true });
+  const source = mediaSource(probe, fmt, 'video');
   const ext = cached.hls ? 'mp4' : (fmt.ext || 'mp4');
   const dest = reserveDest(outDir,
     `${safeName(probe.media!.id, 40)}_${safeName(fmt.label, 16, fmt.id)}.${ext}`);
   try {
   if (existsSync(dest)) {
-    return { path: dest, bytes: statSync(dest).size, skipped: true, warnings: [] };
+    return { source, path: dest, bytes: statSync(dest).size, skipped: true, warnings: [] };
   }
 
   if (cached.hls) {
@@ -279,7 +280,7 @@ async function getSniffImpl(input: string, formatId: string | null, outDir: stri
       throw new VdlError('bad_payload', 'HLS 合成产物过小，可能没有真实分片');
     }
     renameSync(tmp, dest);
-    return { path: dest, bytes: statSync(dest).size, skipped: false, warnings: [] };
+    return { source, path: dest, bytes: statSync(dest).size, skipped: false, warnings: [] };
   }
 
   const part = dest + '.part';
@@ -289,7 +290,7 @@ async function getSniffImpl(input: string, formatId: string | null, outDir: stri
     throw new VdlError('bad_payload', '文件过小，可能不是完整媒体');
   }
   renameSync(part, dest);
-  return { path: dest, bytes: statSync(dest).size, skipped: false, warnings: [] };
+  return { source, path: dest, bytes: statSync(dest).size, skipped: false, warnings: [] };
   } finally {
     releaseDest(dest);
   }

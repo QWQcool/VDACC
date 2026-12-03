@@ -21,7 +21,7 @@ import { scopedOperation } from '../core/operation';
 import { UA } from '../core/http';
 import { safeName } from '../core/naming';
 import { report } from '../core/progress';
-import { format, type Format, type Media, type ProbeResult, type ShopImageFiles } from '../core/types';
+import { format, type Format, type Media, type ProbeResult, type ArtifactSource, type ShopImageFiles } from '../core/types';
 
 const SHOP_HOST = /(^|\.)haohuo\.jinritemai\.com$/i;
 const SHORT_HOST = /(^|\.)v\.douyin\.com$/i;
@@ -496,6 +496,7 @@ function verifiedSize(file: SavedPicture) {
 }
 
 export interface ShopGetResult extends ShopImageFiles {
+  source: ArtifactSource;
   path: string;
   bytes: number;
   skipped: boolean;
@@ -539,6 +540,8 @@ export async function saveShopMedia(
     const detailFiles = detail?.files || [];
     const imageBytes = [...mainFiles, ...detailFiles].reduce((total, file) => total + verifiedSize(file), 0);
     return {
+      source: { platform: 'douyin-shop', sourceId: info.productId || null,
+        primary: wantVideo ? 'video' : null, actualFormat: wantVideo ? 'shop-video' : null },
       path, bytes: wantVideo ? videoBytes : imageBytes, warnings,
       skipped: skipped && (images?.skipped ?? true) && (detail?.skipped ?? true),
       imageFiles: mainFiles.map(file => file.path),

@@ -9,7 +9,7 @@ import { describe, expect, test } from 'bun:test';
 
 import {
   SERVER_NAME, TOOLS, ensureBackend, handleLine, handleRpc, httpCaller, makeWaiter,
-  silenceStdout, summarizeAlbum, summarizeJob, summarizeProbe,
+  silenceStdout, summarizeAlbum, summarizeJob, summarizeProbe, type RpcDeps,
 } from '../src/mcp';
 
 const okCall = (data: any) => async () => ({ status: 200, data });
@@ -88,13 +88,13 @@ describe('工具映射', () => {
     expect(res.result.content[0].text).toContain('给完整链接');
   });
 
-  test('get 不等待时只回 job_id，并提示用 jobs 查', async () => {
+  test('get 不等待时返回实际复用的任务 ID，并提示用 jobs 查', async () => {
     const res = await handleRpc(
       { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get', arguments: { url: 'u' } } },
-      { call: okCall({ ok: true, job: { id: 'abc', status: 'queued' } }) },
+      { call: okCall({ ok: true, job: { id: 'abc', status: 'queued' }, reused: ['abc'] }) },
     );
     const payload = JSON.parse(res.result.content[0].text);
-    expect(payload.job_id).toBe('abc');
+    expect(payload).toMatchObject({ id: 'abc', job_id: 'abc', reused: true });
     expect(payload.hint).toContain('jobs');
   });
 
@@ -108,6 +108,7 @@ describe('工具映射', () => {
     );
     const donePayload = JSON.parse(done.result.content[0].text);
     expect(donePayload.path).toBe('C:/x.mp4');
+    expect(donePayload.job_id).toBe('j1');
     expect(done.result.isError).toBeUndefined();
 
     const failed = await handleRpc(
@@ -118,7 +119,9 @@ describe('工具映射', () => {
       },
     );
     expect(failed.result.isError).toBe(true);
-    expect(failed.result.content[0].text).toContain('需要付费');
+    expect(JSON.parse(failed.result.content[0].text)).toMatchObject({
+      job_id: 'j2', status: 'failed', error: { code: 'filtered', message: '需要付费' },
+    });
 
     const timeout = await handleRpc(
       { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'get', arguments: { url: 'u', wait_ms: 10 } } },
@@ -171,18 +174,19 @@ describe('工具映射', () => {
 
   test('推荐音质的请求档位可为空，等待和查询都返回实际选档，旧记录保留未知', async () => {
     const actualFormat = { id: 'standard', label: '标准 128K', ext: 'mp3', bitrate: 128000 };
-    const job = { id: 'song', status: 'done', formatId: '', actualFormat };
+    const artifacts = [{ kind: 'audio', status: 'saved', path: 'song.mp3', actualFormat: 'standard' }];
+    const job = { id: 'song', status: 'done', formatId: '', actualFormat, artifacts };
     const get = await handleRpc(
       { id: 1, method: 'tools/call', params: { name: 'get', arguments: { url: 'u', wait_ms: 500 } } },
       { call: okCall({ ok: true, job }), waitForJob: async () => job },
     );
-    expect(JSON.parse(get.result.content[0].text)).toMatchObject({ formatId: '', actualFormat });
+    expect(JSON.parse(get.result.content[0].text)).toMatchObject({ formatId: '', actualFormat, artifacts });
     const jobs = await handleRpc(
       { id: 2, method: 'tools/call', params: { name: 'jobs', arguments: {} } },
       { call: okCall({ ok: true, jobs: [job, { id: 'old', status: 'done', formatId: 'lossless' }] }) },
     );
     expect(JSON.parse(jobs.result.content[0].text).recent).toMatchObject([
-      { actualFormat }, { actualFormat: null },
+      { actualFormat, artifacts }, { actualFormat: null, artifacts: null },
     ]);
   });
 
@@ -235,7 +239,9 @@ describe('工具映射', () => {
       { call: okCall({ ok: true, job: { id: 'abc' } }), waitForJob: async () => ({ status: 'cancelled' }) },
     );
     expect(res.result.isError).toBe(true);
-    expect(res.result.content[0].text).toContain('cancelled');
+    expect(JSON.parse(res.result.content[0].text)).toMatchObject({
+      job_id: 'abc', status: 'cancelled', error: { code: 'cancelled' },
+    });
   });
 
   test('未知工具名明确报错，而不是静默回空', async () => {
@@ -254,6 +260,66 @@ describe('工具映射', () => {
     );
     expect(res.result.isError).toBe(true);
     expect(res.result.content[0].text).toContain('连接被拒绝');
+  });
+});
+
+describe('MCP 任务控制', () => {
+  const invoke = async (args: object, call: RpcDeps['call']) => {
+    const response = await handleRpc({ id: 1, method: 'tools/call', params: { name: 'jobs', arguments: args } }, { call });
+    return { isError: response.result.isError, payload: JSON.parse(response.result.content[0].text) };
+  };
+
+  test('查询兼容旧参数，取消保留真实状态，重试跟踪实际返回的 ID', async () => {
+    const requests: string[] = [];
+    const call: RpcDeps['call'] = async (path, init) => {
+      requests.push(`${init?.method || 'GET'} ${path}`);
+      const job = { id: 'ab', status: 'failed' };
+      if (path.endsWith('/retry')) return { status: 202, data: { ok: true, reused: true, job: { id: 'cd', status: 'queued' } } };
+      if (path.endsWith('/cancel')) return { status: 200, data: { ok: true, job: { id: 'ab', status: 'running', cancelRequested: true } } };
+      return { status: 200, data: { ok: true, job, jobs: [job] } };
+    };
+    expect(await invoke({}, call)).toEqual(await invoke({ action: 'list' }, call));
+    const lookup = await invoke({ action: 'get', id: 'ab' }, call);
+    expect(lookup).toEqual(await invoke({ id: 'ab' }, call));
+    expect(lookup.isError).toBeUndefined();
+    expect(lookup.payload).toMatchObject({ job_id: 'ab', status: 'failed' });
+    expect((await invoke({ action: 'cancel', id: 'ab' }, call)).payload).toMatchObject({
+      job_id: 'ab', status: 'running', cancelRequested: true,
+    });
+    expect((await invoke({ action: 'retry', id: 'ab' }, call)).payload).toMatchObject({
+      id: 'cd', job_id: 'cd', previous_job_id: 'ab', reused: true, status: 'queued',
+    });
+    expect(requests).toEqual([
+      'GET /api/jobs', 'GET /api/jobs', 'GET /api/jobs/ab', 'GET /api/jobs/ab',
+      'POST /api/jobs/ab/cancel', 'POST /api/jobs/ab/retry',
+    ]);
+  });
+
+  test('无效动作和缺失 ID 在发请求前拒绝，服务端错误带回任务 ID', async () => {
+    let calls = 0;
+    const error = { code: 'bad_input', message: '任务尚未结束', next_action: '稍后重试' };
+    const call = async () => { calls++; return { status: 400, data: { ok: false, error } }; };
+    for (const args of [{ action: 'get' }, { action: 'cancel' }, { action: 'retry', id: ' ' },
+      { action: 'list', id: 'ab' }, { action: 'delete', id: 'ab' }, { id: 1 }]) {
+      expect(await invoke(args, call)).toMatchObject({ isError: true, payload: { error: { code: 'bad_input' } } });
+    }
+    expect(calls).toBe(0);
+    expect(await invoke({ action: 'retry', id: 'ab' }, call)).toMatchObject({
+      isError: true, payload: { job_id: 'ab', error },
+    });
+  });
+
+  test('受理后的轮询失败仍可用原任务 ID 继续查', async () => {
+    const error = { code: 'not_found', message: '任务不存在', next_action: '检查任务历史' };
+    const response = await handleRpc({
+      id: 1, method: 'tools/call', params: { name: 'get', arguments: { url: 'u', wait_ms: 500 } },
+    }, {
+      call: async (path) => path === '/api/jobs'
+        ? { status: 202, data: { ok: true, job: { id: 'ab', status: 'queued' } } }
+        : { status: 404, data: { ok: false, error } },
+    });
+    expect(response.result.isError).toBe(true);
+    expect(JSON.parse(response.result.content[0].text)).toMatchObject({ job_id: 'ab', error });
   });
 });
 

@@ -17,7 +17,42 @@ export interface DownloadOptions {
   /** 网易云：同时保存翻译歌词（`.zh.lrc`） */
   lyricsTranslate?: boolean;
 }
-export interface CoverResult { cover: string | null; warnings: string[] }
+export interface CoverResult { cover: string | null; coverReason?: string; warnings: string[] }
+
+/** 档位来自引擎实际选择。图集、纯歌词没有单独的主媒体文件。 */
+export interface ArtifactSource {
+  platform: string;
+  sourceId: string | null;
+  actualFormat: string | null;
+  primary: 'audio' | 'video' | 'media' | null;
+}
+
+export function mediaSource(probe: ProbeResult, format: Format, primary: ArtifactSource['primary']): ArtifactSource {
+  return { platform: probe.platform, sourceId: probe.media?.id || null, actualFormat: format.id, primary };
+}
+
+export type ArtifactKind = NonNullable<ArtifactSource['primary']> | 'image' | 'detail_image' | 'cover'
+  | 'subtitle' | 'danmaku_xml' | 'danmaku_ass' | 'lyrics' | 'lyrics_translation';
+
+/** 记录本次交付。自动选档时 requestedFormat 为 null，ext 是落盘扩展名。 */
+export interface DownloadArtifact extends Omit<ArtifactSource, 'primary'> {
+  kind: ArtifactKind;
+  status: 'saved' | 'missing';
+  requestedFormat: string | null;
+  path: string | null;
+  bytes: number | null;
+  ext: string | null;
+  reason: string | null;
+  cid?: number | null;
+  language?: string | null;
+}
+
+export interface LyricOutputs {
+  original?: string;
+  translation?: string;
+  reason?: string;
+  translationReason?: string;
+}
 
 /** 仅列本次清单中已核对的图片。混合任务的 bytes 仍对应主视频，图片大小单列。 */
 export interface ShopImageFiles {
@@ -49,9 +84,13 @@ export interface BiliSidecarStatus {
   danmakuAss?: string | null;
   danmakuRendered?: number;
   danmakuSkipped?: number;
+  danmakuReason?: string | null;
+  danmakuAssReason?: string | null;
 }
 
 export interface Job extends DownloadOptions, BiliSidecarStatus, Partial<ShopImageFiles> {
+  /** 旧历史和未完成任务没有清单，不能凭目录里的同名文件推断。 */
+  artifacts?: DownloadArtifact[];
   id: string;
   url: string;
   /**

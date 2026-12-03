@@ -1,5 +1,5 @@
 import { afterAll, afterEach, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { operationState, runOperation } from '../src/core/operation';
@@ -8,6 +8,7 @@ import { DownloadCancelled, isCancelled, throwIfCancelled } from '../src/core/ca
 import { getBilibiliApi, probeBilibiliApi, refetchSidecars } from '../src/engines/bilibili_api';
 import { saveConfig } from '../src/core/config';
 import { saveCover } from '../src/core/sidecar';
+import { buildArtifacts, refreshArtifacts } from '../src/core/artifacts';
 
 const dir = mkdtempSync(join(tmpdir(), 'vdl-operation-'));
 const originalFetch = globalThis.fetch;
@@ -121,6 +122,39 @@ test('仅音频任务重取字幕时另存 SRT，原音频逐字节保留', asyn
   }
 });
 
+test('ASS 写入失败仍列出已保存的 XML，旧历史补取只沿用已知主文件', async () => {
+  mockBili();
+  const output = join(dir, 'blocked-ass');
+  mkdirSync(output);
+  const stem = join(output, A + '_Alpha_1080P');
+  writeFileSync(stem + '.mp4', 'video');
+  mkdirSync(stem + '.danmaku.ass');
+  try {
+    const out = await getBilibiliApi(A, null, output, { danmaku: true });
+    expect(buildArtifacts(out, null, { danmaku: true })).toMatchObject([
+      { kind: 'video', requestedFormat: null, actualFormat: 'bili-1920' },
+      { kind: 'danmaku_xml', status: 'saved', path: stem + '.danmaku.xml' },
+      { kind: 'danmaku_ass', status: 'missing', path: null, reason: '弹幕 ASS 生成或写入失败' },
+    ]);
+    const emptyCover = stem + '.png';
+    writeFileSync(emptyCover, '');
+    const updated = refreshArtifacts({
+      id: 'old', url: A, path: out.path, status: 'done', formatId: 'old-format',
+      coverPath: emptyCover, danmakuXml: stem + '.danmaku.xml', danmakuAss: stem + '.missing.ass',
+      percent: 100, bytes: 5, total: 5, createdAt: 1,
+    }, await refetchSidecars(A, out.path));
+    expect(updated).toMatchObject([
+      { kind: 'media', actualFormat: null, sourceId: null, cid: null, bytes: 5 },
+      { kind: 'cover', status: 'missing', path: null, reason: '文件为空或路径指向目录' },
+      { kind: 'danmaku_xml', status: 'saved', cid: null },
+      { kind: 'danmaku_ass', status: 'missing', path: null, reason: '文件不存在或无法读取' },
+      { kind: 'subtitle', actualFormat: null, sourceId: A, cid: 111, language: 'zh' },
+    ]);
+  } finally {
+    rmSync(stem + '.danmaku.ass', { recursive: true, force: true });
+  }
+});
+
 test('任务保留真实产物，补取失败清掉旧路径和计数，恢复后清掉旧警告', async () => {
   mockBili();
   const priorStore = process.env.VDL_STORE;
@@ -152,14 +186,29 @@ test('任务保留真实产物，补取失败清掉旧路径和计数，恢复�
       srt: `${stem}.srt`, srtCount: 1, srtLang: 'zh', srtReason: null, srtStatus: 'saved', srtCid: 111,
       danmaku: true, danmakuXml: `${stem}.danmaku.xml`, danmakuAss: `${stem}.danmaku.ass`, danmakuCount: 1,
     });
+    expect(job.artifacts).toMatchObject([
+      { kind: 'video', platform: 'bilibili', sourceId: A, cid: 111, requestedFormat: 'bili-1920',
+        actualFormat: 'bili-1920', status: 'saved', ext: 'mp4', bytes: 14, path: stem + '.mp4', reason: null },
+      { kind: 'cover', path: job.coverPath },
+      { kind: 'subtitle', language: 'zh', path: job.srt },
+      { kind: 'danmaku_xml', path: job.danmakuXml },
+      { kind: 'danmaku_ass', path: job.danmakuAss },
+    ]);
     mockBili(undefined, true);
     const failed = await api(`${path}/sidecar`, {});
     expect(failed).toMatchObject({ srt: null, srtCount: 0, srtReason: '字幕正文 HTTP 500' });
     expect(failed.warnings.join(' ')).toContain('HTTP 500');
-    expect(JSON.parse(readFileSync(store, 'utf8')).jobs[0]).toMatchObject({ srt: null, srtCount: 0 });
+    expect(failed.artifacts[2]).toMatchObject({
+      kind: 'subtitle', status: 'missing', path: null, bytes: null, reason: failed.srtReason,
+    });
+    expect(JSON.parse(readFileSync(store, 'utf8')).jobs[0]).toMatchObject({
+      srt: null, srtCount: 0, artifacts: failed.artifacts,
+    });
     mockBili();
     await api(`${path}/sidecar`, {});
-    expect(await api(path)).toMatchObject({ srt: `${stem}.srt`, srtCount: 1, srtReason: null, warnings: [] });
+    expect(await api(path)).toMatchObject({
+      srt: `${stem}.srt`, srtCount: 1, srtReason: null, warnings: [], artifacts: job.artifacts,
+    });
   } finally {
     await server.stop(true);
     if (priorStore === undefined) delete process.env.VDL_STORE;

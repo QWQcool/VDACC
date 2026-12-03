@@ -8,19 +8,16 @@
  * 传输：stdio + **行分隔 JSON-RPC 2.0**（MCP 的 stdio 就是一行一条消息）。
  * 纪律：**stdout 只许写协议消息**，任何日志走 stderr——写错一句就整条连接废掉。
  *
- * 后端从哪来：
- * 1. 设了 `VDACC_TOKEN` → 连 `VDACC_BASE_URL`（默认 http://127.0.0.1:8780）上的实例；
- * 2. 没设 → **在本进程内** `startServer({port:0})`（导入 `server.ts` 的导出函数）。
- *    早先是 spawn 一个 `server.ts`：开发时能跑，但 `bun build --compile` 之后既没有源码
- *    也不保证有 bun，等于「单文件」是假的。内嵌后一个 exe 就是一个进程。
- *    代价：服务器的 console.log 会写 stdout，而 stdout 是协议通道——所以先把 console.log
- *    改道到 stderr（见 `ensureBackend`）。
+ * 指定 VDACC_TOKEN 时连接指定服务。默认按任务历史发现本机服务，首次调用时启动独立后台。
+ * 源码和编译后的 exe 都能以 --vdacc-worker 运行，stdio 客户端断开不影响下载。
  *
  * 测试：`import.meta.main` 之外全部可注入（`call` 由调用方给），所以用例不需要网络。
  */
-import { randomBytes } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { discoverBackend, waitForBackend, waitForShutdown, type Endpoint } from './core/backend';
 import { createInterface } from 'node:readline';
 import { firstUrl, platformOf } from './core/platform';
+import { fail as failBody, VdlError } from './core/errors';
 import { shopImageFields, type CollectionPage, type Job } from './core/types';
 import { COLLECTION_PAGE_SIZE } from './engines/bilibili_collection';
 
@@ -58,7 +55,7 @@ export const TOOLS: ToolDef[] = [
     description:
       '按档位下载到本机输出目录。B站 会本地合并音视频（需要 ffmpeg）；'
       + '商城图片按 imageFiles、detailImageFiles 查实际路径，两组图片合计 imageBytes 字节。'
-      + '完成后核对 path、skipped、warnings 和附属文件路径，音乐实际档位看 actualFormat。done 只表示主任务完成，要求字幕时核对 srt、srtCount 和 srtReason。wait_ms>0 时最多等这么久拿结果，'
+      + '完成后逐项核对 artifacts 的来源、请求和实际档位、路径、字节数。status=missing 时读 reason，旧记录清单可能为 null。done 只表示主任务完成，要求字幕时核对 srt、srtCount 和 srtReason。wait_ms>0 时最多等这么久拿结果，'
       + '否则立刻返回 job_id，用 jobs 查进度。',
     inputSchema: {
       type: 'object',
@@ -93,10 +90,15 @@ export const TOOLS: ToolDef[] = [
   },
   {
     name: 'jobs',
-    description: '查任务：不给 id 时列最近的任务，给 id 时查单个（进度、产物路径、错误）。',
+    description: 'list 列最近 20 项，get 查单项。省略 action 时按有无 id 自动查询。'
+      + 'cancel 请求取消，运行中可能仍在收尾，请按 status 确认终态。'
+      + 'retry 沿用已结束任务的选项，跟踪返回的 job_id，reused 表示复用已有任务。',
     inputSchema: {
       type: 'object',
-      properties: { id: { type: 'string', description: '任务 id（可省略）' } },
+      properties: {
+        action: { type: 'string', enum: ['list', 'get', 'cancel', 'retry'] },
+        id: { type: 'string', description: 'get、cancel、retry 必填，传下载时返回的 job_id' },
+      },
       additionalProperties: false,
     },
   },
@@ -169,6 +171,8 @@ export function summarizeJob(job: Job | null | undefined) {
   if (!job) return null;
   return {
     id: job.id,
+    job_id: job.id,
+    cancelRequested: !!job.cancelRequested,
     name: job.name || null,
     status: job.status,
     percent: job.percent,
@@ -176,6 +180,7 @@ export function summarizeJob(job: Job | null | undefined) {
     path: job.path || null,
     formatId: job.formatId,
     actualFormat: job.actualFormat ?? null,
+    artifacts: job.artifacts ?? null,
     skipped: job.skipped ?? null,
     srt: job.srt ?? null,
     srtStatus: job.srtStatus ?? null,
@@ -215,22 +220,31 @@ export interface RpcDeps {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** 保留服务端错误码和下一步，轮询中断后调用方仍能用已受理的任务 ID 继续查。 */
+function checkJobResponse(status: number, data: any) {
+  if (data?.ok) return;
+  const error = data?.error;
+  throw new VdlError(error?.code || `http_${status}`, error?.message || `接口返回 HTTP ${status}`, error?.next_action);
+}
+
 /** 默认的「等任务到终态」：每 500ms 查一次，超时就把当前快照还回去（不假装成功）。 */
 export function makeWaiter(deps: Pick<RpcDeps, 'call'>) {
   return async (id: string, timeoutMs: number) => {
     const until = Date.now() + Math.max(0, timeoutMs);
     for (;;) {
       const { status, data } = await deps.call(`/api/jobs/${id}`);
-      if (!data?.ok) throw new Error(errorText(data, status));
+      checkJobResponse(status, data);
       const job = data?.job;
-      if (job && ['done', 'failed', 'cancelled'].includes(job.status)) return job;
-      if (Date.now() >= until) return job || null;
-      await sleep(500);
+      if (!job?.status) throw new VdlError('unexpected', '查询没有返回任务状态');
+      const remaining = until - Date.now();
+      if (['done', 'failed', 'cancelled'].includes(job.status) || remaining <= 0) return job;
+      await sleep(Math.min(500, remaining));
     }
   };
 }
 
 async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolResult> {
+  let jobId: string | undefined;
   try {
     if (name === 'probe') {
       const url = String(args?.url || '').trim();
@@ -242,9 +256,9 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
 
     if (name === 'get') {
       const url = String(args?.url || '').trim();
-      if (!url) return errText('bad_input: url 不能为空');
+      if (!url) throw new VdlError('bad_input', 'url 不能为空');
       if ((args?.lyrics_only || args?.lyrics_translate) && platformOf(url) !== 'netease') {
-        return errText('bad_input: 歌词选项仅支持网易云');
+        throw new VdlError('bad_input', '歌词选项仅支持网易云');
       }
       const body = {
         url,
@@ -256,20 +270,23 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
         lyricsTranslate: args?.lyrics_translate === true,
       };
       const { status, data } = await deps.call('/api/jobs', { method: 'POST', body });
-      if (!data?.ok) return errText(errorText(data, status));
+      checkJobResponse(status, data);
       const job = data.job || (data.jobs || [])[0];
-      if (!job?.id) return errText('unexpected: 建任务没有返回 id');
+      if (!job?.id) throw new VdlError('unexpected', '建任务没有返回 id');
+      jobId = job.id;
+      const reused = Array.isArray(data.reused) ? data.reused.includes(job.id) : null;
       const waitMs = Math.min(600_000, Math.max(0, Number(args?.wait_ms) || 0));
-      if (!waitMs) return okText({ job_id: job.id, status: job.status, hint: '用 jobs 工具查进度' });
+      if (!waitMs) return okText({ id: job.id, job_id: job.id, status: job.status, reused, hint: '用 jobs 工具查进度' });
       const waiter = deps.waitForJob || makeWaiter(deps);
       const done = await waiter(job.id, waitMs);
-      const summary = summarizeJob(done);
-      if (done?.status === 'cancelled') return errText(`cancelled: 任务 ${job.id} 已取消`);
-      if (done?.status === 'failed') {
-        return errText(done.error ? errorText(done, 500) : `failed: 任务 ${job.id} 下载失败`);
+      if (!done?.status) throw new VdlError('unexpected', '查询没有返回任务状态');
+      const summary = { ...summarizeJob({ ...done, id: job.id }), reused };
+      if (done.status === 'cancelled' || done.status === 'failed') {
+        const error = done.error || { code: done.status, message: done.status === 'cancelled' ? '任务已取消' : '下载失败' };
+        return { ...okText({ ...summary, error }), isError: true };
       }
-      if (done?.status !== 'done') {
-        return okText({ ...summary, job_id: job.id, hint: `等满 ${waitMs}ms 仍未结束，用 jobs 继续查` });
+      if (done.status !== 'done') {
+        return okText({ ...summary, hint: `等满 ${waitMs}ms 仍未结束，用 jobs 继续查` });
       }
       return okText(summary);
     }
@@ -294,16 +311,36 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
     }
 
     if (name === 'jobs') {
-      const id = String(args?.id || '').trim();
-      const { status, data } = await deps.call(id ? `/api/jobs/${id}` : '/api/jobs');
-      if (!data?.ok) return errText(errorText(data, status));
-      if (id) return okText(summarizeJob(data.job));
-      const list = (data.jobs || []).slice(-20).map(summarizeJob);
-      return okText({ count: (data.jobs || []).length, recent: list, warnings: data.warnings || [] });
+      if (args?.id !== undefined && typeof args.id !== 'string') throw new VdlError('bad_input', '任务 id 必须是字符串');
+      const id = args?.id?.trim() || '';
+      const action = args?.action === undefined ? (id ? 'get' : 'list') : args.action;
+      if (action === 'list') {
+        if (id) throw new VdlError('bad_input', 'list 不接受任务 id，请用 get 查询单项');
+        const { status, data } = await deps.call('/api/jobs');
+        checkJobResponse(status, data);
+        const list = (data.jobs || []).slice(-20).map(summarizeJob);
+        return okText({ count: (data.jobs || []).length, recent: list, warnings: data.warnings || [] });
+      }
+      if (!['get', 'cancel', 'retry'].includes(action)) throw new VdlError('bad_input', 'action 必须是 list、get、cancel 或 retry');
+      if (!/^[0-9a-f]+$/.test(id)) throw new VdlError('bad_input', `${action} 需要有效的任务 id`);
+      jobId = id;
+      const path = `/api/jobs/${id}`;
+      const { status, data } = action === 'get'
+        ? await deps.call(path)
+        : await deps.call(`${path}/${action}`, { method: 'POST' });
+      checkJobResponse(status, data);
+      if (!data.job?.id || !data.job.status) throw new VdlError('unexpected', '接口没有返回任务 id 和状态');
+      const summary = summarizeJob(data.job);
+      if (action === 'retry') return okText({ ...summary, previous_job_id: id, reused: data.reused ?? null });
+      return okText(summary);
     }
 
     return errText(`unknown_tool: ${name}`);
   } catch (err) {
+    if (name === 'jobs' || name === 'get') {
+      const { error } = failBody('ts', 'mcp', err);
+      return { ...okText({ id: jobId, job_id: jobId, error }), isError: true };
+    }
     return errText(`error: ${(err as Error).message || String(err)}`);
   }
 }
@@ -369,6 +406,7 @@ export function httpCaller(base: string, token: string) {
         ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
       },
       body: init?.body ? JSON.stringify(init.body) : undefined,
+      redirect: 'error',
       signal: AbortSignal.timeout(120_000),
     });
     const data = await res.json().catch(() => null);
@@ -376,42 +414,74 @@ export function httpCaller(base: string, token: string) {
   };
 }
 
-/**
- * 拿一个可用后端。优先复用（`VDACC_TOKEN` 存在时），否则**在本进程内**起一个。
- *
- * 内嵌而不是 spawn：spawn 的写法编成 exe 就跑不了（既没有 `server.ts` 也不保证有 bun）。
- * 内嵌的代价是服务器的日志会写 stdout，所以这里先把 `console.log` 改道到 stderr。
- */
+function configuredBackend(): Endpoint | null {
+  const base = (process.env.VDACC_BASE_URL || '').trim().replace(/\/$/, '');
+  const token = (process.env.VDACC_TOKEN || '').trim();
+  if (base && !token) throw new Error('设置 VDACC_BASE_URL 时请同时提供 VDACC_TOKEN');
+  return token ? { base: base || 'http://127.0.0.1:8780', token } : null;
+}
+
+let starting: Promise<Endpoint> | undefined;
+
+/** 子进程脱离宿主的三条管道。编译版重新执行自身，源码版额外传入入口文件。 */
+async function launchBackend(): Promise<Endpoint> {
+  const args = Bun.embeddedFiles.length ? [] : [import.meta.path];
+  const child = spawn(process.execPath, [...args, '--vdacc-worker'], {
+    detached: true, windowsHide: true, stdio: 'ignore',
+  });
+  const failed = new Promise<never>((_, reject) => {
+    child.once('error', reject);
+    child.once('exit', code => {
+      // 竞争写锁失败的候选会正常退出，胜出的进程随后才可能发布地址。
+      if (code !== 0) reject(new Error('后台启动失败，请检查任务历史和用户目录权限'));
+    });
+  });
+  child.unref();
+  return Promise.race([waitForBackend(), failed]);
+}
+
+async function localBackend(): Promise<Endpoint> {
+  const existing = await discoverBackend();
+  if (existing) return existing;
+  starting ??= launchBackend().finally(() => { starting = undefined; });
+  return starting;
+}
+
+/** 每次调用重新发现，原后台退出后可以接上新实例。写请求若中途断联，不能自动重放。 */
 export async function ensureBackend(): Promise<Backend> {
-  const envBase = (process.env.VDACC_BASE_URL || '').trim().replace(/\/$/, '');
-  const envToken = (process.env.VDACC_TOKEN || '').trim();
-  if (envToken) {
-    const base = envBase || 'http://127.0.0.1:8780';
-    return { base, token: envToken, call: httpCaller(base, envToken), stop: () => {} };
-  }
-
-  const token = randomBytes(8).toString('hex');
-  const restoreStdout = silenceStdout();
-  let server: { port: number; stop: (force?: boolean) => void } | null = null;
-  try {
-    const { startServer } = await import('./server');
-    // port 0：让系统分配，避免和用户已经开着的 8780 撞车
-    server = startServer({ port: 0, token, lan: false, open: false }) as unknown as typeof server;
-  } catch (err) {
-    restoreStdout();
-    throw new Error(`内嵌后端启动失败：${(err as Error).message}`);
-  }
-
-  const base = `http://127.0.0.1:${server!.port}`;
-  const stop = () => {
-    try { server?.stop(true); } catch { /* 已经停了 */ }
-    restoreStdout();
+  const configured = configuredBackend();
+  const endpoint = configured || await localBackend();
+  const call: Backend['call'] = async (path, init) => {
+    const current = configured || await localBackend();
+    return httpCaller(current.base, current.token)(path, init);
   };
-  process.on('exit', stop);
-  return { base, token, call: httpCaller(base, token), stop };
+  return { ...endpoint, call, stop: () => {} };
+}
+
+async function command() {
+  if (process.argv.includes('--vdacc-worker')) {
+    const { serveShared } = await import('./server');
+    return serveShared(true);
+  }
+  if (process.argv.includes('--stop')) {
+    const endpoint = await discoverBackend();
+    if (!endpoint) return;
+    const { data } = await httpCaller(endpoint.base, endpoint.token)('/api/backend/stop', { method: 'POST' });
+    if (!data?.ok) throw new Error(data?.error?.message || '无法停止后台');
+    await waitForShutdown(endpoint);
+    return;
+  }
+  if (process.argv.includes('--open')) {
+    const { base, token } = await ensureBackend();
+    const { openBrowser, webAddress } = await import('./server');
+    openBrowser(webAddress(base, token));
+    return;
+  }
+  return main();
 }
 
 async function main() {
+  silenceStdout();
   const backend = await ensureBackend();
   const deps: RpcDeps = { call: backend.call };
   const rl = createInterface({ input: process.stdin });
@@ -448,7 +518,7 @@ async function main() {
 }
 
 if (import.meta.main) {
-  main().catch((err) => {
+  command().catch((err) => {
     process.stderr.write(`vdacc mcp 启动失败：${(err as Error).message}\n`);
     process.exit(1);
   });

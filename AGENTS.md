@@ -105,8 +105,9 @@
 ├─ ts/tests/         bun test；env.ts 是能力探测（非测试文件），
 │                    capabilities.test.ts 把 ffmpeg/Bun 版本打进输出，缺什么一眼能看到
 ├─ web/              Vue 3 界面（默认入口 /）+ vendor / assets（无 PWA：sw/manifest 已删）
-├─ ts/src/mcp.ts     MCP server（stdio + 行分隔 JSON-RPC）；默认**在本进程内** startServer({port:0})，
-│                    也可用 VDACC_BASE_URL / VDACC_TOKEN 复用已开实例；能编译成单文件 exe
+├─ ts/src/mcp.ts     stdio MCP。默认发现本机共享后台，缺失时独立启动；显式 VDACC_BASE_URL / VDACC_TOKEN 优先
+├─ ts/src/core/backend.ts  每份历史只有一个写进程。发现记录含本地令牌，只存用户目录，不输出到 Agent
+├─ ts/src/core/artifacts.ts  桌面 CLI、HTTP、MCP 共用的交付清单，旧历史缺字段保持未知
 ├─ ts/src/engines/douyin_shop.ts  抖音商城（主图视频 + 图集 + **详情长图**）
 │                    三档：`shop-video` / `shop-images` / `shop-detail`；详情图落 `detail\NN.jpg`
 │                    详情图**来自 DOM**（`.product-big-img-list img`），不是接口——`pack/detail`
@@ -219,9 +220,9 @@ ffmpeg 已改异步可取消。**限速仍是「每条流」**，总带宽 ≈ �
   `%LOCALAPPDATA%\vdl\profile`。两者永不入库、永不打印值——日志只报 cookie 名与数量。
   **测试/冒烟必须同时把 `VDL_AUTH_DIR` 和 `LOCALAPPDATA` 指到临时目录**（部分引擎直接从后者定位凭据）：`POST /api/auth/bilibili/logout` 会真删
   `auth/bilibili.json`（2026-11-10 误删过一次，靠同目录 `bilibili.cookies.txt` 还原）。
-- **独立包只能由构建脚本组装。** TS 版：`python tools/build_skill_ts.py --zip`（单文件 `vdl.exe`
-  + 脚本内生成的 `README.txt`；**不再产 SKILL.md**）。别手工往 `dist/` 拷代码。
-  面向 Agent 的入口是 `ts/src/mcp.ts`（MCP），不是包里的文档——文档会腐化，schema 不会。
+- **独立包只能由构建脚本组装。** `python tools/build_skill_ts.py --target all --zip` 生成精简 CLI 和 MCP 两包。
+  单独构建 MCP 用 `bun run build:mcp`。网页新增静态资源时同步 `ts/src/web_assets.ts`，保证编译版也能打开。
+  面向 Agent 的入口是 `ts/src/mcp.ts`，别手工往 `dist/` 拷代码。
   legacy 包（`legacy/python/tools/build_skill.py`）保持原样，只作历史参考。
 - **商城抓取固定走 node 子进程。** `douyin_shop.ts` 用 `spawn('node', shop/crawl.cjs)`，
   不要在 Bun 里直接 import playwright——`connectOverCDP` 在 Bun 下会 30s 超时（`auth.ts` 早就记过这条）。

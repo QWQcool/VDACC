@@ -20,7 +20,7 @@ import { safeName } from '../core/naming';
 import type { AlbumInfo, AlbumTrack } from '../core/album';
 import { bareNumericId, emptyCollection } from '../core/collection';
 import { collectPages } from '../core/paging';
-import { audioFormat, format, type Format, type Media, type ProbeResult } from '../core/types';
+import { mediaSource, audioFormat, format, type Format, type Media, type ProbeResult } from '../core/types';
 
 const SONG_INFO = 'https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=';
 const SEARCH = 'https://mobiles.kugou.com/api/v3/search/song?format=json&keyword=';
@@ -464,7 +464,7 @@ async function getKugouImpl(input: string, formatId: string | null, outDir: stri
   try {
   if (existsSync(dest)) {
     await verifyFlacFile(dest, fmt.ext);
-    return { path: dest, bytes: statSync(dest).size, skipped: true, actualFormat: audioFormat(fmt), warnings: [] };
+    return { source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size, skipped: true, actualFormat: audioFormat(fmt), warnings: [] };
   }
 
   const part = dest + '.part';
@@ -486,7 +486,7 @@ async function getKugouImpl(input: string, formatId: string | null, outDir: stri
     dest, title: info.title, artist: info.artist, album: info.album,
     coverUrl: info.cover, referer: REFERER,
   });
-  return { path: dest, bytes: statSync(dest).size, skipped: false, actualFormat: audioFormat(fmt), warnings };
+  return { source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size, skipped: false, actualFormat: audioFormat(fmt), warnings };
   } finally {
     releaseDest(dest);
   }

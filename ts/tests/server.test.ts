@@ -70,7 +70,7 @@ describe('服务端安全边界', () => {
     expect(res.status).toBe(200);
     const data = await res.json() as any;
     expect(data.ok).toBe(true);
-    expect(data.version).toBe('3.9.0');
+    expect(data.version).toBe('4.0.0');
   });
 
   test('伪造 Origin 403', async () => {
@@ -229,6 +229,48 @@ describe('队列持久化与事件重连', () => {
     expect((await conflict.json() as any).error.code).toBe('job_conflict');
     expect(await list()).toEqual(before);
     expect(JSON.parse(readFileSync(join(TMP, 'jobs.json'), 'utf8')).jobs).toEqual(before);
+  });
+
+  test('运行中取消等下载确认，排队取消只结束一次，重复重试复用新任务', async () => {
+    // 暂停本地媒体响应，让第一个任务稳定占住唯一的 worker。
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const media = Bun.serve({
+      hostname: '127.0.0.1', port: 0,
+      async fetch(request) {
+        if (request.method === 'GET') await gate;
+        return new Response(new Uint8Array(12_288), { headers: { 'Content-Type': 'video/mp4' } });
+      },
+    });
+    const submit = (url: string) => authed('/api/jobs', { method: 'POST', body: JSON.stringify({ url }) });
+    const action = (id: string, name: string) => authed(`/api/jobs/${id}/${name}`, { method: 'POST' });
+    const read = async (id: string) => (await (await authed('/api/jobs/' + id)).json() as any).job;
+    try {
+      const url = `http://127.0.0.1:${media.port}/hold.mp4`;
+      const first = (await (await submit(url)).json() as any).job;
+      const queued = (await (await submit('https://example.invalid/queued')).json() as any).job;
+      expect(queued.status).toBe('queued');
+      const cancelled = (await (await action(queued.id, 'cancel')).json() as any).job;
+      expect(cancelled).toMatchObject({ status: 'cancelled', error: { code: 'cancelled' } });
+      expect((await action(queued.id, 'cancel')).status).toBe(400);
+      const retry = await (await action(queued.id, 'retry')).json() as any;
+      expect(retry).toMatchObject({ reused: false, job: { status: 'queued' } });
+      expect(retry.job.id).not.toBe(queued.id);
+      expect(await (await action(queued.id, 'retry')).json()).toMatchObject({ reused: true, job: { id: retry.job.id } });
+      expect((await action(first.id, 'retry')).status).toBe(400);
+      expect(await (await action(first.id, 'cancel')).json()).toMatchObject({
+        job: { status: 'running', cancelRequested: true },
+      });
+      expect((await submit(url)).status).toBe(409);
+      release();
+      for (let i = 0; i < 100 && (await read(retry.job.id)).status !== 'failed'; i++) await Bun.sleep(20);
+      expect(await read(first.id)).toMatchObject({ status: 'cancelled', error: { code: 'cancelled' } });
+      expect(await read(queued.id)).toEqual(cancelled);
+      expect(await read(retry.job.id)).toMatchObject({ status: 'failed', error: { code: 'engine_unavailable' } });
+    } finally {
+      release();
+      media.stop(true);
+    }
   });
 
   test('无效批量请求不创建任务；失败任务写盘且 SSE 新连接得到终态', async () => {

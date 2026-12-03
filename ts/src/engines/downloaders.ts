@@ -11,29 +11,30 @@
  * 酷我只有单曲没有批量列表，所以都不在这张表里。
  */
 import type { AudioFormat } from '../core/types';
+import type { ArtifactInput } from '../core/artifacts';
 import { getKugou } from './kugou';
-import { getNetease } from './netease';
+import { getNetease, type NeteaseGetOptions } from './netease';
 import { getQQ } from './qq';
 
 /** 三个引擎 `get*` 的共同形状（`formatId` 为 null 表示自动选档）。 */
-export interface MusicDownloadOutcome {
-  path: string;
+export interface MusicDownloadOutcome extends ArtifactInput {
   bytes: number;
   skipped?: boolean;
   actualFormat?: AudioFormat;
-  warnings?: string[];
+  lyricsFiles?: string[];
 }
 
 export type MusicDownloader = (
   input: string,
   formatId: string | null,
   outDir: string,
+  opts?: NeteaseGetOptions,
 ) => Promise<MusicDownloadOutcome>;
 
 const TABLE: Record<string, MusicDownloader> = {
-  netease: getNetease as unknown as MusicDownloader,
-  qq: getQQ as unknown as MusicDownloader,
-  kugou: getKugou as unknown as MusicDownloader,
+  netease: getNetease,
+  qq: getQQ,
+  kugou: getKugou,
 };
 
 /** 拿不到就返回 null（调用方负责给出「这个平台不支持批量」之类的可读错误）。 */

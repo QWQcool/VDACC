@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import {
   genericInstalled, getGeneric, parseGenericInfo, probeGeneric, ytdlpSelector,
 } from '../src/engines/generic';
+import { buildArtifacts } from '../src/core/artifacts';
 
 /** yt-dlp `-J` 的真实形状（截取必要字段）。 */
 const info = {
@@ -145,23 +146,32 @@ describe('getGeneric（注入 run 伪造落盘）', () => {
       expect(out.path.endsWith('.mp4')).toBe(true);
       expect(out.bytes).toBe(1234);
       expect(out.skipped).toBe(false);
+      expect(buildArtifacts(out, null, {})).toMatchObject([{
+        kind: 'video', platform: 'generic', sourceId: 'abc123', requestedFormat: null, actualFormat: 'gen-137',
+        ext: 'mp4', bytes: 1234,
+      }]);
       // 文件名里的非法字符被 safeName 清掉（冒号在 Windows 上不能做文件名；盘符不算）
       const base = out.path.split(/[\\/]/).pop() || '';
       expect(base).not.toContain(':');
     });
   });
 
-  test('yt-dlp 不打印路径时，按 id 前缀回扫最新产物', async () => {
+  test('yt-dlp 不打印路径时只认同档位唯一产物，排除旧档和封面', async () => {
     await withTmp((dir) => {
-      const out = getGeneric('https://example.com/v/abc123', null, dir, {
+      const out = getGeneric('https://example.com/v/abc123', 'obsolete', dir, {
         run: (args) => {
           if (args[0] === '-J') return JSON.stringify(info);
           writeFileSync(join(dir, 'abc123_示例 视频_ 带冒号_1080P.mp4'), 'y'.repeat(99));
+          writeFileSync(join(dir, 'abc123_示例 视频_ 带冒号_720P.mp4'), 'old');
+          writeFileSync(join(dir, 'abc123_示例 视频_ 带冒号_1080P.jpg'), 'cover');
           return '';   // 老版本不输出 after_move:filepath
         },
       });
       expect(out.bytes).toBe(99);
-      expect(readdirSync(dir).length).toBe(1);
+      expect(buildArtifacts(out, 'obsolete', {})).toMatchObject([
+        { requestedFormat: 'obsolete', actualFormat: 'gen-137' },
+      ]);
+      expect(readdirSync(dir).length).toBe(3);
     });
   });
 

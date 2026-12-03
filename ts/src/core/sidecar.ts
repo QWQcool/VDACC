@@ -6,7 +6,8 @@ import type { CoverResult } from './types';
 
 /** 封面单独保存；失败只返回警告，不能把已经成功的视频判为失败。 */
 export async function saveCover(videoPath: string, thumbnail: string, referer: string): Promise<CoverResult> {
-  if (!thumbnail) return { cover: null, warnings: ['没有可用封面，主文件已保留'] };
+  const missing = (coverReason: string) => ({ cover: null, coverReason, warnings: [coverReason] });
+  if (!thumbnail) return missing('没有可用封面，主文件已保留');
   let temporary = '';
   try {
     const source = new URL(thumbnail);
@@ -33,7 +34,7 @@ export async function saveCover(videoPath: string, thumbnail: string, referer: s
     renameSync(temporary, destination);
     return { cover: destination, warnings: [] };
   } catch {
-    return { cover: null, warnings: ['封面保存失败，主文件已保留；可重试补取'] };
+    return missing('封面保存失败，主文件已保留；可重试补取');
   } finally {
     if (temporary) { try { unlinkSync(temporary); } catch { /* 不清理用户已有封面。 */ } }
   }

@@ -1,3 +1,4 @@
+import { resolve } from 'node:path';
 import { getDouyin, probeDouyin } from './engines/douyin';
 import { getShop, probeShop } from './engines/douyin_shop';
 import { resolveTarget } from './core/dispatch';
@@ -18,7 +19,8 @@ import { VdlError, fail } from './core/errors';
 import { platformOf } from './core/platform';
 import { parseLimit, setLimitBytesPerSec } from './core/rate';
 import { genericInstalled, getGeneric, probeGeneric } from './engines/generic';
-import { shopImageFields, type ProbeResult } from './core/types';
+import type { ProbeResult } from './core/types';
+import { cliOptions, downloadJson } from './core/cli_download';
 
 const argv = Bun.argv.slice(2);
 const cmd = argv[0] || '';
@@ -28,6 +30,10 @@ const flag = (name: string, def: string | null = null) => {
   return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith('-') ? argv[i + 1] : def;
 };
 const has = (name: string) => argv.includes(name);
+const opts = cliOptions(argv);
+const outDir = resolve(flag('-o', '下载') || '下载');
+const formatId = flag('--format');
+const lyricOptions = { lyricsOnly: opts.lyricsOnly, translateLyrics: opts.lyricsTranslate };
 
 /** 参数拼错时给出提示，避免把下载文件写到用户没预期的默认目录。 */
 const KNOWN_FLAGS = new Set([
@@ -280,35 +286,52 @@ if (cmd === 'auth') {
       const plan = planAlbum(album.tracks, offset);
       const { take, dropped, hasMore, nextOffset } = plan;
       const label = album.kind === 'playlist' ? '歌单' : '专辑';
-      console.log(`${label}：${album.title}（共 ${album.tracks.length} 首，`
+      const json = has('--json');
+      const batch = { schema: 2, title: album.title, total: album.tracks.length, offset: plan.offset,
+        hasMore, nextOffset, warnings: album.warnings || [] };
+      if (!json) console.log(`${label}：${album.title}（共 ${album.tracks.length} 首，`
         + `本次第 ${Math.floor(plan.offset / MAX_ALBUM_TRACKS) + 1} 批：${take.length} 首`
         + `${dropped ? `，之后还剩 ${dropped}` : ''}）`);
       for (const warning of album.warnings || []) console.error(`  提示：${warning}`);
-      if (hasMore) console.log(`  下一批：--offset ${nextOffset}`);
+      if (hasMore && !json) console.log(`  下一批：--offset ${nextOffset}`);
       if (has('--dry-run')) {
+        if (json) {
+          console.log(JSON.stringify({ ...batch, ok: true, dryRun: true, tracks: take }, null, 2));
+          process.exit(0);
+        }
         take.forEach((t, i) => console.log(`  ${plan.offset + i + 1}. ${t.title}${t.author ? ` — ${t.author}` : ''}`));
         process.exit(0);
       }
-      const outDir = flag('-o', '下载') || '下载';
-      const formatId = flag('--format', '') || null;
       let ok = 0;
       const failed: string[] = [];
+      const tracks: Array<{ title: string; ok: boolean; artifacts: ReturnType<typeof downloadJson>['artifacts']; error?: unknown }> = [];
       for (let i = 0; i < take.length; i += 1) {
         const track = take[i];
-        console.log(`[${i + 1}/${take.length}] ${track.title}`);
+        if (!json) console.log(`[${i + 1}/${take.length}] ${track.title}`);
         try {
           // 批量里的每条也走**各自平台**的引擎（表见 engines/downloaders.ts）。
           // 2026-11-16 这里曾经写死「不是网易云就是 QQ」，酷狗歌单 20 首全失败。
-          const out = await downloader(track.url, formatId, outDir);
+          const out = await downloader(track.url, formatId, outDir, lyricOptions);
           ok += 1;
+          if (json) {
+            tracks.push({ title: track.title, ...downloadJson(out, formatId, opts) });
+            continue;
+          }
           console.log(`  ${out.skipped ? '已存在' : '完成'} ${out.path} ` +
             `(${(out.bytes / 1048576).toFixed(2)} MB)${out.actualFormat ? ` · ${out.actualFormat.label}` : ''}`);
-          for (const w of ((out as any).warnings || [])) console.error(`  注意：${w}`);
+          for (const w of out.warnings || []) console.error(`  注意：${w}`);
         } catch (err) {
           const e = err as VdlError;
           failed.push(`${track.title}: ${e.message || String(err)}`);
+          if (json) tracks.push({ title: track.title, ok: false, artifacts: [], error: fail(platform, 'ts', err).error });
           console.error(`  失败：${e.message || String(err)}`);
         }
+      }
+      if (json) {
+        console.log(JSON.stringify({
+          ...batch, ok: !failed.length, tracks, artifacts: tracks.flatMap(track => track.artifacts),
+        }, null, 2));
+        process.exit(failed.length ? 1 : 0);
       }
       console.log(`完成 ${ok}/${take.length}${failed.length ? `，失败 ${failed.length}` : ''}`);
       for (const f of failed) console.error(`  失败明细：${f}`);
@@ -327,36 +350,20 @@ if (cmd === 'auth') {
         console.error(`--lyrics / --lyrics-translate 目前只支持网易云，${platform} 会忽略`);
       }
       const out = platform === 'douyin'
-        ? await getDouyin(target, flag('--format'), flag('-o', '下载') || '下载', { cover: has('--cover') })
+        ? await getDouyin(target, formatId, outDir, opts)
         : platform === 'douyin-shop'
-          ? await getShop(target, flag('--format'), flag('-o', '下载') || '下载')
+          ? await getShop(target, formatId, outDir)
           : platform === 'netease'
-          ? await getNetease(url, flag('--format'), flag('-o', '下载') || '下载', {
-            lyricsOnly: has('--lyrics'),
-            translateLyrics: has('--lyrics-translate'),
-          })
+          ? await getNetease(url, formatId, outDir, lyricOptions)
           : platform === 'qq'
-            ? await getQQ(url, flag('--format'), flag('-o', '下载') || '下载')
+            ? await getQQ(url, formatId, outDir)
             : platform === 'kuwo'
-              ? await getKuwo(url, flag('--format'), flag('-o', '下载') || '下载')
+              ? await getKuwo(url, formatId, outDir)
               : platform === 'kugou'
-                ? await getKugou(url, flag('--format'), flag('-o', '下载') || '下载')
-                : await getBilibiliApi(
-              url, flag('--format'), flag('-o', '下载') || '下载',
-              { cover: has('--cover'), subs: has('--subs'), danmaku: has('--danmaku') });
+                ? await getKugou(url, formatId, outDir)
+                : await getBilibiliApi(url, formatId, outDir, opts);
       if (has('--json')) {
-        console.log(JSON.stringify({
-          schema: 2, ok: true, path: out.path, bytes: out.bytes, skipped: out.skipped,
-          warnings: 'warnings' in out ? out.warnings : [],
-          ...('actualFormat' in out ? { actualFormat: out.actualFormat } : {}),
-          ...('imageFiles' in out ? shopImageFields(out) : {}),
-          ...(has('--cover') ? { cover: (out as any).cover || null } : {}),
-          ...('srtStatus' in out ? {
-            srt: out.srt, srt_count: out.srtCount,
-            srt_status: out.srtStatus, srt_cid: out.srtCid,
-            srt_lang: out.srtLang, srt_reason: out.srtReason,
-          } : has('--subs') ? { srt: null, srt_count: 0 } : {}),
-        }, null, 2));
+        console.log(JSON.stringify(downloadJson(out, formatId, opts), null, 2));
       } else {
         // 小于 1 MB 用 KB 显示：歌词这类 1–2 KB 的产物不该印成 (0.00 MB)
         const size = out.bytes >= 1048576
@@ -395,11 +402,9 @@ if (cmd === 'auth') {
       if (has('--subs') || has('--danmaku')) {
         console.error('--subs / --danmaku 只支持 B站，嗅探会忽略这些参数');
       }
-      const out = await getSniff(url, flag('--format'), flag('-o', '下载') || '下载');
+      const out = await getSniff(url, formatId, outDir);
       if (has('--json')) {
-        console.log(JSON.stringify({
-          schema: 2, ok: true, path: out.path, bytes: out.bytes, skipped: out.skipped,
-        }, null, 2));
+        console.log(JSON.stringify(downloadJson(out, formatId, opts), null, 2));
       } else {
         console.log(`完成 ${out.path} (${(out.bytes / 1048576).toFixed(2)} MB)`);
       }
@@ -407,11 +412,9 @@ if (cmd === 'auth') {
     }
 
     if (platform === 'unsupported' && loadConfig().allowGeneric && genericInstalled()) {
-      const out = await getGeneric(url, flag('--format'), flag('-o', '下载') || '下载');
+      const out = await getGeneric(url, formatId, outDir);
       if (has('--json')) {
-        console.log(JSON.stringify({
-          schema: 2, ok: true, path: out.path, bytes: out.bytes, skipped: out.skipped,
-        }, null, 2));
+        console.log(JSON.stringify(downloadJson(out, formatId, opts), null, 2));
       } else {
         console.log(`完成 ${out.path} (${(out.bytes / 1048576).toFixed(2)} MB)`);
       }

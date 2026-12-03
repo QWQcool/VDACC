@@ -10,11 +10,11 @@
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, extname, join } from 'node:path';
 
 import { VdlError } from '../core/errors';
 import { safeName } from '../core/naming';
-import { format, type Format, type ProbeResult } from '../core/types';
+import { mediaSource, format, type Format, type ProbeResult } from '../core/types';
 
 const BUCKETS: Array<[number, string]> = [
   [3840, '4K'], [2560, '2K'], [1920, '1080P'], [1280, '720P'], [854, '480P'],
@@ -171,14 +171,14 @@ export function getGeneric(url: string, formatId: string | null, outDir: string,
   ]);
   let path = printed.trim().split(/\r?\n/).filter(Boolean).pop() || '';
   if (!path || !existsSync(path)) {
-    // 某些 yt-dlp 版本不输出 after_move:filepath，按前缀找最新产物
-    const prefix = `${probe.media!.id}_`;
-    const found = readdirSync(outDir)
-      .filter((name) => name.startsWith(prefix) && !name.endsWith('.part'))
-      .map((name) => ({ name, mtime: statSync(join(outDir, name)).mtimeMs }))
-      .sort((a, b) => b.mtime - a.mtime)[0];
-    if (!found) throw new VdlError('download_failed', 'yt-dlp 未报告落盘路径');
-    path = join(outDir, found.name);
+    // 旧版可能不输出路径。只认同一标题、档位下唯一的媒体文件，避免把旧档位或封面交给调用方。
+    const stem = basename(template, '.%(ext)s');
+    const candidates = readdirSync(outDir, { withFileTypes: true }).filter(file =>
+      file.isFile() && basename(file.name, extname(file.name)) === stem &&
+      /\.(mp4|mkv|webm|mov|flv|m4v|avi|m4a|mp3|aac|ogg|opus|flac|wav|ts)$/i.test(file.name));
+    if (candidates.length !== 1) throw new VdlError('download_failed', 'yt-dlp 未报告落盘路径，无法唯一确认媒体文件');
+    path = join(outDir, candidates[0].name);
   }
-  return { path, bytes: statSync(path).size, skipped: false, warnings: [] };
+  const source = mediaSource(probe, fmt, fmt.vcodec ? 'video' : fmt.acodec ? 'audio' : 'media');
+  return { source, path, bytes: statSync(path).size, skipped: false, warnings: [] };
 }

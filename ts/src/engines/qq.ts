@@ -30,7 +30,7 @@ import { safeName } from '../core/naming';
 import { report } from '../core/progress';
 import { throttle } from '../core/rate';
 import { verifyFlacFile } from '../core/audio';
-import { audioFormat, format, type Format, type ProbeResult } from '../core/types';
+import { mediaSource, type LyricOutputs, audioFormat, format, type Format, type ProbeResult } from '../core/types';
 
 const DETAIL = 'https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg';
 const MUSICU = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
@@ -425,7 +425,11 @@ async function getQQImpl(input: string, formatId: string | null, outDir: string)
   try {
   if (existsSync(dest)) {
     await verifyFlacFile(dest, fmt.ext);
-    return { path: dest, bytes: statSync(dest).size, skipped: true, actualFormat: audioFormat(fmt), warnings: [] };
+    return {
+      source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size,
+      skipped: true, actualFormat: audioFormat(fmt), warnings: [], lyricsFiles: [],
+      lyrics: { reason: '已复用音频，本次未取歌词' },
+    };
   }
 
   const part = dest + '.part';
@@ -446,9 +450,18 @@ async function getQQImpl(input: string, formatId: string | null, outDir: string)
   await verifyFlacFile(part, fmt.ext, true);
   // 歌词是附属产物：失败了也照样出音频，不往上抛
   const lyric = await fetchLyric(probe.media!.id);
-  if (lyric) writeFileSync(dest.replace(/\.\w+$/, '.lrc'), lyric + '\n', 'utf8');
-
   const warnings: string[] = [];
+  const lyrics: LyricOutputs = {};
+  if (lyric) {
+    const path = dest.replace(/\.\w+$/, '.lrc');
+    try {
+      writeFileSync(path, lyric + '\n', 'utf8');
+      lyrics.original = path;
+    } catch {
+      lyrics.reason = '歌词写入失败，主文件已保留';
+      warnings.push(lyrics.reason);
+    }
+  } else lyrics.reason = '没有取到可用歌词';
   // 临时封面跟着目标文件走，避免并发下载互相覆盖
   const rawCover = dest + '.cover.img';
   const coverUrl = probe.media!.thumbnail || '';
@@ -498,7 +511,11 @@ async function getQQImpl(input: string, formatId: string | null, outDir: string)
     warnings.push('写入标签失败，已保留音频');
   }
 
-  return { path: dest, bytes: statSync(dest).size, skipped: false, actualFormat: audioFormat(fmt), warnings };
+  return {
+    source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size,
+    skipped: false, actualFormat: audioFormat(fmt), warnings, lyrics,
+    lyricsFiles: lyrics.original ? [lyrics.original] : [],
+  };
   } finally {
     releaseDest(dest);
   }
