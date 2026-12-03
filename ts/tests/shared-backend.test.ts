@@ -93,6 +93,15 @@ test('共享队列支持断开接手、拒绝忙时关闭、重启后重连并�
     expect(await cli.exited).toBe(0);
     expect(await stop()).toBe(0);
     expect(await b.call('jobs', { id })).toMatchObject({ path: job.path, artifacts: job.artifacts });
+    const url = new URL('/sample.mp4', media.url).href;
+    expect(await b.call('get', { url })).toMatchObject({ job_id: id, status: 'done', reused: true });
+    const forced = await b.call('get', { url, force: true, wait_ms: 3000 });
+    expect(forced).toMatchObject({ status: 'done', reused: false });
+    expect(forced.job_id).not.toBe(id);
+    rmSync(job.path);
+    const restored = await b.call('get', { url, wait_ms: 3000 });
+    expect(restored).toMatchObject({ status: 'done', reused: false });
+    expect(readFileSync(job.path).equals(Buffer.from(payload))).toBe(true);
   } finally {
     gate.resolve();
     await Promise.all([a.close(), b.close()]);

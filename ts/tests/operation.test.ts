@@ -77,6 +77,8 @@ function mockBili(onSubtitle: () => Promise<void> = async () => {}, subtitleFail
       } });
     }
     if (url.pathname === '/x/player/wbi/v2') {
+      // probe B 也会查询自己的字幕列表，只有下载 A 需要等测试放行。
+      if (url.searchParams.get('cid') === '222') return reply({ aid: 2, cid: 222, subtitle: { subtitles: [] } });
       await onSubtitle();
       return reply({ aid: 1, cid: 111, subtitle: { subtitles: [{ lan: 'zh', subtitle_url: 'https://media.invalid/sub' }] } });
     }
@@ -99,7 +101,9 @@ test('真实 B站 get A 等字幕时 probe B，不串弹幕 cid；跳过已有�
   writeFileSync(dest, 'original video');
   const pending = getBilibiliApi(A, 'bili-1920', dir, { subs: true, danmaku: true, cover: true });
   await started;
-  try { await probeBilibiliApi(B); } finally { release(); }
+  try {
+    expect((await probeBilibiliApi(B)).media).toMatchObject({ cid: 222, subtitleStatus: 'no_tracks' });
+  } finally { release(); }
   const out = await pending;
   expect(out.skipped).toBe(true); expect(out.srtCount).toBe(1); expect(out.danmakuCount).toBe(1);
   expect(out.warnings).toEqual([]); expect(out.cover).toEndWith('.png');

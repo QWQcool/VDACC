@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { platformOf } from '../src/core/platform';
-import { getBilibiliApi, probeBilibiliApi, refetchSidecars } from '../src/engines/bilibili_api';
-import { downloadBilibili } from '../../mobile/android/engine/src/bilibili';
+import { cookieHeader, getBilibiliApi, inspectBilibiliApi, probeBilibiliApi, refetchSidecars } from '../src/engines/bilibili_api';
+import { buildArtifacts } from '../src/core/artifacts';
+import { embedBiliChapters } from '../src/engines/bilibili_chapters';
+import { FFMPEG_PATH } from './env';
+import { downloadBilibili, probeBilibili } from '../../mobile/android/engine/src/bilibili';
 import { resolveBridgeCall, setBridgeTransport } from '../../mobile/android/engine/shims/bridge';
 import { bridgeFetch } from '../../mobile/android/engine/shims/fetch';
 
@@ -14,13 +17,27 @@ const originalAuth = process.env.VDL_AUTH_DIR;
 const bv = 'BV1234567890';
 const share = '【标题里提到 BV0987654321】 https://b23.tv/example 点开看第二集';
 let dir: string;
-let failure: 'none' | 'empty' | 'wrong_cid' | 'bad_time' | 'bad_text' | 'missing_params';
+
+test('B 站引擎与扫码入口使用同一个独立账号目录', () => {
+  const auth = join(dir, 'auth');
+  mkdirSync(auth, { recursive: true });
+  writeFileSync(join(auth, 'bilibili.json'), JSON.stringify({
+    cookies: [{ domain: '.bilibili.com', name: 'test_marker', value: 'fixture' }],
+  }));
+  expect(cookieHeader().includes('test_marker=')).toBe(true);
+});
+let failure: 'none' | 'empty' | 'login' | 'wrong_cid' | 'bad_time' | 'bad_text' | 'missing_params';
+let audio: boolean;
+let chapters: object[];
+let requested: string[];
+let streams: Map<string, Buffer>;
 let played: number[];
 let queried: number[];
 
 // 故意让两 P 时长相近，且 playurl 不给时长。必须按选中 P 校验，不能用全稿时长或只靠时长认稿。
 async function fixture(input: string, options?: RequestInit): Promise<Response> {
   const url = new URL(input);
+  requested.push(url.pathname);
   const ok = (data: object) => Response.json({ code: 0, data });
   const cid = Number(url.searchParams.get('cid'));
   switch (url.pathname) {
@@ -36,8 +53,10 @@ async function fixture(input: string, options?: RequestInit): Promise<Response> 
     case '/x/player/playurl':
       played.push(cid);
       return ok({ dash: { video: [{ width: 1920, height: 1080, codecs: 'avc1', bandwidth: 80,
-        baseUrl: 'https://media.invalid/video' }], audio: [] } });
-    case '/video': return new Response('v');
+        baseUrl: 'https://media.invalid/video' }], audio: audio
+          ? [{ baseUrl: 'https://media.invalid/audio', bandwidth: 32, codecs: 'mp4a.40.2' }] : [] } });
+    case '/video': return new Response(streams.get('/video') || 'v');
+    case '/audio': return new Response(streams.get('/audio') || 'audio');
     case '/x/web-interface/nav':
       return ok(failure === 'missing_params' ? {} : { wbi_img: {
         img_url: 'a'.repeat(32) + '.png', sub_url: 'b'.repeat(32) + '.png',
@@ -46,18 +65,21 @@ async function fixture(input: string, options?: RequestInit): Promise<Response> 
       expect(url.searchParams.get('aid')).toBe('88');
       expect(url.searchParams.has('w_rid')).toBe(true);
       queried.push(cid);
-      const subtitles = failure === 'empty' ? [] : [
-        { lan: 'ai-zh', subtitle_url: '//media.invalid/wrong' },
+      const subtitles = failure === 'empty' || failure === 'login' ? [] : [
+        { lan: 'ai-zh', lan_doc: '自动中文', subtitle_url: '//media.invalid/auto' },
         { lan: 'zh-CN', subtitle_url: '//media.invalid/' + (cid === 111 ? 'zh' : 'broken') },
         { lan: 'en', subtitle_url: '//media.invalid/en' },
       ];
-      return ok({ aid: 88, bvid: bv, cid: failure === 'wrong_cid' ? 999 : cid, subtitle: { subtitles } });
+      return ok({
+        aid: 88, bvid: bv, cid: failure === 'wrong_cid' ? 999 : cid, view_points: chapters,
+        need_login_subtitle: failure === 'login', subtitle: { subtitles },
+      });
     }
     case '/broken': return new Response(null, { status: 503 });
-    case '/zh': case '/en': case '/wrong':
+    case '/zh': case '/en': case '/auto':
       return Response.json({ body: [{
         from: 4, to: failure === 'bad_time' ? 500 : 80,
-        content: failure === 'bad_text' ? '  ' : url.pathname === '/zh' ? '第一集' : url.pathname === '/en' ? 'Part two' : '错轨',
+        content: failure === 'bad_text' ? '  ' : url.pathname === '/zh' ? '第一集' : url.pathname === '/en' ? 'Part two' : '自动字幕',
       }] });
     default: throw new Error('未模拟的请求 ' + url.pathname);
   }
@@ -68,6 +90,10 @@ beforeEach(() => {
   process.env.LOCALAPPDATA = dir;
   process.env.VDL_AUTH_DIR = join(dir, 'auth');
   failure = 'none';
+  audio = false;
+  chapters = [];
+  requested = [];
+  streams = new Map();
   played = [];
   queried = [];
   globalThis.fetch = fixture as typeof fetch;
@@ -101,8 +127,9 @@ test('桌面：分享文案和裸 BV 分 P 的播放、字幕 CID、语言和正
   expect(queried).toEqual(played);
 });
 
-test('Android：走 JS 网络桥、下载与发布入口，两 P 的字幕和桌面一致', async () => {
+function useAndroidBridge() {
   const files = new Map<string, string>();
+  const transfers: string[] = [];
   globalThis.fetch = bridgeFetch as typeof fetch;
   setBridgeTransport((id, method, json) => {
     const payload = JSON.parse(json);
@@ -112,6 +139,7 @@ test('Android：走 JS 网络桥、下载与发布入口，两 P 的字幕和桌
         reply({ status: res.status, headers: Object.fromEntries(res.headers), bodyBase64: Buffer.from(await res.arrayBuffer()).toString('base64') });
       });
     } else if (method === 'transfer.start') {
+      transfers.push(payload.url);
       reply({ jobId: id, resumeFrom: 0 });
       (globalThis as any).__VDACC_EVENT__('transfer', id, JSON.stringify({ status: 'done', bytes: 1 }));
     } else if (method === 'fs.openWrite') {
@@ -123,6 +151,11 @@ test('Android：走 JS 网络桥、下载与发布入口，两 P 的字幕和桌
     else if (['auth.loggedIn', 'fs.rename', 'fs.closeWrite'].includes(method)) reply({});
     else throw new Error('未模拟的桥调用 ' + method);
   });
+  return { files, transfers };
+}
+
+test('Android：走 JS 网络桥、下载与发布入口，两 P 的字幕和桌面一致', async () => {
+  const { files } = useAndroidBridge();
   for (const sample of cases) {
     const out = await downloadBilibili(sample.input, null, {}, { subs: true });
     expect(out).toMatchObject({ srtStatus: 'saved', srtCid: sample.cid, srtLang: sample.lang });
@@ -130,6 +163,146 @@ test('Android：走 JS 网络桥、下载与发布入口，两 P 的字幕和桌
   }
   expect(played).toEqual([111, 222]);
   expect(queried).toEqual(played);
+});
+
+test('只查当前 P 的语言和章节不取流或正文，常规探测继续推荐视频', async () => {
+  chapters = [{ content: '开场', from: 0, to: 10 }, { content: '正文', from: 10 }];
+  const result = await inspectBilibiliApi(share);
+  expect(result.media).toMatchObject({
+    cid: 222, subtitleStatus: 'available',
+    chapters: [{ title: '开场', startMs: 0, endMs: 10000 }, { title: '正文', startMs: 10000, endMs: 102000 }],
+  });
+  expect(result.media?.subtitleTracks).toEqual([
+    { lang: 'zh-CN', label: 'zh-CN', ai: false }, { lang: 'en', label: 'en', ai: false },
+    { lang: 'ai-zh', label: '自动中文', ai: true },
+  ]);
+  expect(result.formats.map(f => f.id)).toEqual(['subtitle']);
+  expect(requested).toEqual(['/example', '/x/web-interface/view', '/x/web-interface/nav', '/x/player/wbi/v2']);
+  const ordinary = await probeBilibiliApi(bv);
+  expect(ordinary.media?.cid).toBe(111);
+  expect(ordinary.formats.filter(f => f.recommended).map(f => f.id)).toEqual(['bili-1920']);
+  expect(ordinary.formats.at(-1)?.id).toBe('subtitle');
+  failure = 'wrong_cid';
+  expect((await inspectBilibiliApi(bv)).media).toMatchObject({
+    subtitleStatus: 'identity_mismatch', subtitleTracks: [], chapters: [],
+  });
+  failure = 'login';
+  expect((await inspectBilibiliApi(bv)).media).toMatchObject({ subtitleStatus: 'login_required', subtitleTracks: [] });
+});
+
+test('仅字幕分语言落盘，AI 与人工分开；指定轨不存在或请求失败时不回退', async () => {
+  const human = await getBilibiliApi(bv, 'subtitle', dir, { subLang: 'zh-CN' });
+  const ai = await getBilibiliApi(bv, 'subtitle', dir, { subLang: 'ai-zh' });
+  expect(human.path.endsWith('.zh-CN.srt')).toBe(true);
+  expect(ai.path.endsWith('.ai-zh.srt')).toBe(true);
+  expect(readFileSync(human.path, 'utf8')).toContain('第一集');
+  expect(readFileSync(ai.path, 'utf8')).toContain('自动字幕');
+  expect(ai.warnings.join(' ')).toContain('AI');
+  const artifacts = buildArtifacts(human, 'subtitle', {});
+  expect(artifacts).toHaveLength(1);
+  expect(artifacts[0]).toMatchObject({ kind: 'subtitle', status: 'saved', cid: 111, language: 'zh-CN', path: human.path });
+  await expect(getBilibiliApi(bv, 'subtitle', dir, { subLang: 'zh' })).rejects.toMatchObject({ code: 'language_unavailable' });
+  await expect(getBilibiliApi(share, 'subtitle', dir, { subLang: 'zh-CN' })).rejects.toMatchObject({ code: 'request_failed' });
+  expect(requested).not.toContain('/en');
+  expect(played).toEqual([]);
+});
+
+test('桌面音频和补取按语言保存，不取视频轨，不覆盖其它语言', async () => {
+  audio = true;
+  const result = await getBilibiliApi(bv, 'audio', dir, { subLang: 'en', chapters: true });
+  expect(result).toMatchObject({ srtLang: 'en', srtStatus: 'saved', chapterStatus: 'unsupported' });
+  expect(requested).toContain('/audio');
+  expect(requested).not.toContain('/video');
+  const other = await refetchSidecars(bv, result.path, { subLang: 'zh-CN' });
+  expect(readFileSync(result.srt!, 'utf8')).toContain('Part two');
+  expect(readFileSync(other.srt!, 'utf8')).toContain('第一集');
+  expect(played).toEqual([111]);
+});
+
+test('Android 仅字幕和音频带字幕按语言发布，章节请求明确报告不支持', async () => {
+  const { files, transfers } = useAndroidBridge();
+  expect((await probeBilibili(share, true)).media).toMatchObject({ cid: 222, subtitleStatus: 'available' });
+  const subtitle = await downloadBilibili(share, 'subtitle', {}, { subLang: 'en' });
+  expect(files.get(subtitle.path)).toContain('Part two');
+  expect(played).toEqual([]);
+  expect(transfers).toEqual([]);
+  audio = true;
+  const probe = await probeBilibili(bv);
+  expect(probe.formats.map(f => f.id)).toEqual(['bili-1920', 'audio', 'subtitle']);
+  const result = await downloadBilibili(bv, 'audio', {}, { subLang: 'ai-zh', chapters: true });
+  expect(result).toMatchObject({ srtLang: 'ai-zh', srtCid: 111, chapterStatus: 'unsupported' });
+  expect(result.path.endsWith('.m4a')).toBe(true);
+  expect(files.get(result.srt!)).toContain('自动字幕');
+  expect(transfers).toEqual(['https://media.invalid/audio']);
+});
+
+test('无章节或封装失败时保留成片，明确返回原因', async () => {
+  const path = join(dir, bv + '_Two_P1_1080P.mp4');
+  writeFileSync(path, 'existing video');
+  const empty = await getBilibiliApi(bv, null, dir, { chapters: true });
+  expect(empty).toMatchObject({ chapterStatus: 'unavailable', chapterCount: 0 });
+  expect(empty.chapterReason).toBeTruthy();
+  chapters = [{ content: '标题', from: 0, to: 100 }];
+  const failed = await getBilibiliApi(bv, null, dir, { chapters: true });
+  expect(failed).toMatchObject({ chapterStatus: 'failed', chapterCount: 0 });
+  expect(readFileSync(path, 'utf8')).toBe('existing video');
+});
+
+test.skipIf(!FFMPEG_PATH || !Bun.which('ffprobe'))('实际封装后用 ffprobe 核对平台章节标题与起止时间', async () => {
+  const path = join(dir, bv + '_Two_P1_1080P.mp4');
+  const sub = join(dir, 'original.srt');
+  writeFileSync(sub, '1\n00:00:00,000 --> 00:00:01,000\n原字幕\n');
+  const videoPath = join(dir, 'video.mp4');
+  const video = Bun.spawnSync([FFMPEG_PATH!, '-loglevel', 'error', '-f', 'lavfi', '-i',
+    'color=black:size=32x32:rate=1:duration=100', '-i', sub, '-c:v', 'mpeg4', '-c:s', 'mov_text', videoPath]);
+  expect(video.exitCode).toBe(0);
+  const audioPath = join(dir, 'audio.m4a');
+  const sound = Bun.spawnSync([FFMPEG_PATH!, '-loglevel', 'error', '-f', 'lavfi', '-i',
+    'anullsrc=r=8000:cl=mono:d=100', '-c:a', 'aac', audioPath]);
+  expect(sound.exitCode).toBe(0);
+  audio = true;
+  streams.set('/video', readFileSync(videoPath));
+  streams.set('/audio', readFileSync(audioPath));
+  chapters = [{ content: '开场 #1; a=b', from: 0, to: 30 }, { content: '演示', from: 30, to: 100 }];
+  const out = await getBilibiliApi(bv, null, dir, { chapters: true, subLang: 'en' });
+  expect(out).toMatchObject({ skipped: false, chapterStatus: 'embedded', chapterCount: 2, srtLang: 'en' });
+  expect(queried).toEqual([111]);
+  const probe = Bun.spawnSync(['ffprobe', '-v', 'error', '-show_chapters', '-of', 'json', out.path]);
+  expect(probe.exitCode).toBe(0);
+  const rows = JSON.parse(probe.stdout.toString()).chapters;
+  expect(rows.map((row: any) => [row.tags.title, Number(row.start_time), Number(row.end_time)]))
+    .toEqual([['开场 #1; a=b', 0, 30], ['演示', 30, 100]]);
+  chapters = [{ content: '修订', from: 0, to: 100 }];
+  const again = await getBilibiliApi(bv, null, dir, { chapters: true });
+  expect(again).toMatchObject({ skipped: true, chapterStatus: 'embedded', chapterCount: 1 });
+  const updated = Bun.spawnSync(['ffprobe', '-v', 'error', '-show_chapters', '-show_streams', '-of', 'json', path]);
+  const final = JSON.parse(updated.stdout.toString());
+  expect(final.chapters.map((row: any) => row.tags.title)).toEqual(['修订']);
+  expect(final.streams.map((row: any) => row.codec_type).sort()).toEqual(['audio', 'data', 'subtitle', 'video']);
+  const extracted = Bun.spawnSync([FFMPEG_PATH!, '-loglevel', 'error', '-i', path, '-map', '0:s:0', '-f', 'srt', '-']);
+  expect(extracted.stdout.toString()).toContain('原字幕');
+});
+
+test.skipIf(!FFMPEG_PATH)('已有 MKV 重封装章节后保留内嵌字幕和附件原文', async () => {
+  const path = join(dir, 'existing.mkv');
+  const sub = join(dir, 'original.srt');
+  const note = join(dir, 'note.txt');
+  writeFileSync(sub, '1\n00:00:00,000 --> 00:00:01,000\n内嵌字幕\n');
+  writeFileSync(note, '保留的附件');
+  const video = Bun.spawnSync([FFMPEG_PATH!, '-loglevel', 'error', '-f', 'lavfi', '-i',
+    'color=black:size=32x32:rate=1:duration=2', '-i', sub, '-attach', note, '-metadata:s:t', 'mimetype=text/plain',
+    '-c:v', 'mpeg4', '-c:s', 'srt', path]);
+  expect(video.exitCode).toBe(0);
+  const result = await embedBiliChapters(path, {
+    tracks: [], chapters: [{ title: '第一章', startMs: 0, endMs: 2000 }],
+  });
+  expect(result.chapterStatus).toBe('embedded');
+  const extracted = join(dir, 'saved.txt');
+  const read = Bun.spawnSync([FFMPEG_PATH!, '-loglevel', 'error', '-dump_attachment:t:0', extracted,
+    '-i', path, '-map', '0:s:0', '-f', 'srt', '-']);
+  expect(read.exitCode).toBe(0);
+  expect(read.stdout.toString()).toContain('内嵌字幕');
+  expect(readFileSync(extracted, 'utf8')).toBe('保留的附件');
 });
 
 test('无效分 P 和站外跳转直接报错，不能改下其他稿件或分 P', async () => {
@@ -153,7 +326,7 @@ test('未请求、零轨、身份不符、时间异常、空正文、查询失�
   expect(skipped.srtStatus).toBe('not_requested');
   expect(queried).toEqual([]);
   for (const [mode, status] of [
-    ['empty', 'no_tracks'], ['wrong_cid', 'identity_mismatch'], ['bad_time', 'invalid_timeline'],
+    ['empty', 'no_tracks'], ['login', 'login_required'], ['wrong_cid', 'identity_mismatch'], ['bad_time', 'invalid_timeline'],
     ['bad_text', 'invalid_content'], ['missing_params', 'request_failed'],
   ] as const) {
     failure = mode;

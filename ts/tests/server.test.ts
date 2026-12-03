@@ -70,7 +70,17 @@ describe('服务端安全边界', () => {
     expect(res.status).toBe(200);
     const data = await res.json() as any;
     expect(data.ok).toBe(true);
-    expect(data.version).toBe('4.0.0');
+    expect(data.version).toBe('4.1.0');
+  });
+
+  test('音乐搜索按能力开放，拒绝未授权请求和非法页码', async () => {
+    const health = await (await authed('/api/health')).json() as any;
+    expect(health.capabilities.musicSearch).toEqual(['netease', 'qq', 'kuwo', 'kugou']);
+    const options = { method: 'POST', body: JSON.stringify({ query: '歌名', page: 0 }) };
+    expect((await fetch(BASE + '/api/search', options)).status).toBe(401);
+    const response = await authed('/api/search', options);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ ok: false, error: { code: 'bad_input' } });
   });
 
   test('伪造 Origin 403', async () => {

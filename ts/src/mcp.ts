@@ -1,5 +1,5 @@
 /**
- * MCP server（stdio）：把 VDACC 的四件事暴露成工具，给 Claude / Codex / DSH 这类宿主用。
+ * MCP server（stdio）：提供 VDACC 工具，给 Claude / Codex / DSH 这类宿主用。
  *
  * 为什么是「薄壳 + 本地 HTTP」而不是把引擎搬进来：
  * 引擎跑在 Bun 上、依赖 ffmpeg 与磁盘，宿主可能是 Node 也可能是别的进程——
@@ -17,8 +17,10 @@ import { spawn } from 'node:child_process';
 import { discoverBackend, waitForBackend, waitForShutdown, type Endpoint } from './core/backend';
 import { createInterface } from 'node:readline';
 import { firstUrl, platformOf } from './core/platform';
+import { requireBili, subtitleLanguage } from './core/bili_options';
 import { fail as failBody, VdlError } from './core/errors';
-import { shopImageFields, type CollectionPage, type Job } from './core/types';
+import { MUSIC_SITES, shopImageFields, type CollectionPage, type Job } from './core/types';
+import { shopSelection } from './core/shop_selection';
 import { COLLECTION_PAGE_SIZE } from './engines/bilibili_collection';
 
 export const SERVER_NAME = 'vdacc';
@@ -38,6 +40,23 @@ export interface ToolDef {
 
 export const TOOLS: ToolDef[] = [
   {
+    name: 'search',
+    description: '按曲名、歌手或版本搜索公开音乐目录。groups 按平台返回 tracks、nextPage 和单站 error。'
+      + '用 title、artist、album、version、duration_ms 核对录音，取 url 交给 probe 或 get。'
+      + 'previewHint=clip_listed 表示目录列有试听片段，rightsHint 是付费标记，null 表示未知。实际档位以 probe 为准。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', minLength: 1, maxLength: 120 },
+        platform: { type: 'string', enum: ['all', ...MUSIC_SITES], default: 'all' },
+        page: { type: 'integer', minimum: 1, maximum: 1000, default: 1 },
+        pageSize: { type: 'integer', minimum: 1, maximum: 20, default: 5, description: '每个平台的条数' },
+      },
+      required: ['query'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'probe',
     description:
       '解析一个媒体链接并列出可选档位（只读，不下载）。支持抖音及商城、B站（含分P/番剧）、'
@@ -45,7 +64,10 @@ export const TOOLS: ToolDef[] = [
       + '按 label、ext、bitrate、available 和 warnings 核对实际档位，再把 id 交给 get。分P用所选 parts[].url。',
     inputSchema: {
       type: 'object',
-      properties: { url: { type: 'string', description: '链接或整段分享文案' } },
+      properties: {
+        url: { type: 'string', description: '链接或整段分享文案' },
+        inspect_only: { type: 'boolean', description: 'B站只查当前 P 的字幕轨和章节，换 P 时用 parts[].url 重新查询' },
+      },
       required: ['url'],
       additionalProperties: false,
     },
@@ -62,11 +84,18 @@ export const TOOLS: ToolDef[] = [
       properties: {
         url: { type: 'string', description: '与 probe 相同的链接' },
         format_id: { type: 'string', description: 'probe 返回的 formats[].id；留空用推荐档' },
-        subs: { type: 'boolean', description: 'B站：同时下载字幕（.srt）' },
+        subs: { type: 'boolean', description: 'B站随视频或音轨下载字幕。只取 SRT 时设置 format_id 为 subtitle' },
+        sub_lang: { type: 'string', description: '精确选择当前 P 的 subtitleTracks[].lang，如 zh-CN、en-US 或 ai-zh。指定即取字幕，缺轨时报告原因' },
+        chapters: { type: 'boolean', description: '将平台提供的当前 P 章节封装进视频，结果见 chapterStatus' },
         danmaku: { type: 'boolean', description: 'B站：同时下载弹幕（.xml + .ass）' },
         cover: { type: 'boolean', description: '抖音/B站：同时下载封面' },
         lyrics_only: { type: 'boolean', description: '网易云：直接取歌词，无需先探测音频档位；完成后读 lyricsFiles' },
         lyrics_translate: { type: 'boolean', description: '网易云：有翻译时同时保存翻译歌词' },
+        image_indices: { type: 'array', minItems: 1, items: { type: 'integer', minimum: 1 },
+          description: '商城主图序号，从 1 开始。选图只取所选项，同时取视频可指定 format_id=shop-video' },
+        detail_indices: { type: 'array', minItems: 1, items: { type: 'integer', minimum: 1 }, description: '商城详情图序号，从 1 开始' },
+        image_keys: { type: 'object', additionalProperties: { type: 'string' }, description: '可传 probe 的 imageKeys，核对选图后素材是否换序' },
+        force: { type: 'boolean', description: '跳过已完成历史的复用，重新检查下载；仍按引擎规则续传' },
         wait_ms: { type: 'number', description: '最多阻塞等待毫秒数（0 = 立刻返回 job_id）' },
       },
       required: ['url'],
@@ -98,6 +127,8 @@ export const TOOLS: ToolDef[] = [
       properties: {
         action: { type: 'string', enum: ['list', 'get', 'cancel', 'retry'] },
         id: { type: 'string', description: 'get、cancel、retry 必填，传下载时返回的 job_id' },
+        image_kind: { type: 'string', enum: ['image', 'detail_image'], description: 'retry 单张失败图片时与 image_index 一起传' },
+        image_index: { type: 'integer', minimum: 1, description: '原任务 artifacts 里失败图片的 index' },
       },
       additionalProperties: false,
     },
@@ -121,7 +152,15 @@ export function summarizeProbe(data: any) {
     engine: data?.engine || null,
     title: media.title || '',
     author: media.author || '',
+    ...(data?.platform === 'douyin-shop' ? {
+      imageCount: media.images?.length || 0, detailCount: media.detailImages?.length || 0, imageKeys: media.imageKeys,
+    } : {}),
     duration_ms: media.duration_ms ?? null,
+    ...(data?.platform === 'bilibili' ? {
+      cid: media.cid ?? null, subtitleTracks: media.subtitleTracks ?? null,
+      subtitleStatus: media.subtitleStatus ?? null, subtitleReason: media.subtitleReason ?? null,
+      chapters: media.chapters ?? null, chapterReason: media.chapterReason ?? null,
+    } : {}),
     parts: (media.parts || []).map((p: any) => ({
       index: p.index, title: p.title, url: p.url, cid: p.cid, selected: p.selected,
     })),
@@ -181,9 +220,13 @@ export function summarizeJob(job: Job | null | undefined) {
     formatId: job.formatId,
     actualFormat: job.actualFormat ?? null,
     artifacts: job.artifacts ?? null,
+    imageIndices: job.imageIndices, detailIndices: job.detailIndices,
     skipped: job.skipped ?? null,
     srt: job.srt ?? null,
     srtStatus: job.srtStatus ?? null,
+    subLang: job.subLang ?? null,
+    chapterStatus: job.chapterStatus ?? null, chapterCount: job.chapterCount ?? null,
+    chapterReason: job.chapterReason ?? null,
     srtCid: job.srtCid ?? null,
     srtCount: job.srtCount ?? null,
     srtLang: job.srtLang ?? null,
@@ -246,10 +289,19 @@ export function makeWaiter(deps: Pick<RpcDeps, 'call'>) {
 async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolResult> {
   let jobId: string | undefined;
   try {
+    if (name === 'search') {
+      const { status, data } = await deps.call('/api/search', { method: 'POST', body: args });
+      if (!data?.ok && !data?.groups) return errText(errorText(data, status));
+      return data.ok ? okText(data) : { ...okText(data), isError: true };
+    }
+
     if (name === 'probe') {
       const url = String(args?.url || '').trim();
       if (!url) return errText('bad_input: url 不能为空');
-      const { status, data } = await deps.call('/api/probe', { method: 'POST', body: { url } });
+      if (args.inspect_only === true) requireBili(url);
+      const { status, data } = await deps.call('/api/probe', {
+        method: 'POST', body: { url, ...(args.inspect_only === true ? { inspectOnly: true } : {}) },
+      });
       if (!data?.ok) return errText(errorText(data, status));
       return okText(summarizeProbe(data));
     }
@@ -260,14 +312,20 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
       if ((args?.lyrics_only || args?.lyrics_translate) && platformOf(url) !== 'netease') {
         throw new VdlError('bad_input', '歌词选项仅支持网易云');
       }
+      const subLang = subtitleLanguage(args?.sub_lang);
+      if (subLang || args?.chapters === true || args?.format_id === 'subtitle') requireBili(url);
       const body = {
         url,
         formatIds: [String(args?.format_id || '')],
-        subs: args?.subs === true,
+        subs: args?.subs === true || !!subLang || args?.format_id === 'subtitle',
+        ...(subLang ? { subLang } : {}),
+        ...(args?.chapters === true ? { chapters: true } : {}),
         danmaku: args?.danmaku === true,
         cover: args?.cover === true,
         lyricsOnly: args?.lyrics_only === true,
         lyricsTranslate: args?.lyrics_translate === true,
+        ...shopSelection({ imageIndices: args?.image_indices, detailIndices: args?.detail_indices, imageKeys: args?.image_keys }),
+        ...(args?.force === true ? { force: true } : {}),
       };
       const { status, data } = await deps.call('/api/jobs', { method: 'POST', body });
       checkJobResponse(status, data);
@@ -314,6 +372,11 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
       if (args?.id !== undefined && typeof args.id !== 'string') throw new VdlError('bad_input', '任务 id 必须是字符串');
       const id = args?.id?.trim() || '';
       const action = args?.action === undefined ? (id ? 'get' : 'list') : args.action;
+      const single = args?.image_kind !== undefined || args?.image_index !== undefined;
+      if (single && (action !== 'retry' || !['image', 'detail_image'].includes(args?.image_kind)
+        || !Number.isSafeInteger(args?.image_index) || args.image_index < 1)) {
+        throw new VdlError('bad_input', '单张重试需同时指定 action=retry、image_kind 和 image_index');
+      }
       if (action === 'list') {
         if (id) throw new VdlError('bad_input', 'list 不接受任务 id，请用 get 查询单项');
         const { status, data } = await deps.call('/api/jobs');
@@ -327,7 +390,9 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
       const path = `/api/jobs/${id}`;
       const { status, data } = action === 'get'
         ? await deps.call(path)
-        : await deps.call(`${path}/${action}`, { method: 'POST' });
+        : await deps.call(`${path}/${action}`, {
+          method: 'POST', ...(single ? { body: { imageKind: args.image_kind, imageIndex: args.image_index } } : {}),
+        });
       checkJobResponse(status, data);
       if (!data.job?.id || !data.job.status) throw new VdlError('unexpected', '接口没有返回任务 id 和状态');
       const summary = summarizeJob(data.job);

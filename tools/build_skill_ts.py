@@ -34,9 +34,11 @@ CLI_README = """VDACC 精简命令行版
 
 get 可选参数
   抖音视频、B站   --cover
-  B站             --subs --danmaku
+  B站             --subs --sub-lang 语言码 --danmaku --chapters
   网易云音乐      --lyrics（只取歌词），可加 --lyrics-translate（译文）
 
+只取 B站字幕时先用 probe "<链接>" --inspect-only 查看当前分 P 的 subtitleTracks，
+再用 get "<链接>" --format subtitle --sub-lang zh-CN。需要登录时可在同一用户的 VDACC 网页扫码。
 默认下载到当前目录下的「下载」。结果为 JSON，artifacts 中 status 为 saved 的条目是已保存文件。
 附属文件缺失时查看 reason 和 warnings。
 B站音视频合并需要 PATH 中的 ffmpeg。需要登录或更多站点时请使用 VDACC 网页服务。
@@ -47,7 +49,8 @@ MCP_README = """VDACC MCP（Windows）
 
 解压到固定目录。将 Agent 的 MCP 服务器类型设为 stdio，command 填解压后
 vdacc-mcp.exe 的完整路径，args 设为 []。默认启动后等待宿主通过标准输入发送请求。
-连接后用 tools/list 查看可用参数，用 jobs 查询任务。
+连接后用 tools/list 查看参数，search 搜索音乐，probe 查看可用素材，get 下载，album 翻页，jobs 查询或重试。
+B站单取字幕用 get 的 format_id=subtitle 和 sub_lang，语言码来自当前分 P 的 probe 结果。
 
 在解压目录的 PowerShell 中运行
   .\\vdacc-mcp.exe --open   打开本地网页，查看共享任务、设置和扫码登录入口

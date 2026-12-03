@@ -11,6 +11,7 @@
  */
 import { safeName } from '../../../../ts/src/core/naming';
 import { firstUrl, platformOf } from '../../../../ts/src/core/platform';
+import { requireBili, subtitleLanguage } from '../../../../ts/src/core/bili_options';
 import type { AudioFormat, BiliSidecarStatus } from '../../../../ts/src/core/types';
 import { currentLimitBytesPerSec, parseLimit, setLimitBytesPerSec } from '../../../../ts/src/core/rate';
 import { activeDestCount, releaseDest, reserveDest } from '../../../../ts/src/core/dest';
@@ -192,8 +193,9 @@ function bilibiliChecks(): Check[] {
     audio: [{ codecs: 'mp4a.40.2', bandwidth: 128_000, baseUrl: 'a-main' }],
   };
   const folded = foldDash(dash, 10_000);
-  checks.push(check('foldDash 按宽度折成 3 档', folded.formats.map((f) => f.id).join(','),
-    'bili-1920,bili-1280,bili-sd'));
+  checks.push(check('foldDash 三个视频档另加独立音轨', folded.formats.map((f) => f.id).join(','),
+    'bili-1920,bili-1280,bili-sd,audio'));
+  checks.push(check('独立音轨只请求音频', [folded.urls.get('audio')?.video, folded.urls.get('audio')?.audio].join('|'), '|a-main'));
   checks.push(check('foldDash 同档优先 avc', folded.formats[0].vcodec, 'avc1'));
   checks.push(check('foldDash 竖屏用宽×高当标签', folded.formats[2].label, '720×1280'));
   checks.push(check('foldDash 体积 = (视频+音频带宽)×秒/8', folded.formats[0].bytes, 2_660_000));
@@ -526,7 +528,7 @@ export type DownloadResult = BiliSidecarStatus & {
 };
 
 /** 附属产物开关：界面提交任务时带上（与桌面端 `/api/jobs` 的字段同名）。 */
-export type SidecarOptions = { subs?: boolean; danmaku?: boolean; cover?: boolean };
+export type SidecarOptions = { subs?: boolean; subLang?: string; chapters?: boolean; danmaku?: boolean; cover?: boolean };
 
 export type DownloadHooks = {
   onProgress?: (bytes: number, total: number) => void;
@@ -618,8 +620,9 @@ async function downloadMusic(
   return downloadQQ(target, formatId, hooks);
 }
 
-export async function probeAny(text: string) {
+export async function probeAny(text: string, inspectOnly = false) {
   const target = firstUrl(text) || (text || '').trim();
+  if (inspectOnly) requireBili(target);
   const platform = platformOf(target);
   if (platform === 'netease') {
     const started = Date.now();
@@ -628,7 +631,7 @@ export async function probeAny(text: string) {
   }
   if (platform === 'bilibili') {
     const started = Date.now();
-    const result = await probeBilibili(target);
+    const result = await probeBilibili(target, inspectOnly);
     return { ...result, ms: Date.now() - started };
   }
   if (platform === 'kuwo' || platform === 'kugou' || platform === 'qq') {
@@ -696,11 +699,15 @@ export async function downloadAny(
   sidecars: SidecarOptions = {},
 ): Promise<DownloadResult> {
   const target = firstUrl(text) || (text || '').trim();
+  const subLang = subtitleLanguage(sidecars.subLang);
+  if (formatId === 'subtitle' || subLang || sidecars.chapters) requireBili(target);
   const platform = platformOf(target);
   if (platform === 'netease') return downloadNetease(target, formatId, hooks);
   if (platform === 'bilibili') {
     return downloadBilibili(target, formatId, hooks, {
       subs: sidecars.subs,
+      subLang,
+      chapters: sidecars.chapters,
       danmaku: sidecars.danmaku,
     });
   }

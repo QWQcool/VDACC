@@ -107,6 +107,32 @@ bun ts/src/cli.ts get   "<链接>" --limit 2M
 
 > Python 版（tkinter 界面 / `dy_dl.py`）已归档到 `legacy/python/`，不再演进，仅作参考。
 
+## B 站分 P、字幕与章节
+
+网页中粘贴链接，点「查字幕」可直接列出当前分 P 的语言。每一行都能单独查轨和下载 SRT。批量操作先勾选分 P，再选统一语言，必要时逐行调整。多 P 默认只勾当前一集。平台提示需要登录时，可在设置中扫码后重新查询。
+
+```bash
+# 只列当前 P 的语言和章节
+bun ts/src/cli.ts probe "BV15E411p7Da?p=2" --inspect-only --json
+# 只取英文 SRT，无需 ffmpeg
+bun ts/src/cli.ts get "BV15E411p7Da?p=2" --format subtitle --sub-lang en-US --json
+# 音轨加人工中文字幕
+bun ts/src/cli.ts get "BV15E411p7Da?p=1" --format audio --sub-lang zh-CN
+# 正片附带自动选取的字幕，并封装平台提供的章节
+bun ts/src/cli.ts get "BV1d8411e7LV" --subs --chapters
+```
+
+`--sub-lang` 使用当前 P 的 `media.subtitleTracks[].lang` 原值，指定后只取该语言。人工中文 `zh-CN` 和 AI 中文 `ai-zh` 分别保存。省略语言时依次尝试人工中文、其他人工、AI 中文、其他 AI。单取字幕遇到缺轨会明确失败，随媒体下载时缺件原因见 `artifacts`。
+
+章节封装用于桌面视频，`chapterStatus` 和 `chapterCount` 报告实际结果。Android 本地支持查轨和按语言取字幕，需封装章节时可连接电脑。
+
+## 音乐搜索
+
+在桌面网页选择音乐搜索，或运行 `bun ts/src/cli.ts search "晴天 live" --page 1 --page-size 5 --json`。
+默认并行查询网易云、QQ、酷我和酷狗，也可加 `--platform netease`、`qq`、`kuwo` 或 `kugou`。
+按歌手、专辑、时长和版本选中候选，再用条目的 `url` 解析可下载档位。各平台独立分页，某站失败时其他站结果仍可用。
+版本来自标题中的明确标注。试听与付费提示来自目录，未知值为 `null`。在线播放沿用网易云和 QQ 的预览入口。
+
 ## 抖音商城商品（主图视频、商品图、详情长图）
 
 商城分享链接（`v.douyin.com/…` 跳到 `haohuo.jinritemai.com`）与普通短视频**共用短链域名**，
@@ -122,6 +148,7 @@ bun ts/src/cli.ts get   "<链接>" --limit 2M
 bun ts/src/cli.ts probe "https://v.douyin.com/xxxx/"   # 列出可用的视频、主图和详情图
 bun ts/src/cli.ts get   "https://v.douyin.com/xxxx/"   # 下载可用的视频和两组图片
 bun ts/src/cli.ts get   "<链接>" --format shop-images  # 只下图
+bun ts/src/cli.ts get   "<链接>" --images 1,3 --detail-images 2  # 序号从 1 开始
 ```
 
 落盘布局：`下载\<商品标题>\video.mp4` + `下载\<商品标题>\images\01.webp…`
@@ -241,10 +268,11 @@ vdl serve --allow-origin http://localhost:5173   # 允许 infOS 开发源调用
 
 ## 给 Agent 用（MCP）
 
-`ts/src/mcp.ts` 是一个 stdio MCP server，暴露四个工具：
+`ts/src/mcp.ts` 通过 stdio MCP 提供五个工具。
 
 | 工具 | 作用 |
 |---|---|
+| `search` | 分平台搜索音乐，返回可继续解析的链接 |
 | `probe` | 解析链接，列出档位（只读，不下载） |
 | `get` | 下载；`wait_ms` 内完成就直接回路径，否则回 `job_id` |
 | `album` | 专辑/歌单/收藏夹/合集的一批条目（含 `hasMore`） |
@@ -278,6 +306,11 @@ Claude Desktop / Claude Code 的 `mcpServers` 配置（路径换成你的仓库�
 
 **调用示例**
 
+- 只取某一集的字幕，先调用 `probe {"url":"BV15E411p7Da?p=2","inspect_only":true}`，再调用 `get {"url":"BV15E411p7Da?p=2","format_id":"subtitle","sub_lang":"en-US"}`。
+- 搜索音乐可用 `search {"query":"晴天","platform":"qq","page":1,"pageSize":5}`。
+- 商城选图用 `get` 的 `image_indices` 和 `detail_indices`。失败时用 `jobs {"action":"retry","id":"<job_id>","image_kind":"detail_image","image_index":2}` 单独重试。商品清单换序导致原素材不匹配时需重新选择。
+- 队列会核对同链接最近任务的选项、清单和本地文件。符合条件时复用已完成任务。要重新检查来源可传 `force:true`，引擎仍可复用已存在的文件。
+
 1. `probe {"url":"<视频链接>"}`。多 P 取目标 `parts[].url`。按 `available`、实际标签、格式、码率及警告选档，`id` 用于传参。
 2. `get {"url":"<分P链接>","format_id":"<档位ID>","subs":true,"wait_ms":30000}`。收到 `job_id` 时，用 `jobs {"id":"<job_id>"}` 续查。
 3. 主任务完成后读 `artifacts`。每项标明种类、来源平台和 ID、请求及实际档位。保存成功时读绝对路径、扩展名和字节数，缺件时读 `reason`。清单记录交付时的状态。旧任务可能缺少清单，可继续读 `path` 和已有附属字段。
@@ -304,7 +337,7 @@ VDACC\
 │  │  ├─ core\        契约层：types / platform / config / http / progress / cancel / rate
 │  │  └─ engines\     douyin / netease / qq / kuwo / kugou / bilibili(_api) / generic(yt-dlp)
 │  ├─ tests\          bun test
-│  └─ src\mcp.ts      MCP server（stdio，四个工具）
+│  └─ src\mcp.ts      MCP server（stdio，五个工具）
 ├─ web\               Vue 3 界面（默认入口 /）
 ├─ legacy\python\     Python 归档：vdl / skill / tests / tools / dy_* / VDACC.bat（冻结）
 ├─ docs\              CHANGELOG.md / music-channels.md / design\

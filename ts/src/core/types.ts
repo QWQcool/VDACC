@@ -8,9 +8,31 @@ export interface Config {
   ytdlpSha256?: string;
 }
 
-export interface DownloadOptions {
+export type ShopImageKind = 'image' | 'detail_image';
+
+export interface ShopSelection {
+  imageIndices?: number[];
+  detailIndices?: number[];
+  /** 预览或重试时锁定素材，防止同一序号在两次抓取间指向别的图片。 */
+  imageKeys?: Record<string, string>;
+}
+
+export interface ShopPicture {
+  kind: ShopImageKind;
+  index: number;
+  imageKey: string;
+  path: string | null;
+  skipped: boolean;
+  reason?: string;
+  code?: string;
+}
+
+export interface DownloadOptions extends ShopSelection {
   cover?: boolean;
   subs?: boolean;
+  /** B 站原始语言码。省略时自动优选，指定时不切换到另一种语言或 AI 轨。 */
+  subLang?: string;
+  chapters?: boolean;
   danmaku?: boolean;
   /** 网易云：只取歌词，不下载音频（任务级别） */
   lyricsOnly?: boolean;
@@ -45,6 +67,10 @@ export interface DownloadArtifact extends Omit<ArtifactSource, 'primary'> {
   reason: string | null;
   cid?: number | null;
   language?: string | null;
+  index?: number;
+  imageKey?: string;
+  skipped?: boolean;
+  code?: string;
 }
 
 export interface LyricOutputs {
@@ -67,8 +93,16 @@ export function shopImageFields(result: Partial<ShopImageFiles>): Partial<ShopIm
   return imageFiles ? { imageFiles, detailImageFiles, imageBytes } : {};
 }
 
-export type SubtitleStatus = 'not_requested' | 'unsupported' | 'saved' | 'no_tracks' | 'request_failed'
+export type SubtitleStatus = 'not_requested' | 'unsupported' | 'saved' | 'no_tracks' | 'login_required' | 'language_unavailable' | 'request_failed'
   | 'identity_mismatch' | 'invalid_timeline' | 'invalid_content' | 'write_failed';
+
+export interface BiliChapter { title: string; startMs: number; endMs: number }
+export interface BiliSubtitleTrack { lang: string; label: string; ai: boolean }
+export interface BiliChapterResult {
+  chapterStatus: 'not_requested' | 'embedded' | 'unavailable' | 'unsupported' | 'failed';
+  chapterCount: number;
+  chapterReason: string | null;
+}
 
 /** 旧任务可能没有这些字段。已尝试但没有产物时保留 null 和 0，供调用方区分。 */
 export interface BiliSidecarStatus {
@@ -88,7 +122,7 @@ export interface BiliSidecarStatus {
   danmakuAssReason?: string | null;
 }
 
-export interface Job extends DownloadOptions, BiliSidecarStatus, Partial<ShopImageFiles> {
+export interface Job extends DownloadOptions, BiliSidecarStatus, Partial<BiliChapterResult>, Partial<ShopImageFiles> {
   /** 旧历史和未完成任务没有清单，不能凭目录里的同名文件推断。 */
   artifacts?: DownloadArtifact[];
   id: string;
@@ -138,6 +172,13 @@ export interface Media {
   source_url: string;
   platform: string;
   parts: Part[];
+  /** B 站仅查询当前 P，切换分 P 后按对应 URL 重新获取。 */
+  cid?: number;
+  subtitleTracks?: BiliSubtitleTrack[];
+  subtitleStatus?: 'available' | SubtitleStatus;
+  subtitleReason?: string;
+  chapters?: BiliChapter[];
+  chapterReason?: string;
   /** 简介/描述。只用于界面展示，不参与命名，也不保证所有平台都有。 */
   desc?: string;
   /**
@@ -146,6 +187,7 @@ export interface Media {
    */
   images?: string[];
   detailImages?: string[];
+  imageKeys?: Record<string, string>;
 }
 
 export interface Format {
@@ -171,6 +213,42 @@ export type AudioFormat = Pick<Format, 'id' | 'label' | 'ext' | 'bitrate'>;
 
 export function audioFormat({ id, label, ext, bitrate }: Format): AudioFormat {
   return { id, label, ext, bitrate };
+}
+
+export const MUSIC_SITES = ['netease', 'qq', 'kuwo', 'kugou'] as const;
+export type MusicSite = typeof MUSIC_SITES[number];
+
+export interface MusicCandidate {
+  platform: MusicSite;
+  id: string;
+  url: string;
+  title: string;
+  artist: string | null;
+  album: string | null;
+  version: string | null;
+  duration_ms: number | null;
+  /** 搜索目录提供的标记。用户当前能否播放或下载某档位，需要另行 probe。 */
+  previewHint: 'clip_listed' | null;
+  rightsHint: 'subscription' | 'paid' | 'paid_download' | null;
+}
+
+export interface MusicSearchGroup {
+  platform: MusicSite;
+  total: number | null;
+  nextPage: number | null;
+  tracks: MusicCandidate[];
+  dropped: number;
+  error: ErrorBody | null;
+}
+
+export interface MusicSearchResult {
+  schema: 2;
+  ok: boolean;
+  query: string;
+  page: number;
+  pageSize: number;
+  groups: MusicSearchGroup[];
+  error: ErrorBody | null;
 }
 
 export interface ErrorBody {

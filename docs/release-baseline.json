@@ -1,20 +1,20 @@
 {
-  "version": "4.0.0",
+  "version": "4.1.0",
   "packages": {
     "video-acquire-ts": {
-      "totalBytes": 115335932,
-      "zipBytes": 54748340,
+      "totalBytes": 115342325,
+      "zipBytes": 54750937,
       "files": {
-        "README.txt": 764,
-        "vdl.exe": 115335168
+        "README.txt": 1013,
+        "vdl.exe": 115341312
       }
     },
     "vdacc-mcp": {
-      "totalBytes": 116136278,
-      "zipBytes": 55209343,
+      "totalBytes": 116174857,
+      "zipBytes": 55221389,
       "files": {
-        "README.txt": 854,
-        "vdacc-mcp.exe": 116135424
+        "README.txt": 1033,
+        "vdacc-mcp.exe": 116173824
       }
     }
   }

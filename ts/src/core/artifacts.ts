@@ -1,7 +1,7 @@
 import { statSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
 import type {
-  ArtifactKind, ArtifactSource, BiliSidecarStatus, DownloadArtifact, DownloadOptions, Job, LyricOutputs, ShopImageFiles,
+  ArtifactKind, ArtifactSource, BiliSidecarStatus, DownloadArtifact, DownloadOptions, Job, LyricOutputs, ShopImageFiles, ShopPicture,
 } from './types';
 
 interface Sidecars extends BiliSidecarStatus {
@@ -10,6 +10,7 @@ interface Sidecars extends BiliSidecarStatus {
 
 export interface ArtifactInput extends Sidecars, Partial<ShopImageFiles> {
   source: ArtifactSource;
+  pictures?: ShopPicture[];
   path: string;
   cover?: string | null;
   coverReason?: string;
@@ -49,7 +50,7 @@ function recorder(source: ArtifactSource, requested: string | null, cid?: number
 }
 
 function addSidecars(add: ReturnType<typeof recorder>['add'], out: Sidecars, opts: DownloadOptions) {
-  if (opts.subs) add('subtitle', out.srt, out.srtReason).language = out.srtLang ?? null;
+  if (opts.subs || opts.subLang) add('subtitle', out.srt, out.srtReason).language = out.srtLang ?? opts.subLang ?? null;
   if (opts.danmaku) {
     add('danmaku_xml', out.danmaku, out.danmakuReason);
     add('danmaku_ass', out.danmakuAss, out.danmakuAssReason || out.danmakuReason);
@@ -60,10 +61,17 @@ function addSidecars(add: ReturnType<typeof recorder>['add'], out: Sidecars, opt
 export function buildArtifacts(out: ArtifactInput, requested: string | null, opts: DownloadOptions): DownloadArtifact[] {
   const { files, add } = recorder(out.source, requested, out.srtCid);
   if (out.source.primary) add(out.source.primary, out.path);
-  for (const path of out.imageFiles || []) add('image', path, null, 'shop-images');
-  for (const path of out.detailImageFiles || []) add('detail_image', path, null, 'shop-detail');
+  if (out.pictures) {
+    for (const picture of out.pictures) {
+      const { kind, path, reason, ...details } = picture;
+      Object.assign(add(kind, path, reason, kind === 'image' ? 'shop-images' : 'shop-detail'), details);
+    }
+  } else {
+    for (const path of out.imageFiles || []) add('image', path, null, 'shop-images');
+    for (const path of out.detailImageFiles || []) add('detail_image', path, null, 'shop-detail');
+  }
   if (opts.cover) add('cover', out.cover, out.coverReason);
-  addSidecars(add, out, opts);
+  addSidecars(add, out, { ...opts, subs: opts.subs || requested === 'subtitle' });
   if (out.lyrics || opts.lyricsOnly) add('lyrics', out.lyrics?.original, out.lyrics?.reason);
   if (opts.lyricsTranslate) add('lyrics_translation', out.lyrics?.translation, out.lyrics?.translationReason);
   return files;
@@ -76,7 +84,7 @@ export function refreshArtifacts(job: Job, out: Sidecars & { sourceId: string | 
     platform: 'bilibili', sourceId: out.sourceId, actualFormat: main?.actualFormat ?? null, primary: null,
   };
   const { files, add } = recorder(source, job.formatId, out.srtCid);
-  addSidecars(add, out, { subs: true, danmaku: job.danmaku === true });
+  addSidecars(add, out, { subs: true, subLang: job.subLang, danmaku: job.danmaku === true });
   const replaced = new Set(files.map(file => file.kind));
   const retained = job.artifacts?.filter(file => !replaced.has(file.kind)) ?? [];
   if (!job.artifacts && job.path) {

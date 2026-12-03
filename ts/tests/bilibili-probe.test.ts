@@ -239,7 +239,8 @@ describe('B站 probe：档位、音轨与接口错误', () => {
     expect(out.warnings.join(' ')).toContain('ffmpeg');
     expect(out.srtStatus).toBe('not_requested');
     const again = await getBilibiliApi(BVID, 'audio', outDir, { subs: true, danmaku: true });
-    expect(again).toMatchObject({ skipped: true, srtStatus: 'unsupported', srt: null, srtCount: 0 });
+    // 该桩缺少 aid，音频已存在时仍尝试取字幕，并报告无法核对身份。
+    expect(again).toMatchObject({ skipped: true, srtStatus: 'identity_mismatch', srt: null, srtCount: 0 });
     expect(again.warnings.join(' ')).toContain('仅音频档下载时不取弹幕');
   });
 

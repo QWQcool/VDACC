@@ -414,6 +414,20 @@ describe('预览地址：作用域机制（/api/preview 依赖它）', () => {
     expect(src).toContain(CDN);
   });
 
+  test('网易云 HTTP 音乐 CDN 预览升级 HTTPS，保留路径与查询参数', async () => {
+    const url = 'http://m701.music.126.net/audio/track.mp3?part=1';
+    stubDetail();
+    stubUrls({ 320000: urlBody([{ br: 320000, url, size: 9_600_000 }]) });
+    routes.push({
+      name: 'cdn-head', match: (target, init) => target === url && init?.method === 'HEAD',
+      handle: () => new Response(null, { headers: { 'content-length': '9600000' } }),
+    });
+    await runOperation(async () => {
+      await probeNetease(SID);
+      expect(previewNetease('exhigh')).toBe('https://m701.music.126.net/audio/track.mp3?part=1');
+    });
+  });
+
   test('作用域外取不到（说明必须共用同一个 runOperation）', () => {
     expect(() => previewNetease('exhigh')).toThrow(/作用域/);
   });

@@ -1,15 +1,18 @@
 import { resolve } from 'node:path';
 import { getDouyin, probeDouyin } from './engines/douyin';
-import { getShop, probeShop } from './engines/douyin_shop';
+import { getShop, probeShop, ShopImageError } from './engines/douyin_shop';
+import { imageIndices } from './core/shop_selection';
 import { resolveTarget } from './core/dispatch';
 import { MAX_ALBUM_TRACKS, planAlbum } from './core/album';
 import {
   albumTracks as neteaseAlbum, playlistTracks as neteasePlaylist,
   expandShortLink, getNetease, probeNetease,
 } from './engines/netease';
-import { getBilibiliApi, probeBilibiliApi } from './engines/bilibili_api';
+import { getBilibiliApi, inspectBilibiliApi, probeBilibiliApi } from './engines/bilibili_api';
+import { requireBili } from './core/bili_options';
 import { albumTracks as qqAlbum, playlistTracks as qqPlaylist, getQQ, probeQQ } from './engines/qq';
 import { getKuwo, probeKuwo } from './engines/kuwo';
+import { searchMusic } from './engines/music_search';
 import { albumTracks as kugouAlbum, playlistTracks as kugouPlaylist, getKugou, probeKugou } from './engines/kugou';
 import { downloaderFor, musicDownloadPlatforms } from './engines/downloaders';
 import { canHandle as canSniff, getSniff, probeSniff } from './engines/sniff';
@@ -20,27 +23,27 @@ import { platformOf } from './core/platform';
 import { parseLimit, setLimitBytesPerSec } from './core/rate';
 import { genericInstalled, getGeneric, probeGeneric } from './engines/generic';
 import type { ProbeResult } from './core/types';
-import { cliOptions, downloadJson } from './core/cli_download';
+import { cliOptions, downloadJson, positionalArgs } from './core/cli_download';
 
 const argv = Bun.argv.slice(2);
 const cmd = argv[0] || '';
-const positional = argv.slice(1).filter((a) => !a.startsWith('-'));
+const positional = positionalArgs(argv);
 const flag = (name: string, def: string | null = null) => {
   const i = argv.indexOf(name);
   return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith('-') ? argv[i + 1] : def;
 };
 const has = (name: string) => argv.includes(name);
-const opts = cliOptions(argv);
 const outDir = resolve(flag('-o', '下载') || '下载');
 const formatId = flag('--format');
-const lyricOptions = { lyricsOnly: opts.lyricsOnly, translateLyrics: opts.lyricsTranslate };
 
 /** 参数拼错时给出提示，避免把下载文件写到用户没预期的默认目录。 */
 const KNOWN_FLAGS = new Set([
+  '--inspect-only', '--sub-lang', '--chapters',
+  '--images', '--detail-images',
   '--json', '--limit', '--album', '--playlist', '--offset', '--dry-run', '--format', '--cover',
   '--subs', '--danmaku', '--lyrics', '--lyrics-translate',
   '--status', '--offline', '--clear', '--renew', '--qr', '--timeout',
-  '--help', '-h', '-o',
+  '--help', '-h', '-o', '--platform', '--page', '--page-size',
 ]);
 /** 常见手误 → 正确写法。只放**确定**的映射，不猜。 */
 const FLAG_TYPOS: Record<string, string> = {
@@ -94,6 +97,10 @@ function human(res: ProbeResult) {
     netease: '网易云', qq: 'QQ音乐', kuwo: '酷我', kugou: '酷狗', sniff: '直链',
   };
   console.log(m.title);
+  if (m.cid) console.log(`  CID ${m.cid}`);
+  for (const track of m.subtitleTracks || []) console.log(`  字幕 ${track.lang}  ${track.label}`);
+  if (m.subtitleReason) console.log(`  字幕 ${m.subtitleReason}`);
+  if (m.chapters?.length) console.log(`  可封装章节 ${m.chapters.length} 段`);
   console.log(`  ${m.author || '未知作者'} · ${PLATFORM_LABEL[m.platform] || m.platform} / ${res.engine}`);
   for (const f of res.formats) {
     const size = f.bytes ? `${(f.bytes / 1048576).toFixed(2)} MB` : '未知';
@@ -107,6 +114,37 @@ function human(res: ProbeResult) {
 }
 
 async function main() {
+  if (cmd === 'search') {
+    try {
+      const result = await searchMusic({
+        query: positional.join(' '),
+        platform: has('--platform') ? flag('--platform') : undefined,
+        page: has('--page') ? Number(flag('--page')) : undefined,
+        pageSize: has('--page-size') ? Number(flag('--page-size')) : undefined,
+      });
+      if (has('--json')) console.log(JSON.stringify(result, null, 2));
+      else {
+        const rights = { subscription: '会员标记', paid: '付费标记', paid_download: '付费下载标记' };
+        for (const group of result.groups) {
+          const next = group.nextPage ? ` · 下一页 --page ${group.nextPage}` : '';
+          console.log(`${group.platform} · 第 ${result.page} 页 · 本页 ${group.tracks.length} 首${next}`);
+          if (group.error) console.error(`  [${group.error.code}] ${group.error.message}`);
+          for (const track of group.tracks) {
+            const seconds = track.duration_ms ? Math.round(track.duration_ms / 1000) + ' 秒' : '';
+            console.log('  ' + [track.title, track.artist, track.album, seconds,
+              track.previewHint && '目录列有试听片段', track.rightsHint && rights[track.rightsHint]].filter(Boolean).join(' · '));
+            console.log('  ' + track.url);
+          }
+        }
+      }
+      process.exit(result.ok ? 0 : 1);
+    } catch (err) {
+      const { error } = fail('music', 'search', err);
+      if (has('--json')) console.log(JSON.stringify({ schema: 2, ok: false, groups: [], error }));
+      else console.error(error.message);
+      process.exit(error.code === 'bad_input' ? 2 : 1);
+    }
+  }
   if (cmd === 'doctor') {
   const report = await runDoctor();
   if (has('--json')) {
@@ -227,8 +265,9 @@ if (cmd === 'auth') {
   const url = positional[0];
   if (!url || !['probe', 'get'].includes(cmd)) {
     console.error('用法: bun src/cli.ts probe|get <url> [--format id] [-o dir] [--limit 2M] [--json]'
-    + ' [--album|--playlist [--offset N]] [--subs] [--danmaku]'
-    + ' [--lyrics [--lyrics-translate]]');
+    + ' [--album|--playlist [--offset N]] [--inspect-only] [--subs] [--sub-lang 语言码] [--format subtitle] [--chapters] [--danmaku]'
+    + ' [--lyrics [--lyrics-translate]] [--images 1,3] [--detail-images 2]'
+    + '\n      bun src/cli.ts search "<关键词>" [--platform all|netease|qq|kuwo|kugou] [--page N] [--page-size N] [--json]');
     process.exit(2);
   }
 
@@ -251,12 +290,26 @@ if (cmd === 'auth') {
   }
 
   try {
+    const opts = cliOptions(argv);
+    const lyricOptions = { lyricsOnly: opts.lyricsOnly, translateLyrics: opts.lyricsTranslate };
+    if (has('--inspect-only') || formatId === 'subtitle' || opts.subLang || opts.chapters) requireBili(url);
+    if (has('--inspect-only') && cmd !== 'probe') throw new VdlError('bad_input', '--inspect-only 只用于 probe，单取字幕请用 get --format subtitle');
     if (cmd === 'probe') {
-      const res = await probe(url);
+      const res = has('--inspect-only') ? await inspectBilibiliApi(url) : await probe(url);
       if (has('--json')) console.log(JSON.stringify(res, null, 2));
       else human(res);
       process.exit(res.ok ? 0 : 1);
     }
+
+    const indices = (key: string) => {
+      if (!has(key)) return;
+      const value = flag(key) || '';
+      if (!/^\d+(,\d+)*$/.test(value)) throw new VdlError('bad_input', key + ' 需要逗号分隔的序号，例如 1,3');
+      return imageIndices(value.split(',').map(Number));
+    };
+    const selection = { imageIndices: indices('--images'), detailIndices: indices('--detail-images') };
+    const selecting = !!(selection.imageIndices || selection.detailIndices);
+    if (selecting && (has('--album') || has('--playlist'))) throw new VdlError('bad_input', '选图只支持商城商品');
 
     // 专辑 / 歌单批量：显式 --album / --playlist 才走这条路，默认仍然是单曲/单视频。
     // 歌单链接（路径里带 playlist）粘给 --album 也认——用户不需要先分清两者。
@@ -342,6 +395,7 @@ if (cmd === 'auth') {
     const resolvedTarget = await resolveTarget(url);
     const platform = resolvedTarget.platform;
     const target = resolvedTarget.target;
+    if (selecting && platform !== 'douyin-shop') throw new VdlError('bad_input', '选图只支持商城商品');
     if (['douyin', 'douyin-shop', 'bilibili', 'netease', 'qq', 'kuwo', 'kugou'].includes(platform)) {
       if ((has('--subs') || has('--danmaku')) && platform !== 'bilibili') {
         console.error(`--subs / --danmaku 目前只支持 B站，${platform} 会忽略这些参数`);
@@ -352,7 +406,7 @@ if (cmd === 'auth') {
       const out = platform === 'douyin'
         ? await getDouyin(target, formatId, outDir, opts)
         : platform === 'douyin-shop'
-          ? await getShop(target, formatId, outDir)
+          ? await getShop(target, formatId, outDir, selection)
           : platform === 'netease'
           ? await getNetease(url, formatId, outDir, lyricOptions)
           : platform === 'qq'
@@ -370,9 +424,15 @@ if (cmd === 'auth') {
           ? `${(out.bytes / 1048576).toFixed(2)} MB`
           : `${Math.max(1, Math.round(out.bytes / 1024))} KB`;
         console.log(`${out.skipped ? '已存在' : '完成'} ${out.path} (${size})`);
+        if ('pictures' in out) {
+          for (const file of out.pictures) {
+            const group = file.kind === 'image' ? '商品图' : '详情图';
+            console.log(`${group} ${file.index} ${file.skipped ? '已存在' : '已保存'} ${file.path}`);
+          }
+        }
         if ('actualFormat' in out && out.actualFormat) console.log(`音质 ${out.actualFormat.label}（${out.actualFormat.ext}）`);
         if ('warnings' in out) for (const warning of out.warnings) console.error(`提示：${warning}`);
-        if (has('--subs') && 'srtStatus' in out && out.srtStatus !== 'unsupported') {
+        if ((opts.subs || formatId === 'subtitle') && 'srtStatus' in out && out.srtStatus !== 'unsupported') {
           const { srt, srtLang: lang, srtReason: reason } = out;
           if (srt) {
             const kind = lang && /^ai-/i.test(lang) ? 'AI 自动生成' : '人工';
@@ -425,6 +485,13 @@ if (cmd === 'auth') {
     process.exit(3);
   } catch (err) {
     const body = fail(platformOf(url), 'ts-spike', err);
+    if (err instanceof ShopImageError) {
+      const result = downloadJson(err.result, formatId, cliOptions(argv));
+      Object.assign(body, result, { ok: false, platform: 'douyin-shop' });
+      if (!has('--json')) {
+        for (const file of result.artifacts) console.error(file.kind, file.index || '', file.path || file.reason);
+      }
+    }
     if (has('--json')) console.log(JSON.stringify(body, null, 2));
     else {
       console.error(`${(err as Error).message}`);

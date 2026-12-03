@@ -17,13 +17,13 @@ import { UA, request } from '../../../../ts/src/core/http';
 import { loggedIn } from './account';
 import { VdlError } from '../../../../ts/src/core/errors';
 import { safeName } from '../../../../ts/src/core/naming';
-import { format, type Format, type Part, type ProbeResult } from '../../../../ts/src/core/types';
+import { format, type BiliChapterResult, type Format, type ProbeResult } from '../../../../ts/src/core/types';
 import { call } from '../shims/bridge';
 import { startTransfer } from '../shims/transfer';
 import { writeTextAndPublish } from './staging';
 
-import { resolveBiliTarget, selectPage, type BilibiliTarget } from '../../../../ts/src/engines/bilibili_target';
-import { noSubtitle, saveBiliSubtitle, type SubtitleTarget } from '../../../../ts/src/engines/bilibili_subtitles';
+import { biliStem, loadBiliMedia } from '../../../../ts/src/engines/bilibili_target';
+import { inspectPlayer, noSubtitle, saveBiliSubtitle, subtitleSuffix, type SubtitleTarget } from '../../../../ts/src/engines/bilibili_subtitles';
 import type { SubtitleResult } from '../../../../ts/src/engines/bilibili_subtitles';
 export { parseTarget, type BilibiliTarget } from '../../../../ts/src/engines/bilibili_target';
 export { srtTime, toSrt } from '../../../../ts/src/engines/bilibili_subtitles';
@@ -107,6 +107,14 @@ export function foldDash(
   const preferred = formats.find((f) => f.width === 1920)
     || formats.find((f) => f.width <= 1920) || formats[0];
   if (preferred) preferred.recommended = true;
+  const audio = bestAudio?.baseUrl || bestAudio?.base_url;
+  if (audio) {
+    formats.push(format({
+      id: 'audio', label: '仅音频', ext: 'm4a', acodec: String(bestAudio.codecs || '').split('.')[0],
+      bytes: Math.round(Number(bestAudio.bandwidth || 0) * seconds / 8) || null,
+    }));
+    urls.set('audio', { video: '', audio });
+  }
   return { formats, urls };
 }
 
@@ -156,114 +164,28 @@ export type BilibiliProbeInternal = {
   sub: SubtitleTarget;
 };
 
-/** 内部 probe：下载要用同一份地址表与字幕上下文，所以不拆成两个函数。 */
+/** 桌面与手机共用分 P 定位。下载时仅按需查询字幕，地址表不进入探测结果。 */
 export async function probeImpl(input: string): Promise<BilibiliProbeInternal> {
-  const target = await resolveBiliTarget(input);
-  return target.kind === 'video' ? probeVideo(target) : probeBangumi(target);
-}
-
-/** 对外 probe：只返回契约形状，地址表不外泄（下载时内部重新 probe）。 */
-export async function probeBilibili(input: string): Promise<ProbeResult> {
-  return (await probeImpl(input)).probe;
-}
-
-async function probeVideo(target: Extract<BilibiliTarget, { kind: 'video' }>): Promise<BilibiliProbeInternal> {
-  const query = target.bvid ? 'bvid=' + target.bvid : 'aid=' + target.aid;
-  const view = await apiJson('/x/web-interface/view?' + query, 'https://www.bilibili.com/');
-  const { bvid, cid, fallbackMs, parts, sourceUrl } = selectPage(view, target);
-  const referer = sourceUrl;
-
-  const play = await apiJson(
-    `/x/player/playurl?bvid=${bvid}&cid=${cid}&qn=120&fnval=4048&fourk=1`, referer);
-  if (!play?.dash) {
-    throw new VdlError('no_stream', '没有 DASH 流（可能需要登录或该视频受限）',
-      '该视频可能需要登录或更高权益：在「设置 → 账号」登录 B站 后重试（桌面端也可 vdl auth bilibili）');
-  }
-
-  const durationMs = Number(play.timelength || 0) || fallbackMs;
-  const { formats, urls } = foldDash(play.dash, durationMs);
-  if (!formats.length) throw new VdlError('no_stream', '没有视频轨');
-
-  if (parts.length === 1) parts[0].duration_ms = durationMs;
-
-  const probe: ProbeResult = {
-    schema: 2,
-    ok: true,
-    platform: 'bilibili',
-    engine: 'bilibili-api-mobile',
-    media: {
-      id: bvid,
-      title: view.title || 'B站视频',
-      author: view.owner?.name || '',
-      duration_ms: durationMs || null,
-      thumbnail: view.pic || '',
-      source_url: sourceUrl,
-      platform: 'bilibili',
-      parts,
-    },
-    formats,
-    warnings: await dashWarnings(play.dash),
-    error: null,
-  };
-  return { probe, urls, sub: { bvid, cid, aid: Number(view.aid), durationMs } };
-}
-
-async function probeBangumi(target: Exclude<BilibiliTarget, { kind: 'video' }>): Promise<BilibiliProbeInternal> {
-  const query = target.kind === 'ep' ? `ep_id=${target.epId}` : `season_id=${target.seasonId}`;
-  const referer = target.kind === 'ep'
-    ? `https://www.bilibili.com/bangumi/play/ep${target.epId}`
-    : `https://www.bilibili.com/bangumi/play/ss${target.seasonId}`;
-
-  const season = await apiJson(`/pgc/view/web/season?${query}`, referer);
-  const episodes: any[] = season.episodes || [];
-  if (!episodes.length) throw new VdlError('no_stream', '这个番剧没有可播放的剧集');
-
-  const index = target.kind === 'ep'
-    ? episodes.findIndex((e) => String(e.id) === target.epId)
-    : 0;
-  if (index < 0) throw new VdlError('not_found', '番剧中找不到指定剧集');
-  const ep = episodes[index];
-  const epReferer = `https://www.bilibili.com/bangumi/play/ep${ep.id}`;
-
-  const play = await apiJson(
-    `/pgc/player/web/v2/playurl?ep_id=${ep.id}&fnval=12240&fourk=1`, epReferer);
+  const { probe, sub, playPath } = await loadBiliMedia(input, apiJson, true);
+  const media = probe.media!;
+  const play = await apiJson(playPath, media.source_url);
   const dash = play?.video_info?.dash || play?.dash;
-  if (!dash) {
-    throw new VdlError('no_stream', '没有 DASH 流（可能需要大会员或该集受限）');
-  }
+  if (!dash) throw new VdlError('no_stream', '没有 DASH 流（可能需要登录或该视频受限）',
+    '按平台提示检查账号和稿件状态');
+  const playMs = Number(play.timelength || 0);
+  sub.durationMs = sub.epId ? sub.durationMs || playMs : playMs || sub.durationMs;
+  media.duration_ms = sub.durationMs || null;
+  if (media.parts.length === 1) media.parts[0].duration_ms = sub.durationMs;
+  const { formats, urls } = foldDash(dash, sub.durationMs);
+  if (!formats.length) throw new VdlError('no_stream', '没有可用轨道');
+  probe.formats = formats;
+  probe.warnings = await dashWarnings(dash);
+  return { probe, urls, sub };
+}
 
-  const durationMs = Number(ep.duration || 0) || Number(play.timelength || 0);
-  const { formats, urls } = foldDash(dash, durationMs);
-  if (!formats.length) throw new VdlError('no_stream', '没有视频轨');
-
-  const parts: Part[] = episodes.map((e, i) => ({
-    index: i + 1,
-    title: e.long_title || e.title || `EP${i + 1}`,
-    duration_ms: Number(e.duration || 0),
-    url: `https://www.bilibili.com/bangumi/play/ep${e.id}`,
-    selected: i === index,
-  }));
-
-  const probe: ProbeResult = {
-    schema: 2,
-    ok: true,
-    platform: 'bilibili',
-    engine: 'bilibili-pgc-mobile',
-    media: {
-      id: `ep${ep.id}`,
-      title: season.season_title || 'B站番剧',
-      author: '',
-      duration_ms: durationMs || null,
-      thumbnail: season.cover || ep.cover || '',
-      source_url: epReferer,
-      platform: 'bilibili',
-      parts,
-    },
-    formats,
-    warnings: await dashWarnings(dash),
-    error: null,
-  };
-  return { probe, urls, sub: { epId: String(ep.id), cid: Number(ep.cid) || undefined, durationMs } };
+export async function probeBilibili(input: string, inspectOnly = false): Promise<ProbeResult> {
+  const { probe, sub } = inspectOnly ? await loadBiliMedia(input, apiJson, true) : await probeImpl(input);
+  return inspectPlayer(probe, sub, apiJson);
 }
 
 /* ───────────────────────────── 大小探测与进度 ───────────────────────────── */
@@ -337,12 +259,14 @@ export type BilibiliDownloadHooks = {
 
 export type BilibiliDownloadOptions = {
   subs?: boolean;
+  subLang?: string;
+  chapters?: boolean;
   danmaku?: boolean;
   /** 超过这个字节数就拆轨（默认 150MB） */
   maxMuxBytes?: number;
 };
 
-export type BilibiliDownloadResult = SubtitleResult & {
+export type BilibiliDownloadResult = SubtitleResult & BiliChapterResult & {
   path: string;
   bytes: number;
   name: string;
@@ -417,26 +341,53 @@ export async function downloadBilibili(
   options: BilibiliDownloadOptions = {},
 ): Promise<BilibiliDownloadResult> {
   const started = Date.now();
+  const warnings: string[] = [];
+  const chapters: BiliChapterResult = options.chapters
+    ? { chapterStatus: 'unsupported', chapterCount: 0, chapterReason: '手机本地模式暂不支持章节封装，请使用桌面视频档' }
+    : { chapterStatus: 'not_requested', chapterCount: 0, chapterReason: null };
+  if (chapters.chapterReason) warnings.push(chapters.chapterReason);
+
+  async function publishSubtitle(sub: SubtitleTarget, name: string) {
+    let bytes = 0;
+    const subtitle = await saveBiliSubtitle(sub, apiJson, async text => {
+      const saved = await writeTextAndPublish(name, text);
+      bytes = saved.bytes;
+      return saved.path;
+    }, options.subLang);
+    if (subtitle.srt && /^ai-/i.test(subtitle.srtLang || '')) {
+      warnings.push('字幕来自平台 AI 自动生成（' + subtitle.srtLang + '），可能与音频不完全一致');
+    }
+    return { subtitle, bytes };
+  }
+
+  if (formatId === 'subtitle') {
+    const { probe, sub } = await loadBiliMedia(input, apiJson, true);
+    const name = biliStem(probe.media!) + '_subtitle' + subtitleSuffix(options.subLang);
+    const { subtitle, bytes } = await publishSubtitle(sub, name);
+    if (!subtitle.srt) throw new VdlError(subtitle.srtStatus, subtitle.srtReason || '字幕获取失败');
+    return {
+      path: subtitle.srt, bytes, name, label: '仅字幕', resumeFrom: 0, ms: Date.now() - started,
+      warnings, ...subtitle, ...chapters, danmakuCount: 0, muxed: false,
+    };
+  }
+
   const { probe, urls, sub } = await probeImpl(input);
   const fmt = chooseFormat(probe.formats, formatId);
   const pick = urls.get(fmt.id);
-  if (!pick?.video) throw codedError('no_stream', '该档位没有可用地址');
-
-  const selected = probe.media!.parts.find((p) => p.selected);
-  const suffix = probe.media!.parts.length > 1 && selected
-    ? `_${probe.media!.id.startsWith('ep') ? 'EP' : 'P'}${selected.index}` : '';
-  const stem = `${probe.media!.id}_${safeName(probe.media!.title)}${suffix}`
-    + `_${safeName(fmt.label, 16, fmt.id)}`;
-  const name = `${stem}.mp4`;
-  const warnings: string[] = [];
+  const audioOnly = fmt.id === 'audio';
+  const mainUrl = audioOnly ? pick?.audio : pick?.video;
+  if (!mainUrl) throw codedError('no_stream', '该档位没有可用地址');
+  const secondUrl = audioOnly ? '' : pick?.audio || '';
+  const stem = biliStem(probe.media!) + '_' + safeName(fmt.label, 16, fmt.id);
+  const name = stem + (audioOnly ? '.m4a' : '.mp4');
 
   // 分母优先用 Range 探到的真实字节（playurl 的带宽估算在带宽缺失时会先到 100% 再回落）
   const [vPlanned, aPlanned] = await Promise.all([
-    probeStreamSize(pick.video),
-    pick.audio ? probeStreamSize(pick.audio) : Promise.resolve(0),
+    probeStreamSize(mainUrl),
+    secondUrl ? probeStreamSize(secondUrl) : Promise.resolve(0),
   ]);
   let planned = 0;
-  if (vPlanned) planned = pick.audio ? (aPlanned ? vPlanned + aPlanned : 0) : vPlanned;
+  if (vPlanned) planned = secondUrl ? (aPlanned ? vPlanned + aPlanned : 0) : vPlanned;
   if (!planned) planned = fmt.bytes || 0;
 
   let base = 0;
@@ -453,22 +404,22 @@ export async function downloadBilibili(
     onProgress: sink,
   });
 
-  const vName = `${name}.video`;
+  const vName = audioOnly ? name : `${name}.video`;
   const aName = `${name}.audio`;
 
-  const vHandle = await startTransfer(transferOptions(pick.video, vName));
+  const vHandle = await startTransfer(transferOptions(mainUrl, vName));
   hooks.onReady?.(vHandle.jobId, vHandle.resumeFrom);
   const vOut = await vHandle.done;
   // 校验必须在合并之前：合并成功只说明封装跑通了，不说明内容完整
   if (vPlanned > 0 && vOut.bytes < vPlanned * 0.95) {
-    throw codedError('incomplete_media', `视频轨只拿到 ${vOut.bytes} 字节，探测到 ${vPlanned} 字节`,
+    throw codedError('incomplete_media', `主轨只拿到 ${vOut.bytes} 字节，探测到 ${vPlanned} 字节`,
       '重试可续传；若持续偏小，可能是该清晰度被降级，换档再试');
   }
   base = vOut.bytes;
 
   let aOut: { bytes: number } | null = null;
-  if (pick.audio) {
-    const aHandle = await startTransfer(transferOptions(pick.audio, aName));
+  if (secondUrl) {
+    const aHandle = await startTransfer(transferOptions(secondUrl, aName));
     hooks.onReady?.(aHandle.jobId, aHandle.resumeFrom);
     aOut = await aHandle.done;
     if (aPlanned > 0 && aOut.bytes < aPlanned * 0.95) {
@@ -481,7 +432,9 @@ export async function downloadBilibili(
   let muxed = false;
   let published: { path: string; bytes: number };
 
-  if (!aOut) {
+  if (audioOnly) {
+    published = await publishStaged(name, warnings);
+  } else if (!aOut) {
     // 没有音轨：把视频轨改名成最终名再发布，产物名不能带 `.video`
     warnings.push('这个视频没有音频轨，产物是无声视频');
     await renameStaged(vName, name);
@@ -519,13 +472,9 @@ export async function downloadBilibili(
   }
 
   // 附属产物：失败只 warning，绝不把已下好的视频判成失败（与桌面端同一条规矩）
-  const subtitle = options.subs
-    ? await saveBiliSubtitle(sub, apiJson, async (text) => (await writeTextAndPublish(stem + '.srt', text)).path)
-    : noSubtitle(sub.cid);
+  const subtitle = options.subs || options.subLang
+    ? (await publishSubtitle(sub, stem + subtitleSuffix(options.subLang))).subtitle : noSubtitle(sub.cid);
   if (subtitle.srtReason) warnings.push(subtitle.srtReason + '，主文件已保留');
-  if (subtitle.srt && /^ai-/i.test(subtitle.srtLang || '')) {
-    warnings.push('字幕来自平台 AI 自动生成（' + subtitle.srtLang + '），可能与音频不完全一致');
-  }
   let danmakuCount = 0;
   if (options.danmaku) {
     const dm = await saveDanmaku(stem, sub);
@@ -542,6 +491,7 @@ export async function downloadBilibili(
     ms: Date.now() - started,
     warnings,
     ...subtitle,
+    ...chapters,
     danmakuCount,
     muxed,
   };

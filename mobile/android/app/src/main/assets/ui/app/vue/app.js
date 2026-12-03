@@ -13,6 +13,17 @@ createApp({
     const t = (key) => (I18N[lang.value] && I18N[lang.value][key]) || key;
 
     const url = ref(new URLSearchParams(location.search).get('url') || '');
+    const musicSites = ref([]);
+    const searchOpen = ref(false);
+    const searchQuery = ref('');
+    const searchPlatform = ref('all');
+    const searchBusy = ref(false);
+    const searchError = ref('');
+    const searchResult = ref(null);
+    watch([searchQuery, searchPlatform], () => {
+      searchResult.value = null;
+      searchError.value = '';
+    });
     const partUrl = ref('');
     const result = ref(null);
     const selected = ref([]);
@@ -74,6 +85,11 @@ createApp({
     const checkedParts = ref([]);
     // 每 P 的附属产物选择：{ [index]: { cover, subs, danmaku } }
     const partOpts = ref({});
+    const partTracks = ref({});
+    const batchLanguage = ref('');
+    const withChapters = ref(false);
+    const canInspectBili = computed(() => /bilibili\.com|b23\.tv|^BV[0-9A-Za-z]{10}/i.test(url.value.trim()));
+    const canEmbedChapters = !window.VDACC_ENGINE;
     const isBatch = computed(() =>
       !!(result.value && result.value.media.parts.length > 1));
     const allChecked = computed(() =>
@@ -124,13 +140,36 @@ createApp({
       ...(platform === 'netease' ? { lyricsTranslate: withLyricsTranslate.value } : {}),
     });
 
+    // 每次解析重新绑定稿件，避免上一份稿件的 P1 语言被套到下一份。
     function initPartOpts(parts, platform) {
-      const next = { ...partOpts.value };
-      for (const p of parts || []) {
-        // 已有条目保留：换 P 重新解析不该抹掉用户刚调好的勾选
-        if (!next[p.index]) next[p.index] = { ...enabledSidecars(platform) };
-      }
-      partOpts.value = next;
+      partOpts.value = Object.fromEntries(parts.map(p => [p.index, enabledSidecars(platform)]));
+      batchLanguage.value = '';
+      partTracks.value = {};
+      withChapters.value = false;
+      const current = parts.find(p => p.selected) || parts[0];
+      if (platform === 'bilibili' && current) partTracks.value[current.index] = result.value.media;
+    }
+
+    // 字幕逐 P 查询，避免打开大合集就为每一集请求播放器。
+    async function inspectPart(part) {
+      const tracks = partTracks.value;
+      if (tracks[part.index]?.loading) return;
+      tracks[part.index] = { loading: true };
+      const data = await api('/api/probe', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: { url: part.url, inspectOnly: true },
+      });
+      tracks[part.index] = data.ok ? data.media : { subtitleReason: errorText(data) };
+    }
+
+    function setPartLanguage(index, lang) {
+      const opts = optOf(index);
+      partOpts.value[index] = { ...opts, subLang: lang || undefined, subs: !!lang || opts.subs };
+    }
+
+    function applyLanguage() {
+      for (const p of result.value.media.parts) setPartLanguage(p.index, batchLanguage.value);
+      if (batchLanguage.value) withSubs.value = true;
     }
 
     const optOf = (index) => partOpts.value[index] || enabledSidecars(result.value?.platform);
@@ -141,13 +180,12 @@ createApp({
       partOpts.value = { ...partOpts.value, [index]: current };
     }
 
-    /** 改全局开关 = 把当前值套到所有 P（界面上要说明这是"全部"语义）。 */
-    function applySidecarsToAll() {
-      const platform = result.value?.platform;
-      const base = enabledSidecars(platform);
-      const next = {};
-      for (const p of result.value?.media.parts || []) next[p.index] = { ...base };
-      if (Object.keys(next).length) partOpts.value = next;
+    /** 修改一个全局开关时，保留逐 P 选择的其他选项和语言。 */
+    function applySidecarsToAll(key) {
+      const base = enabledSidecars(result.value?.platform);
+      for (const p of result.value?.media.parts || []) {
+        partOpts.value[p.index] = { ...optOf(p.index), [key]: base[key] };
+      }
     }
 
     const chosenFormat = computed(() => (result.value?.formats || [])
@@ -165,36 +203,48 @@ createApp({
         { id: 'shop-detail', label: t('shopDetail'), urls: m.detailImages || [] },
       ].filter((g) => g.urls.length);
     });
-    const shopImageCount = computed(() =>
-      shopGroups.value.reduce((n, g) => n + g.urls.length, 0));
     // 图片档位由画廊自己的 chip 勾选，画质行只留视频等其它素材，避免两处重复开关
     const qualityFormats = computed(() => {
       const all = result.value?.formats || [];
-      if (!isShop.value) return all;
+      if (!isShop.value) return all.filter(f => f.id !== 'subtitle');
       const inGallery = new Set(shopGroups.value.map((g) => g.id));
       return all.filter((f) => !inGallery.has(f.id));
     });
     // 图片没有 bytes，显示格式后缀比一个「—」有用
     const formatSub = (f) => (isShop.value && !f.bytes ? f.ext.toUpperCase() : size(f.bytes));
-    const shopAllSelected = computed(() => {
-      if (!isShop.value || !result.value) return false;
-      const ids = result.value.formats.filter((f) => f.available).map((f) => f.id);
-      return ids.length > 0 && ids.every((id) => selected.value.includes(id));
-    });
+    const shopPicks = ref({});
+    function selectPictures(group, index) {
+      const current = shopPicks.value[group.id] || [];
+      const all = group.urls.map((_, i) => i + 1);
+      const next = index === undefined
+        ? (current.length === all.length ? [] : all)
+        : (current.includes(index) ? current.filter(i => i !== index) : [...current, index]);
+      shopPicks.value[group.id] = next;
+      if (selected.value.includes(group.id) !== !!next.length) toggleFormat(group.id);
+    }
     const downloadButtonText = computed(() => {
       if (isBatch.value) return `${t('download')} (${checkedParts.value.length})`;
-      if (isShop.value && shopAllSelected.value) {
-        return `${t('downloadAllImages')} (${shopImageCount.value})`;
+      if (isShop.value) {
+        const count = shopGroups.value.reduce((sum, g) => sum + (shopPicks.value[g.id]?.length || 0), 0);
+        return `${t('download')} (${count + Number(selected.value.includes('shop-video'))})`;
       }
       return `${t('download')} (${selected.value.length})`;
     });
-    /**
-     * 全选时只提交一个「不指定档位」的任务：`getShop` 没给 formatId 会一次抓完
-     * 视频 + 主图 + 详情图。若把每档各提交一个任务，就要起两次 Edge 抓同一个页面。
-     */
-    function shopFormatIds() {
-      return shopAllSelected.value ? [''] : [...selected.value];
+    /** 一次抓取处理多个分组。带上预览时的图片标识，顺序变化时让用户重新选择。 */
+    function shopRequest() {
+      const images = shopPicks.value['shop-images'] || [];
+      const detail = shopPicks.value['shop-detail'] || [];
+      return {
+        formatIds: [selected.value.includes('shop-video') ? 'shop-video' : ''],
+        ...(images.length ? { imageIndices: images } : {}),
+        ...(detail.length ? { detailIndices: detail } : {}),
+        ...(images.length || detail.length ? { imageKeys: result.value.media.imageKeys } : {}),
+      };
     }
+
+    const forceCheck = ref(false);
+    const historyReuse = ref(false);
+    const pictureResults = job => (job.artifacts || []).filter(a => a.index && ['image', 'detail_image'].includes(a.kind));
 
     // ── 收藏夹 / 合集：列表入口，逐条勾选后下载 ──
     const collection = ref(null);
@@ -291,6 +341,9 @@ createApp({
 
     async function api(path, opts = {}) {
       try {
+        if (path === '/api/jobs' && opts.method === 'POST' && forceCheck.value) {
+          opts = { ...opts, body: { ...opts.body, force: true } };
+        }
         const { status, data } = await window.VDACC_API.request(token, path, opts);
         if (status === 401) connected.value = false;
         return data;
@@ -332,7 +385,7 @@ createApp({
     || /kugou\.com\/.*\/(?:special\/single|plist\/list)\/\d+/i.test(value)
     || /kugou\.com\/(?:.*\/)?album\/(?:single\/)?\d+/i.test(value);
 
-    async function probeUrl(target) {
+    async function probeUrl(target, inspectOnly = false) {
       const value = (target || url.value).trim();
       if (!value || busy.value || submitting.value) return;
       busy.value = true;
@@ -384,7 +437,7 @@ createApp({
       const data = await api('/api/probe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: { url: value },
+        body: { url: value, inspectOnly },
       });
       busy.value = false;
       if (!data.ok) {
@@ -396,20 +449,53 @@ createApp({
       partUrl.value = data.media.source_url || value;
       selected.value = data.formats.filter((f) => f.available && f.recommended).map((f) => f.id);
       if (!selected.value.length) {
-        selected.value = data.formats.filter((f) => f.available).slice(0, 1).map((f) => f.id);
+        selected.value = data.formats.filter((f) => f.available && f.id !== 'subtitle').slice(0, 1).map((f) => f.id);
       }
       // 商城是一批素材而不是「多选一画质」：默认全选，否则用户只会拿到主图，
       // 详情长图要自己发现并手动勾上（旧界面的主要抱怨）。
       if (data.platform === 'douyin-shop') {
         selected.value = data.formats.filter((f) => f.available).map((f) => f.id);
+        shopPicks.value = Object.fromEntries(shopGroups.value.map(g => [g.id, g.urls.map((_, i) => i + 1)]));
       }
       checkedParts.value = data.media.parts.length > 1
         ? (data.media.parts.length <= 20 ? data.media.parts.map((p) => p.index) : [])
         : [];
+      if (data.platform === 'bilibili' && data.media.parts.length > 1) {
+        const current = data.media.parts.find(p => p.selected) || data.media.parts[0];
+        checkedParts.value = [current.index];
+      }
       initPartOpts(data.media.parts, data.platform);
     }
 
+    async function searchMusic(page = 1) {
+      const query = searchQuery.value.trim();
+      if (!query || searchBusy.value || busy.value) return;
+      searchBusy.value = true;
+      searchError.value = '';
+      const data = await api('/api/search', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: { query, platform: searchPlatform.value, page },
+      });
+      searchBusy.value = false;
+      // 部分平台失败仍展示能用的候选，网络失败时保留上一页供重试。
+      if (data.groups?.length) searchResult.value = data;
+      else searchError.value = errorText(data);
+    }
+
+    async function selectSong(track) {
+      if (busy.value || submitting.value || searchBusy.value) return;
+      // 新候选解析失败时也要清掉旧档位，避免用旧档位提交新链接。
+      result.value = null;
+      selected.value = [];
+      url.value = track.url;
+      searchError.value = '';
+      await probeUrl(track.url);
+      if (result.value) searchOpen.value = false;
+      else searchError.value = message.value;
+    }
+
     const probe = () => probeUrl(url.value);
+    const inspectBili = () => probeUrl(url.value, true);
     const probePart = () => probeUrl(partUrl.value);
 
     function toggleTrack(id) {
@@ -448,15 +534,23 @@ createApp({
     }
 
     // 仅音频档位由 probe 的 formats 提供（B站 DASH 音频轨是独立文件）。
-    // 手机端引擎没有这一档 → 这里为 undefined，chip 自动禁用，不假装能点。
+    // 无音轨的稿件禁用行内按钮。
     const audioFormat = computed(() => (result.value?.formats || [])
       .find((f) => f.id === 'audio' && f.available));
 
-    /** 「音频」chip：只下音频轨。勾选状态仍回到 normally 的 selected，用户能再改。 */
-    function downloadAudioOnly() {
-      if (!audioFormat.value || submitting.value || busy.value) return;
-      selected.value = ['audio'];
-      download();
+    // 行内按钮只作用于所在 P。批量按钮按勾选范围提交，同一语言不可用时交由引擎明确报错。
+    function downloadBili(formatIds, singlePart) {
+      const media = result.value.media;
+      const parts = singlePart ? [singlePart] : media.parts.filter(p => !isBatch.value || checkedParts.value.includes(p.index));
+      const requests = parts.map(part => {
+        const opts = optOf(part.index);
+        const onlySubs = formatIds[0] === 'subtitle';
+        const selectedOptions = onlySubs
+          ? { subs: true, subLang: opts.subLang }
+          : { ...opts, subLang: opts.subs ? opts.subLang : undefined, chapters: withChapters.value };
+        return { url: part.url || media.source_url, name: part.title, formatIds, ...selectedOptions };
+      });
+      return submitDownloads(requests);
     }
 
     async function download() {
@@ -480,29 +574,21 @@ createApp({
           });
         }
       } else if (result.value && selected.value.length) {
-        const parts = result.value.media.parts || [];
-        if (isBatch.value) {
-          const picked = parts.filter((p) => checkedParts.value.includes(p.index));
-          for (const part of picked) {
-            // 每条分P 用自己那套附属开关，不用全局——否则单 P 的细调等于白设
-            requests.push({ url: part.url, formatIds: [selected.value[0]], name: part.title, ...optOf(part.index) });
-          }
-        } else if (parts.length && platform === 'bilibili') {
-          // 单 P 也走 parts[0]：cid/url 来自同一次探测，且能带上这一 P 的附属选择
-          const part = parts.find((p) => p.selected) || parts[0];
-          requests.push({
-            url: part.url || result.value.media.source_url || url.value,
-            formatIds: [...selected.value], name: part.title, ...optOf(part.index),
-          });
+        if (platform === 'bilibili' && result.value.media.parts.length) {
+          return downloadBili([...selected.value]);
         } else {
           requests.push({
             url: result.value.media.source_url || url.value,
-            formatIds: isShop.value ? shopFormatIds() : [...selected.value],
+            ...(isShop.value ? shopRequest() : { formatIds: [...selected.value] }),
             ...sidecars,
           });
         }
       }
-      if (!requests.length) return;
+      return submitDownloads(requests);
+    }
+
+    async function submitDownloads(requests) {
+      if (!requests.length || busy.value || submitting.value) return;
       submitting.value = true;
       let ok = 0;
       let deduped = 0;
@@ -512,7 +598,7 @@ createApp({
           const data = await api('/api/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
           if (data.ok) {
             for (const job of data.jobs || []) upsert(job);
-            // 后端遇到「同链接 + 同档位已在队列」会复用原任务，这里只提示，不重复计数
+            // 复用可能来自进行中的任务，也可能来自已核对的历史。
             deduped += (data.reused || []).length;
             ok += 1;
           } else errors.push(errorText(data));
@@ -548,7 +634,7 @@ createApp({
         });
         if (data.ok) {
           for (const job of data.jobs || []) upsert(job);
-          message.value = `${t('queued')} 1/1`;
+          message.value = data.reused?.length ? t('deduped') : `${t('queued')} 1/1`;
         } else {
           message.value = errorText(data);
         }
@@ -557,12 +643,12 @@ createApp({
       }
     }
 
-    function persistSidecars() {
+    function persistSidecars(key) {
       localStorage.setItem('vdl-subs', withSubs.value ? '1' : '0');
       localStorage.setItem('vdl-danmaku', withDanmaku.value ? '1' : '0');
       localStorage.setItem('vdl-lyrics-tr', withLyricsTranslate.value ? '1' : '0');
       // 全局开关同时是「套用到所有 P」，界面上写了这句，行为就得对上
-      applySidecarsToAll();
+      if (typeof key === 'string') applySidecarsToAll(key);
     }
 
     function upsert(job) {
@@ -605,8 +691,9 @@ createApp({
       if (data.ok) upsert(data.job);
       else message.value = errorText(data);
     }
-    async function retry(id) {
-      const data = await api(`/api/jobs/${id}/retry`, { method: 'POST' });
+    async function retry(id, picture) {
+      const body = picture ? { imageKind: picture.kind, imageIndex: picture.index } : {};
+      const data = await api(`/api/jobs/${id}/retry`, { method: 'POST', body });
       if (data.ok) upsert(data.job);
       else message.value = errorText(data);
     }
@@ -963,7 +1050,7 @@ createApp({
 
     /** 只有 B站 的成品任务才有附属可重取。 */
     // 手机本地引擎尚无补取接口，连接电脑时仍由桌面服务处理。
-    const isBiliJob = (j) => !window.VDACC_ENGINE
+    const isBiliJob = (j) => j.formatId !== 'subtitle' && !window.VDACC_ENGINE
       && /bilibili\.com|b23\.tv|^BV[0-9A-Za-z]{10}(?:\?[^\s]*)?$/i.test(String(j.url || ''));
 
     async function refetchJobSidecars(job) {
@@ -1030,6 +1117,8 @@ createApp({
         limitRate.value = health.limitRate || 0;
         // 支持扫码的站点由后端给：前端不写死，加站点时这里自动跟上
         qrSites.value = Array.isArray(health.capabilities?.qrSites) ? health.capabilities.qrSites : [];
+        musicSites.value = Array.isArray(health.capabilities?.musicSearch) ? health.capabilities.musicSearch : [];
+        historyReuse.value = health.capabilities?.historyReuse === true;
         document.documentElement.dataset.theme =
           localStorage.getItem('vdl-theme') || health.theme || 'light';
       } else {
@@ -1071,6 +1160,7 @@ createApp({
 
     return {
       t, lang, url, partUrl, result, selected, jobs, busy, submitting, message, version, reconnecting, settingsError,
+      musicSites, searchOpen, searchQuery, searchPlatform, searchBusy, searchError, searchResult, searchMusic, selectSong,
       withCover, withSubs, withDanmaku, withLyricsTranslate, size, statusLabel, dur,
       connected, outDir, limitRate, rateText, platformClass, jobName,
       settingsOpen, sOutDir, sTheme, sLimitRateMB, sConcurrency, sGeneric,
@@ -1090,9 +1180,10 @@ createApp({
       removeJob, clearFinished, retryFailed, revealJob,
       album, albumTracks, checkedTracks, allTracks, toggleTrack, toggleAllTracks,
       loadingMore, loadMoreTracks,
-      toggleLang, toggleTheme, toggleFormat, persistSidecars, probe, probePart, download, downloadAudioOnly,
+      toggleLang, toggleTheme, toggleFormat, persistSidecars, probe, probePart, download, downloadBili,
+      canInspectBili, inspectBili, inspectPart, partTracks, setPartLanguage, batchLanguage, applyLanguage, withChapters, canEmbedChapters,
       downloadLyricsOnly,
-      isShop, shopGroups, shopImageCount, qualityFormats, shopAllSelected, downloadButtonText, formatSub,
+      isShop, shopGroups, shopPicks, selectPictures, qualityFormats, downloadButtonText, formatSub, pictureResults, forceCheck, historyReuse,
       audioFormat, cancel, retry,
       openSettings, saveSettings, installComponent, previewSelected, previewJob, closePreview,
     };

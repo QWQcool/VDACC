@@ -8,7 +8,10 @@
  * （覆盖率 0%），而它恰恰是最后一道防线。现在 `parseGenericInfo` 是纯函数，
  * spawn 通过 `deps.run` 注入，用例可以离线跑完解析、档位、命名与失败分支。
  */
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import { DownloadCancelled, isCancelled, throwIfCancelled } from '../core/cancel';
+import { currentOperation } from '../core/operation';
+import { reserveDest, releaseDest } from '../core/dest';
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 
@@ -33,24 +36,69 @@ function clean(msg: string): string {
 }
 
 /** 跑一次 yt-dlp 并拿 stdout；失败按「组件缺失 / 退出码非 0」两类报错。 */
-function runYtdlp(args: string[]): string {
+function runYtdlp(args: string[]): Promise<string> {
   const exe = componentPath();
   if (!existsSync(exe)) {
     throw new VdlError('engine_unavailable', '通用解析组件未安装',
       '在设置里下载 yt-dlp 组件后重试');
   }
-  const proc = spawnSync(exe, args, {
-    encoding: 'utf8', maxBuffer: 512 * 1024 * 1024, windowsHide: true,
-  });
-  if (proc.status !== 0) {
-    throw new VdlError('download_failed', clean(proc.stderr) || `yt-dlp 退出码 ${proc.status}`);
+  return runComponent(exe, args);
+}
+
+/** yt-dlp 会再拉起合并进程。取消时结束整棵进程树，等输出管道关闭后再交还队列槽位。 */
+export async function runComponent(exe: string, args: string[]): Promise<string> {
+  throwIfCancelled();
+  const windows = process.platform === 'win32';
+  const child = spawn(exe, args, { windowsHide: true, detached: !windows, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stopped = false;
+  let error: Error | undefined;
+  function terminate(reason: Error) {
+    if (stopped) return;
+    stopped = true;
+    error = reason;
+    if (!child.pid || child.exitCode !== null) return;
+    const kill = () => { try { child.kill('SIGKILL'); } catch { /* 已退出 */ } };
+    if (windows) {
+      const tree = spawn('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+      tree.on('error', kill);
+      tree.on('close', code => { if (code !== 0) kill(); });
+    } else {
+      try { process.kill(-child.pid, 'SIGKILL'); } catch { kill(); }
+    }
   }
-  return proc.stdout;
+  const chunks: Buffer[] = [];
+  let size = 0;
+  let stderr = '';
+  child.stdout.on('data', (chunk: Buffer) => {
+    size += chunk.length;
+    if (size > 512 * 1024 * 1024) terminate(new VdlError('download_failed', '通用组件输出过大'));
+    else chunks.push(chunk);
+  });
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', text => { stderr = (stderr + text).slice(-4096); });
+  const cancel = () => terminate(new DownloadCancelled('已取消通用下载'));
+  const poll = setInterval(() => { if (isCancelled()) cancel(); }, 150);
+  // CLI 直接调用时还要接住 Ctrl+C；服务端的退出信号仍由宿主管理。
+  const standalone = !currentOperation();
+  if (standalone) process.once('SIGINT', cancel);
+  try {
+    const code = await new Promise<number | null>(resolve => {
+      child.on('error', err => { error ??= new VdlError('download_failed', '通用组件启动失败：' + err.message); });
+      child.on('close', resolve);
+    });
+    if (error) throw error;
+    throwIfCancelled();
+    if (code !== 0) throw new VdlError('download_failed', clean(stderr) || 'yt-dlp 退出码 ' + code);
+    return Buffer.concat(chunks).toString('utf8');
+  } finally {
+    clearInterval(poll);
+    if (standalone) process.off('SIGINT', cancel);
+  }
 }
 
 export interface GenericDeps {
   /** 跑 yt-dlp 并回 stdout；用例注入假实现，生产走 `runYtdlp` */
-  run: (args: string[]) => string;
+  run: (args: string[]) => string | Promise<string>;
 }
 
 const defaultDeps: GenericDeps = { run: runYtdlp };
@@ -139,9 +187,9 @@ export function parseGenericInfo(info: any, url: string): ProbeResult {
   };
 }
 
-export function probeGeneric(url: string, provided: Partial<GenericDeps> = {}): ProbeResult {
+export async function probeGeneric(url: string, provided: Partial<GenericDeps> = {}): Promise<ProbeResult> {
   const run = provided.run || defaultDeps.run;
-  return parseGenericInfo(JSON.parse(run(['-J', '--no-warnings', '--no-playlist', url])), url);
+  return parseGenericInfo(JSON.parse(await run(['-J', '--no-warnings', '--no-playlist', url])), url);
 }
 
 /** yt-dlp 的 `-f` 选择器：视频档位要带上最佳音频一起合并，否则下来的片子没声音。 */
@@ -152,33 +200,40 @@ export function ytdlpSelector(fmt: Format): string {
 
 /** 落盘模板：`<id>_<标题>_<档位>.%(ext)s`，与按前缀回扫的兜底逻辑配套。 */
 export function outputTemplate(outDir: string, mediaId: string, title: string, label: string): string {
-  return join(outDir, `${mediaId}_${safeName(title)}_${safeName(label, 14)}.%(ext)s`);
+  return join(outDir, `${safeName(mediaId)}_${safeName(title)}_${safeName(label, 14)}.%(ext)s`);
 }
 
-export function getGeneric(url: string, formatId: string | null, outDir: string,
+export async function getGeneric(url: string, formatId: string | null, outDir: string,
                           provided: Partial<GenericDeps> = {}) {
   const run = provided.run || defaultDeps.run;
-  const probe = probeGeneric(url, { run });
+  const probe = await probeGeneric(url, { run });
+  throwIfCancelled();
   const fmt = probe.formats.find((f) => f.id === formatId) ||
     probe.formats.find((f) => f.recommended) || probe.formats[0];
 
   mkdirSync(outDir, { recursive: true });
-  const template = outputTemplate(outDir, probe.media!.id, probe.media!.title, fmt.label);
-
-  const printed = run([
-    '-f', ytdlpSelector(fmt), '--merge-output-format', 'mp4', '--no-playlist',
-    '--no-warnings', '-o', template, '--print', 'after_move:filepath', url,
-  ]);
-  let path = printed.trim().split(/\r?\n/).filter(Boolean).pop() || '';
-  if (!path || !existsSync(path)) {
-    // 旧版可能不输出路径。只认同一标题、档位下唯一的媒体文件，避免把旧档位或封面交给调用方。
-    const stem = basename(template, '.%(ext)s');
-    const candidates = readdirSync(outDir, { withFileTypes: true }).filter(file =>
-      file.isFile() && basename(file.name, extname(file.name)) === stem &&
-      /\.(mp4|mkv|webm|mov|flv|m4v|avi|m4a|mp3|aac|ogg|opus|flac|wav|ts)$/i.test(file.name));
-    if (candidates.length !== 1) throw new VdlError('download_failed', 'yt-dlp 未报告落盘路径，无法唯一确认媒体文件');
-    path = join(outDir, candidates[0].name);
+  // 不同分享链接可能解析到同一媒体。扩展名要等合并后才知道，先预留整个输出模板。
+  const filename = basename(outputTemplate(outDir, probe.media!.id, probe.media!.title, fmt.label));
+  const template = reserveDest(outDir, filename);
+  try {
+    const printed = await run([
+      '-f', ytdlpSelector(fmt), '--merge-output-format', 'mp4', '--no-playlist',
+      '--no-warnings', '-o', template, '--print', 'after_move:filepath', url,
+    ]);
+    throwIfCancelled();
+    let path = printed.trim().split(/\r?\n/).filter(Boolean).pop() || '';
+    if (!path || !existsSync(path)) {
+      // 旧版可能不输出路径。只认同一标题、档位下唯一的媒体文件，避免把旧档位或封面交给调用方。
+      const stem = basename(template, '.%(ext)s');
+      const candidates = readdirSync(outDir, { withFileTypes: true }).filter(file =>
+        file.isFile() && basename(file.name, extname(file.name)) === stem &&
+        /\.(mp4|mkv|webm|mov|flv|m4v|avi|m4a|mp3|aac|ogg|opus|flac|wav|ts)$/i.test(file.name));
+      if (candidates.length !== 1) throw new VdlError('download_failed', 'yt-dlp 未报告落盘路径，无法唯一确认媒体文件');
+      path = join(outDir, candidates[0].name);
+    }
+    const source = mediaSource(probe, fmt, fmt.vcodec ? 'video' : fmt.acodec ? 'audio' : 'media');
+    return { source, path, bytes: statSync(path).size, skipped: false, warnings: [] };
+  } finally {
+    releaseDest(template);
   }
-  const source = mediaSource(probe, fmt, fmt.vcodec ? 'video' : fmt.acodec ? 'audio' : 'media');
-  return { source, path, bytes: statSync(path).size, skipped: false, warnings: [] };
 }

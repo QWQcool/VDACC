@@ -9,12 +9,13 @@
  */
 import { describe, expect, test } from 'bun:test';
 
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { runOperation } from '../src/core/operation';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
-  genericInstalled, getGeneric, parseGenericInfo, probeGeneric, ytdlpSelector,
+  genericInstalled, getGeneric, parseGenericInfo, probeGeneric, runComponent, ytdlpSelector,
 } from '../src/engines/generic';
 import { buildArtifacts } from '../src/core/artifacts';
 
@@ -103,9 +104,9 @@ describe('parseGenericInfo（纯函数）', () => {
 });
 
 describe('probeGeneric 与组件缺失', () => {
-  test('走注入的 run，参数是 -J --no-warnings --no-playlist', () => {
+  test('走注入的 run，参数是 -J --no-warnings --no-playlist', async () => {
     let seen: string[] = [];
-    const res = probeGeneric('https://example.com/v/abc123', {
+    const res = await probeGeneric('https://example.com/v/abc123', {
       run: (args) => { seen = args; return JSON.stringify(info); },
     });
     expect(seen).toEqual(['-J', '--no-warnings', '--no-playlist', 'https://example.com/v/abc123']);
@@ -113,12 +114,12 @@ describe('probeGeneric 与组件缺失', () => {
   });
 
   test('组件没装时明确报「未安装」，不抛 spawn 的原始错误', async () => {
-    await withTmp((dir) => {
+    await withTmp(async (dir) => {
       const saved = process.env.LOCALAPPDATA;
       process.env.LOCALAPPDATA = dir;
       try {
         expect(genericInstalled()).toBe(false);
-        expect(() => probeGeneric('https://example.com/x')).toThrow(/通用解析组件未安装/);
+        await expect(probeGeneric('https://example.com/x')).rejects.toThrow(/通用解析组件未安装/);
       } finally {
         if (saved === undefined) delete process.env.LOCALAPPDATA;
         else process.env.LOCALAPPDATA = saved;
@@ -129,9 +130,9 @@ describe('probeGeneric 与组件缺失', () => {
 
 describe('getGeneric（注入 run 伪造落盘）', () => {
   test('选择器带 +bestaudio，按模板落盘并回真实路径', async () => {
-    await withTmp((dir) => {
+    await withTmp(async (dir) => {
       let seen: string[] = [];
-      const out = getGeneric('https://example.com/v/abc123', null, dir, {
+      const out = await getGeneric('https://example.com/v/abc123', null, dir, {
         run: (args) => {
           seen = args;
           if (args[0] === '-J') return JSON.stringify(info);
@@ -157,8 +158,8 @@ describe('getGeneric（注入 run 伪造落盘）', () => {
   });
 
   test('yt-dlp 不打印路径时只认同档位唯一产物，排除旧档和封面', async () => {
-    await withTmp((dir) => {
-      const out = getGeneric('https://example.com/v/abc123', 'obsolete', dir, {
+    await withTmp(async (dir) => {
+      const out = await getGeneric('https://example.com/v/abc123', 'obsolete', dir, {
         run: (args) => {
           if (args[0] === '-J') return JSON.stringify(info);
           writeFileSync(join(dir, 'abc123_示例 视频_ 带冒号_1080P.mp4'), 'y'.repeat(99));
@@ -176,10 +177,10 @@ describe('getGeneric（注入 run 伪造落盘）', () => {
   });
 
   test('什么都没产出时明确失败，不返回一个不存在的路径', async () => {
-    await withTmp((dir) => {
-      expect(() => getGeneric('https://example.com/v/abc123', null, dir, {
+    await withTmp(async (dir) => {
+      await expect(getGeneric('https://example.com/v/abc123', null, dir, {
         run: (args) => (args[0] === '-J' ? JSON.stringify(info) : ''),
-      })).toThrow(/未报告落盘路径/);
+      })).rejects.toThrow(/未报告落盘路径/);
     });
   });
 
@@ -190,4 +191,65 @@ describe('getGeneric（注入 run 伪造落盘）', () => {
     }, 'https://e.com').formats[0];
     expect(ytdlpSelector(fmt)).toBe('a1');
   });
+
+  test('不同链接同时解析到同一文件时分别落盘，结束后释放模板', async () => {
+    await withTmp(async dir => {
+      const gate = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<void>();
+      const get = (url: string) => getGeneric(url, null, dir, {
+        async run(args) {
+          if (args[0] === '-J') return JSON.stringify(info);
+          const path = args[args.indexOf('-o') + 1].replace('.%(ext)s', '.mp4');
+          if (url.endsWith('/one')) {
+            started.resolve();
+            await gate.promise;
+          }
+          writeFileSync(path, url);
+          return path;
+        },
+      });
+      const first = get('https://example.invalid/one');
+      await started.promise;
+      const second = await get('https://example.invalid/two').finally(() => gate.resolve());
+      const initial = await first;
+      expect(initial.path).not.toBe(second.path);
+      expect(readFileSync(second.path, 'utf8')).toEndWith('/two');
+      expect((await get('https://example.invalid/three')).path).toBe(initial.path);
+    });
+  });
 });
+
+test('组件探测和下载都能异步取消，另一个任务仍能读取输出', async () => {
+  await withTmp(async dir => {
+    for (const stage of ['probe', 'download']) {
+      const ready = join(dir, stage);
+      // 模拟组件拉起的合并进程。它独立监听本地端口，取消后必须一起退出，续传文件应保留。
+      const worker = join(dir, 'worker.js');
+      writeFileSync(worker, `
+        const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: () => new Response('alive') });
+        const fs = require('node:fs');
+        fs.writeFileSync(process.argv[2] + '.part', 'pending');
+        fs.writeFileSync(process.argv[2], String(server.port));
+        setTimeout(() => { fs.writeFileSync(process.argv[2] + '.finished', 'ran'); process.exit(0); }, 8000);
+      `);
+      const pending = runOperation(() => getGeneric('https://example.invalid/', null, dir, {
+        run(args) {
+          if (stage === 'download' && args[0] === '-J') return JSON.stringify(info);
+          return runComponent(process.execPath, ['-e',
+            "require('node:child_process').spawn(process.execPath, process.argv.slice(1), {stdio:'inherit'})", worker, ready]);
+        },
+      }), { cancelled: () => existsSync(ready) });
+      const [failure, success] = await Promise.allSettled([
+        pending, runComponent(process.execPath, ['-e', "console.log('other')"]),
+      ]);
+      expect(failure).toMatchObject({ status: 'rejected', reason: { name: 'DownloadCancelled' } });
+      expect(success).toMatchObject({ status: 'fulfilled', value: 'other\n' });
+      expect(readFileSync(ready + '.part', 'utf8')).toBe('pending');
+      expect(existsSync(ready + '.finished')).toBe(false);
+      const port = readFileSync(ready, 'utf8');
+      await expect(fetch('http://127.0.0.1:' + port)).rejects.toThrow();
+    }
+    await expect(runComponent(process.execPath, ['-e', "console.error('ERROR: offline');process.exit(1)"]))
+      .rejects.toThrow('offline');
+  });
+}, 15_000);

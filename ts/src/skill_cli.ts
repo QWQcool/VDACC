@@ -2,19 +2,16 @@
 import { resolve } from 'node:path';
 import { getDouyin, probeDouyin } from './engines/douyin';
 import { getNetease, probeNetease } from './engines/netease';
-import { getBilibiliApi, probeBilibiliApi } from './engines/bilibili_api';
+import { getBilibiliApi, inspectBilibiliApi, probeBilibiliApi } from './engines/bilibili_api';
+import { requireBili } from './core/bili_options';
 import { fail, VdlError } from './core/errors';
 import { platformOf } from './core/platform';
 import type { ProbeResult } from './core/types';
-import { cliOptions, downloadJson } from './core/cli_download';
+import { cliOptions, downloadJson, positionalArgs } from './core/cli_download';
 
 const argv = Bun.argv.slice(2);
 const cmd = argv[0] || '';
-const positional: string[] = [];
-for (let i = 1; i < argv.length; i++) {
-  if (['-o', '--format'].includes(argv[i])) { i += 1; continue; }
-  if (!argv[i].startsWith('-')) positional.push(argv[i]);
-}
+const positional = positionalArgs(argv);
 const flag = (name: string, def: string | null = null) => {
   const i = argv.indexOf(name);
   return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith('-') ? argv[i + 1] : def;
@@ -41,21 +38,24 @@ async function probe(url: string): Promise<ProbeResult> {
 async function main() {
   const url = positional[0];
   if (!url || !['probe', 'get'].includes(cmd)) {
-    console.error('用法: vdl probe|get <url> [--format id] [-o dir] [--cover] [--subs] [--danmaku] [--lyrics] [--lyrics-translate]');
+    console.error('用法: vdl probe|get <url> [--inspect-only] [--format id] [-o dir] [--cover] [--subs] [--sub-lang 语言码] [--chapters] [--danmaku] [--lyrics] [--lyrics-translate]');
     process.exit(2);
   }
 
   try {
+    const format = flag('--format');
+    const opts = cliOptions(argv);
+    const inspect = argv.includes('--inspect-only');
+    if (inspect || format === 'subtitle' || opts.subLang || opts.chapters) requireBili(url);
+    if (inspect && cmd !== 'probe') throw new VdlError('bad_input', '--inspect-only 只用于 probe，单取字幕请用 get --format subtitle');
     if (cmd === 'probe') {
-      const result = await probe(url);
+      const result = inspect ? await inspectBilibiliApi(url) : await probe(url);
       console.log(JSON.stringify(result, null, 2));
       process.exit(result.ok ? 0 : 1);
     }
 
     const platform = skillPlatform(url);
     const outDir = resolve(flag('-o', '下载') || '下载');
-    const format = flag('--format');
-    const opts = cliOptions(argv);
     const out = platform === 'douyin'
       ? await getDouyin(url, format, outDir, opts)
       : platform === 'netease'

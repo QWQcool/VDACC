@@ -1,6 +1,8 @@
 import { VdlError } from '../core/errors';
 import { UA } from '../core/http';
-import type { Part } from '../core/types';
+import { safeName } from '../core/naming';
+import type { Media, Part, ProbeResult } from '../core/types';
+import type { PlayerApi, SubtitleTarget } from './bilibili_subtitles';
 
 export type BilibiliTarget =
   | { kind: 'video'; bvid?: string; aid?: string; page: number }
@@ -101,4 +103,60 @@ export function selectPage(view: any, target: Extract<BilibiliTarget, { kind: 'v
     };
   });
   return { bvid, cid, fallbackMs, parts, sourceUrl: pageUrl(target.page) };
+}
+
+/** 先定位分 P 或剧集。查字幕、章节与补取只需要这一步，不能要求用户有正片播放地址。 */
+export async function loadBiliMedia(input: string, api: PlayerApi, mobile = false) {
+  const target = await resolveBiliTarget(input);
+  let media: Media;
+  let sub: SubtitleTarget;
+  let playPath: string;
+  if (target.kind === 'video') {
+    const query = target.bvid ? 'bvid=' + target.bvid : 'aid=' + target.aid;
+    const view = await api('/x/web-interface/view?' + query, 'https://www.bilibili.com/');
+    const { bvid, cid, fallbackMs, parts, sourceUrl } = selectPage(view, target);
+    const desc = String(view.desc || '').trim();
+    media = {
+      id: bvid, cid, title: view.title || 'B站视频', author: view.owner?.name || '',
+      duration_ms: fallbackMs || null, thumbnail: view.pic || '', ...(desc ? { desc } : {}),
+      source_url: sourceUrl, platform: 'bilibili', parts,
+    };
+    sub = { bvid, cid, aid: Number(view.aid || 0), durationMs: fallbackMs };
+    playPath = `/x/player/playurl?bvid=${bvid}&cid=${cid}&qn=120&fnval=4048&fourk=1`;
+  } else {
+    const byEpisode = target.kind === 'ep';
+    const query = byEpisode ? `ep_id=${target.epId}` : `season_id=${target.seasonId}`;
+    const id = byEpisode ? 'ep' + target.epId : 'ss' + target.seasonId;
+    const base = 'https://www.bilibili.com/bangumi/play/';
+    const season = await api('/pgc/view/web/season?' + query, base + id);
+    const episodes: any[] = season.episodes || [];
+    if (!episodes.length) throw new VdlError('no_stream', '这个番剧没有可播放的剧集');
+    const index = byEpisode ? episodes.findIndex(e => String(e.id) === target.epId) : 0;
+    if (index < 0) throw new VdlError('not_found', '番剧中找不到指定剧集');
+    const ep = episodes[index];
+    const parts: Part[] = episodes.map((e, i) => ({
+      index: i + 1, title: e.long_title || e.title || `EP${i + 1}`,
+      duration_ms: Number(e.duration || 0), url: base + 'ep' + e.id,
+      selected: i === index, cid: Number(e.cid) || undefined,
+    }));
+    sub = { epId: String(ep.id), cid: Number(ep.cid) || undefined, durationMs: Number(ep.duration || 0) };
+    media = {
+      id: 'ep' + ep.id, cid: sub.cid, title: season.season_title || 'B站番剧', author: '',
+      duration_ms: sub.durationMs || null, thumbnail: season.cover || ep.cover || '',
+      source_url: base + 'ep' + ep.id, platform: 'bilibili', parts,
+    };
+    playPath = `/pgc/player/web/v2/playurl?ep_id=${ep.id}&fnval=12240&fourk=1`;
+  }
+  const engine = (sub.epId ? 'bilibili-pgc' : 'bilibili-api') + (mobile ? '-mobile' : '');
+  const probe: ProbeResult = {
+    schema: 2, ok: true, platform: 'bilibili', engine, media, formats: [], warnings: [], error: null,
+  };
+  return { probe, sub, playPath };
+}
+
+export function biliStem(media: Media): string {
+  const selected = media.parts.find(p => p.selected);
+  const suffix = media.parts.length > 1 && selected
+    ? `_${media.id.startsWith('ep') ? 'EP' : 'P'}${selected.index}` : '';
+  return `${media.id}_${safeName(media.title)}${suffix}`;
 }

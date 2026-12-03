@@ -85,20 +85,69 @@
             <!-- 输入 -->
             <section class="card" id="probe">
               <div class="card-head">
-                <h2>{{ t('sources') }}</h2>
-                <span class="en">SOURCE</span>
+                <h2>{{ t(searchOpen ? 'musicSearch' : 'sources') }}</h2>
                 <span class="spacer"></span>
-                <span class="section-label">{{ t('platformCount') }}</span>
+                <button v-if="musicSites.length" class="btn ghost sm" data-testid="toggle-search"
+                        :disabled="busy || searchBusy || submitting" @click="searchOpen = !searchOpen">
+                  {{ t(searchOpen ? 'sources' : 'musicSearch') }}
+                </button>
               </div>
 
-              <div class="probe-row">
+              <label class="check-option" v-if="historyReuse && !searchOpen">
+                <input type="checkbox" v-model="forceCheck" data-testid="force-check">
+                {{ t('forceCheck') }}
+              </label>
+              <template v-if="searchOpen">
+                <form class="probe-row music-query" @submit.prevent="searchMusic(1)">
+                  <input class="input" data-testid="search-query" v-model="searchQuery" maxlength="120"
+                         :placeholder="t('songQuery')" :disabled="searchBusy">
+                  <select class="input" v-model="searchPlatform" :disabled="searchBusy" :aria-label="t('musicPlatform')">
+                    <option value="all">{{ t('musicAll') }}</option>
+                    <option v-for="site in musicSites" :key="site" :value="site">{{ t('site_' + site) }}</option>
+                  </select>
+                  <button class="btn primary" data-testid="search" :disabled="busy || searchBusy || !searchQuery.trim()">
+                    {{ t(searchBusy ? 'searching' : 'searchSongs') }}
+                  </button>
+                </form>
+                <p v-if="searchError" class="alert" role="status">{{ searchError }}</p>
+                <template v-if="searchResult">
+                  <p class="music-note">{{ t('catalogHints') }}</p>
+                  <div v-for="group in searchResult.groups" :key="group.platform" class="music-group">
+                    <strong>{{ t('site_' + group.platform) }}</strong>
+                    <p v-if="group.error" class="alert">{{ group.error.message }} {{ group.error.next_action }}</p>
+                    <p v-else-if="!group.tracks.length" class="music-note">{{ t('noSongs') }}</p>
+                    <div v-for="track in group.tracks" :key="track.id" class="music-row">
+                      <div>
+                        <a :href="track.url" target="_blank" rel="noreferrer">{{ track.title }}</a>
+                        <div class="music-note">
+                          {{ [track.artist, track.album, dur(track.duration_ms),
+                              track.previewHint && t(track.previewHint), track.rightsHint && t(track.rightsHint)].filter(Boolean).join(' · ') }}
+                        </div>
+                      </div>
+                      <button class="btn sm" data-testid="select-song" :disabled="busy || submitting || searchBusy"
+                              @click="selectSong(track)">{{ t('probe') }}</button>
+                    </div>
+                  </div>
+                  <div class="music-pages">
+                    <button class="btn ghost sm" :disabled="busy || searchBusy || searchResult.page <= 1"
+                            @click="searchMusic(searchResult.page - 1)">{{ t('musicPrev') }}</button>
+                    <span>{{ searchResult.page }}</span>
+                    <button class="btn ghost sm" :disabled="busy || searchBusy || !searchResult.groups.some(g => g.nextPage)"
+                            @click="searchMusic(searchResult.page + 1)">{{ t('musicNext') }}</button>
+                  </div>
+                </template>
+              </template>
+
+              <div class="probe-row" v-show="!searchOpen">
                 <input class="input" data-testid="source-input" v-model="url" :placeholder="t('placeholder')" @keyup.enter="probe">
+                <button class="btn ghost" data-testid="inspect-bili" v-if="canInspectBili"
+                        :disabled="busy || submitting" @click="inspectBili">{{ t('inspectSubs') }}</button>
                 <button class="btn primary" data-testid="probe" :disabled="busy || submitting || !url.trim()" @click="probe">
                   {{ busy ? t('probing') : t('probe') }}
                 </button>
               </div>
 
-              <div class="platform-row">
+              <div class="platform-row" v-show="!searchOpen">
                 <span class="plat bili"><i></i>B站</span>
                 <span class="plat"><i></i>抖音</span>
                 <span class="plat music"><i></i>QQ 音乐</span>
@@ -107,11 +156,11 @@
                 <span class="plat"><i></i>m3u8 / 直链</span>
               </div>
 
-              <p class="section-label" style="margin:12px 0 0;letter-spacing:0">{{ t('hint') }}</p>
+              <p v-show="!searchOpen" class="section-label" style="margin:12px 0 0;letter-spacing:0">{{ t('hint') }}</p>
             </section>
 
             <!-- 空状态 -->
-            <section class="card empty-state" v-if="!result && !album">
+            <section class="card empty-state" v-if="!searchOpen && !result && !album">
               <div class="ico">◎</div>
               <div>
                 <h2>{{ t('emptyTitle') }}</h2>
@@ -261,6 +310,20 @@
                   <span class="num" v-if="estimated" style="margin-left:auto">{{ t('estimated') }} {{ size(estimated) }}</span>
                 </div>
                 <p class="batch-limit" v-if="result.media.parts.length > 20">{{ t('limitHint') }}</p>
+                <div class="subtitle-tools" v-if="result.platform === 'bilibili' && isBatch">
+                  <label v-if="result.media.subtitleTracks?.length">
+                    {{ t('batchLanguage') }}
+                    <select class="input" v-model="batchLanguage" @change="applyLanguage" data-testid="batch-language">
+                      <option value="">{{ t('autoTrack') }}</option>
+                      <option v-for="track in result.media.subtitleTracks" :key="track.lang" :value="track.lang">
+                        {{ track.label }} · {{ track.lang }}
+                      </option>
+                    </select>
+                  </label>
+                  <button class="btn ghost sm" data-testid="batch-subtitles"
+                          :disabled="busy || submitting || !checkedParts.length"
+                          @click="downloadBili(['subtitle'])">{{ t('batchSubs') }}</button>
+                </div>
                 <div class="list">
                   <div v-for="p in result.media.parts" :key="p.index" class="list-row part-row">
                     <input v-if="isBatch" type="checkbox" :checked="checkedParts.includes(p.index)"
@@ -283,7 +346,25 @@
                       <button type="button" class="chip" :class="{ on: selected.includes('audio'), dim: !audioFormat }"
                               :disabled="!audioFormat"
                               :title="audioFormat ? t('audioOnlyHint') : t('audioNoTrack')"
-                              @click="downloadAudioOnly">{{ t('audio') }}</button>
+                              @click="downloadBili(['audio'], p)">{{ t('audio') }}</button>
+                      <button v-if="!partTracks[p.index]?.subtitleTracks?.length" type="button" class="chip"
+                              :disabled="partTracks[p.index]?.loading" @click="inspectPart(p)">
+                        {{ partTracks[p.index]?.loading ? t('probing') : t('inspectSubs') }}
+                      </button>
+                      <select v-if="partTracks[p.index]?.subtitleTracks?.length" class="input"
+                              :aria-label="'P' + p.index + ' ' + t('subs')" :value="optOf(p.index).subLang || ''"
+                              @change="setPartLanguage(p.index, $event.target.value)">
+                        <option value="">{{ t('autoTrack') }}</option>
+                        <option v-for="track in partTracks[p.index].subtitleTracks" :key="track.lang" :value="track.lang">
+                          {{ track.label }} · {{ track.lang }}
+                        </option>
+                        <option v-if="optOf(p.index).subLang && !partTracks[p.index].subtitleTracks.some(x => x.lang === optOf(p.index).subLang)"
+                                :value="optOf(p.index).subLang">{{ optOf(p.index).subLang }} · {{ t('missingTrack') }}</option>
+                      </select>
+                      <span v-else-if="optOf(p.index).subLang">{{ optOf(p.index).subLang }}</span>
+                      <button type="button" class="chip" :disabled="busy || submitting"
+                              @click="downloadBili(['subtitle'], p)">{{ t('subsOnly') }}</button>
+                      <span class="help" v-if="partTracks[p.index]?.subtitleReason">{{ partTracks[p.index].subtitleReason }}</span>
                     </span>
                   </div>
                 </div>
@@ -306,7 +387,8 @@
                 </div>
                 <!-- 图片商品没有视频轨，这个「预览」点了也只会失败 -->
                 <button class="btn ghost sm" style="margin-left:auto" :disabled="!selected.length"
-                        v-if="!isShop" @click="previewSelected">{{ t('preview') }}</button>
+                        v-if="!isShop && !['kuwo', 'kugou'].includes(result.platform)"
+                        @click="previewSelected">{{ t('preview') }}</button>
               </div>
 
               <!-- 抖音商城：缩略图直接摆出来；每组一个开关决定下不下，点图看原图 -->
@@ -318,18 +400,22 @@
                 <div class="shop-group" v-for="g in shopGroups" :key="g.id">
                   <div class="shop-group-head">
                     <button type="button" class="chip shop-group-toggle" :class="{ on: selected.includes(g.id) }"
-                            :aria-pressed="selected.includes(g.id)" @click="toggleFormat(g.id)">
-                      {{ selected.includes(g.id) ? '✓' : '○' }} {{ g.label }} · {{ g.urls.length }}
+                            :aria-pressed="shopPicks[g.id]?.length === g.urls.length" @click="selectPictures(g)">
+                      {{ g.label }} · {{ shopPicks[g.id]?.length || 0 }}/{{ g.urls.length }}
                     </button>
                   </div>
                   <div class="shop-grid">
-                    <a v-for="(u, i) in g.urls" :key="g.id + '-' + i" class="shop-thumb"
-                       :href="u" target="_blank" rel="noreferrer noopener" :title="`${g.label} ${i + 1}`">
-                      <!-- 图床按 Referer 防盗链，本机页面带 referer 会 403 -->
-                      <img :src="u" :alt="`${g.label} ${i + 1}`" loading="lazy"
-                           referrerpolicy="no-referrer" @error="$event.target.style.visibility='hidden'">
-                      <span class="shop-idx">{{ i + 1 }}</span>
-                    </a>
+                    <div v-for="(u, i) in g.urls" :key="g.id + '-' + i">
+                      <a class="shop-thumb" :href="u" target="_blank" rel="noreferrer noopener">
+                        <img :src="u" :alt="`${g.label} ${i + 1}`" loading="lazy"
+                             referrerpolicy="no-referrer" @error="$event.target.style.visibility='hidden'">
+                      </a>
+                      <label class="check-option">
+                        <input type="checkbox" :checked="shopPicks[g.id]?.includes(i + 1)"
+                               :aria-label="`${g.label} ${i + 1}`" @change="selectPictures(g, i + 1)">
+                        {{ i + 1 }}
+                      </label>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -340,17 +426,23 @@
               <div v-if="!isShop" style="display:flex;align-items:center;gap:18px;flex-wrap:wrap">
                 <span class="section-label">{{ t('sidecars') }}</span>
                 <label class="switch" v-if="result.media.thumbnail && ['douyin', 'bilibili'].includes(result.platform)">
-                  <input type="checkbox" v-model="withCover">
+                  <input type="checkbox" v-model="withCover" @change="applySidecarsToAll('cover')">
                   <span class="track"></span>{{ t('cover') }}
                 </label>
                 <label class="switch" v-if="result.platform === 'bilibili'">
-                  <input type="checkbox" v-model="withSubs" @change="persistSidecars">
+                  <input type="checkbox" v-model="withSubs" @change="persistSidecars('subs')">
                   <span class="track"></span>{{ t('subs') }}
                 </label>
                 <label class="switch" v-if="result.platform === 'bilibili'">
-                  <input type="checkbox" v-model="withDanmaku" @change="persistSidecars">
+                  <input type="checkbox" v-model="withDanmaku" @change="persistSidecars('danmaku')">
                   <span class="track"></span>{{ t('danmaku') }}
                 </label>
+                <label class="switch" v-if="result.platform === 'bilibili' && canEmbedChapters && qualityFormats.length">
+                  <input type="checkbox" v-model="withChapters">
+                  <span class="track"></span>{{ t('embedChapters') }}
+                </label>
+                <span class="help" v-if="result.media.chapters?.length">{{ t('chapterCount') }} {{ result.media.chapters.length }}</span>
+                <span class="help" v-else-if="withChapters && result.media.chapterReason">{{ result.media.chapterReason }}</span>
                 <!-- 网易云：歌词随音频自动保存，这里只控制要不要翻译 -->
                 <label class="switch" v-if="result.platform === 'netease'">
                   <input type="checkbox" v-model="withLyricsTranslate" @change="persistSidecars">
@@ -377,7 +469,7 @@
                         :disabled="busy || submitting" @click="downloadLyricsOnly">
                   {{ t('lyricsOnly') }}
                 </button>
-                <button class="btn primary" data-testid="download"
+                <button class="btn primary" data-testid="download" v-if="result.platform !== 'bilibili' || qualityFormats.length"
                         :disabled="!selected.length || busy || submitting || (isBatch && !checkedParts.length)"
                         @click="download">
                   {{ downloadButtonText }}
@@ -418,12 +510,20 @@
                   <span v-if="j.actualFormat">{{ t('actualQuality') }} {{ j.actualFormat.label }}</span>
                   <span v-if="j.imageFiles">{{ t('savedImages') }} {{ j.imageFiles.length + (j.detailImageFiles || []).length }} · {{ size(j.imageBytes) }}</span>
                   <span v-if="j.srtLang && j.srtCount">{{ t('subs') }} {{ j.srtLang }}</span>
+                  <span v-if="j.chapterStatus === 'embedded'">{{ t('chapterCount') }} {{ j.chapterCount }}</span>
                   <span>{{ size(j.bytes) }}<template v-if="j.total"> / {{ size(j.total) }}</template></span>
                   <span>{{ j.percent }}%</span>
                   <span v-if="j.srtCount || j.danmakuCount">{{ t('sidecar') }} {{ j.srtCount || 0 }}/{{ j.danmakuCount || 0 }}</span>
                 </div>
                 <div class="alert" v-if="j.error" role="status"><div>{{ j.error.message }}<br v-if="j.error.next_action">{{ j.error.next_action || '' }}</div></div>
                 <div class="alert" v-for="warning in (j.warnings || [])" :key="warning" role="status"><div>{{ warning }}</div></div>
+                <details v-if="pictureResults(j).length" :open="j.status === 'failed'">
+                  <summary>{{ t('pictureResults') }}</summary>
+                  <div class="picture-result" v-for="file in pictureResults(j)" :key="file.kind + file.index">
+                    {{ t(file.kind === 'image' ? 'shopImages' : 'shopDetail') }} {{ file.index }} · {{ file.path || file.reason }}
+                    <button v-if="file.status === 'missing'" class="btn ghost sm" @click="retry(j.id, file)">{{ t('retryImage') }}</button>
+                  </div>
+                </details>
                 <div class="bar" :class="{ done: j.status === 'done', fail: j.status === 'failed' }">
                   <i :style="{ width: (j.status === 'done' ? 100 : (j.percent || 0)) + '%' }"></i>
                 </div>
@@ -439,7 +539,7 @@
                     {{ t('refetchSidecars') }}
                   </button>
                   <button class="btn ghost sm" v-if="j.path" @click="revealJob(j)">{{ t('reveal') }}</button>
-                  <button class="btn ghost sm" @click="previewJob(j)">▶ {{ t('preview') }}</button>
+                  <button class="btn ghost sm" v-if="j.formatId !== 'subtitle'" @click="previewJob(j)">▶ {{ t('preview') }}</button>
                   <button class="btn ghost sm" @click="removeJob(j)">{{ t('remove') }}</button>
                 </div>
               </div>

@@ -15,7 +15,9 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, sta
 import { open } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 
-import { throwIfCancelled } from '../core/cancel';
+import { DownloadCancelled, throwIfCancelled } from '../core/cancel';
+import { shopSelection } from '../core/shop_selection';
+import type { ShopPicture, ShopSelection, ShopImageKind } from '../core/types';
 import { VdlError } from '../core/errors';
 import { scopedOperation } from '../core/operation';
 import { UA } from '../core/http';
@@ -190,6 +192,10 @@ export function shopMedia(info: ShopInfo): Media {
     parts: [],
     images: info.images,
     detailImages: info.detailImages,
+    imageKeys: Object.fromEntries([
+      ...info.images.map((url, i) => ['image:' + (i + 1), pictureSource(url, false)]),
+      ...info.detailImages.map((url, i) => ['detail_image:' + (i + 1), pictureSource(url, true)]),
+    ]),
   };
 }
 
@@ -412,7 +418,11 @@ function imageExtension(data: Buffer): string | null {
 }
 
 interface PictureRecord { source: string; filename: string; digest: string }
-interface SavedPicture { path: string; digest: string }
+function pictureSource(raw: string, detail: boolean) {
+  const url = detail ? raw : maxImageUrl(raw);
+  const material = /([a-z0-9_]+_m_[0-9a-f]+)/i.exec(url)?.[1];
+  return digest(material || url);
+}
 
 /** 只信任清单里当前序号和来源都匹配、内容摘要仍一致的普通文件。 */
 function sameContents(path: string, expected: string): boolean {
@@ -448,79 +458,101 @@ async function fetchImage(url: string, detail: boolean, label: string) {
   return { data, ext, hash: digest(data) };
 }
 
-/** 来源和摘要必须同时匹配。即使失败发生在最后一张，也只需重取尚未确认的文件。 */
-async function downloadImages(db: Database, dir: string, group: 'images' | 'detail', urls: string[]) {
-  const folder = join(dir, group);
-  const detail = group === 'detail';
-  const label = detail ? '详情长图' : '商品图';
-  const files: SavedPicture[] = [];
-  let skipped = true;
-  mkdirSync(folder, { recursive: true });
-  for (const [i, raw] of urls.entries()) {
-    throwIfCancelled();
-    const number = String(i + 1).padStart(2, '0');
-    const slot = group + '/' + number;
-    // 详情长图已是原尺寸。来源只记录摘要，避免把临时链接参数写到本地清单里。
-    const url = detail ? raw : maxImageUrl(raw);
-    const material = /([a-z0-9_]+_m_[0-9a-f]+)/i.exec(url)?.[1];
-    const source = digest(material || url);
-    const record = db.query<PictureRecord, [string]>('SELECT source, filename, digest FROM pictures WHERE slot=?').get(slot);
-    const known = record?.source === source && record.filename.startsWith(number)
-      && /^\d+(?:-[a-f0-9]+)?\.(webp|jpg|png|gif)$/.test(record.filename)
-      ? join(folder, record.filename) : '';
-    if (known && record && sameContents(known, record.digest)) {
-      files.push({ path: known, digest: record.digest });
-    } else {
-      const { data, ext, hash } = await fetchImage(url, detail, '第 ' + (i + 1) + ' 张' + label);
-      let path = known.endsWith('.' + ext) ? known : join(folder, number + '.' + ext);
-      // 旧版本只有序号，无法确认来源。内容不同则保留旧文件，清单只指向这次核实的版本。
-      if (path !== known && existsSync(path) && !sameContents(path, hash)) {
-        path = join(folder, number + '-' + hash.slice(0, 12) + '.' + ext);
-      }
-      if (!sameContents(path, hash)) publishImage(path, data);
-      db.run('INSERT OR REPLACE INTO pictures VALUES (?, ?, ?, ?)', [slot, source, basename(path), hash]);
-      files.push({ path, digest: hash });
-      skipped = false;
-    }
-    report(i + 1, urls.length);
+/** 先验证整份选择。若预览后顺序变化，写盘前就停止，避免交付错误的商品图。 */
+function selectedPictures(info: ShopInfo, formatId: string | null, opts: ShopSelection) {
+  const selective = !!(opts.imageIndices || opts.detailIndices);
+  const video = formatId === 'shop-video' || (!selective && !formatId && !!info.video);
+  if (video && !info.video) throw new VdlError('bad_input', '该商品没有视频');
+  if (formatId && !['shop-video', 'shop-images', 'shop-detail'].includes(formatId)) {
+    throw new VdlError('bad_input', '商城档位可选 shop-video / shop-images / shop-detail');
   }
-  return { files, skipped, summary: label + ' ' + files.length + ' 张：' + folder };
+  if ((formatId === 'shop-images' && opts.detailIndices) || (formatId === 'shop-detail' && opts.imageIndices)) {
+    throw new VdlError('bad_input', '选图分组与档位冲突，同时选择两组时省略档位');
+  }
+  function group(kind: ShopImageKind, urls: string[], indices?: number[]) {
+    const detail = kind === 'detail_image';
+    if (!selective && formatId && formatId !== (detail ? 'shop-detail' : 'shop-images')) return [];
+    const selected = selective ? indices || [] : urls.map((_, i) => i + 1);
+    return selected.map(index => {
+      const raw = urls[index - 1];
+      if (!raw) throw new VdlError('bad_input', (detail ? '详情图' : '商品图') + '序号越界：' + index);
+      const imageKey = pictureSource(raw, detail);
+      if (opts.imageKeys && opts.imageKeys[kind + ':' + index] !== imageKey) {
+        throw new VdlError('identity_mismatch', '图片清单已变化，请重新解析后选择');
+      }
+      return { kind, index, imageKey, url: detail ? raw : maxImageUrl(raw) };
+    });
+  }
+  const pictures = [
+    ...group('image', info.images, opts.imageIndices),
+    ...group('detail_image', info.detailImages, opts.detailIndices),
+  ];
+  if (!video && !pictures.length) throw new VdlError('bad_input', '这个商品没有所选素材');
+  return { video, pictures };
 }
 
-/** 后续长图还在下载时，先前的主图可能被移动或改写。以交付时的文件核算总数和大小。 */
-function verifiedSize(file: SavedPicture) {
-  if (!sameContents(file.path, file.digest)) {
-    throw new VdlError('bad_payload', '图片在下载期间被移走或修改：' + file.path, '重新提交以补齐图片');
+/** 每个槽位独立写入，稀疏选择也保留商品页上的原序号。 */
+async function savePicture(db: Database, dir: string, item: ReturnType<typeof selectedPictures>['pictures'][number]) {
+  const detail = item.kind === 'detail_image';
+  const group = detail ? 'detail' : 'images';
+  const folder = join(dir, group);
+  mkdirSync(folder, { recursive: true });
+  const number = String(item.index).padStart(2, '0');
+  const slot = group + '/' + number;
+  const record = db.query<PictureRecord, [string]>('SELECT source, filename, digest FROM pictures WHERE slot=?').get(slot);
+  const known = record?.source === item.imageKey && record.filename.startsWith(number)
+    && /^\d+(?:-[a-f0-9]+)?\.(webp|jpg|png|gif)$/.test(record.filename)
+    ? join(folder, record.filename) : '';
+  if (known && record && sameContents(known, record.digest)) {
+    return { path: known, digest: record.digest, skipped: true };
   }
-  return statSync(file.path).size;
+  const label = '第 ' + item.index + ' 张' + (detail ? '详情长图' : '商品图');
+  const { data, ext, hash } = await fetchImage(item.url, detail, label);
+  let path = known.endsWith('.' + ext) ? known : join(folder, number + '.' + ext);
+  if (path !== known && existsSync(path) && !sameContents(path, hash)) {
+    path = join(folder, number + '-' + hash.slice(0, 12) + '.' + ext);
+  }
+  if (!sameContents(path, hash)) publishImage(path, data);
+  db.run('INSERT OR REPLACE INTO pictures VALUES (?, ?, ?, ?)', [slot, item.imageKey, basename(path), hash]);
+  return { path, digest: hash, skipped: false };
 }
 
 export interface ShopGetResult extends ShopImageFiles {
   source: ArtifactSource;
+  pictures: ShopPicture[];
   path: string;
   bytes: number;
   skipped: boolean;
   warnings: string[];
 }
 
-/** 仅按本次抓取的清单确认产物，目录里的旧图、临时文件和手工文件都不参与计数。 */
-export async function saveShopMedia(
-  info: ShopInfo, formatId: string | null, outDir: string,
-): Promise<ShopGetResult> {
-  const wantVideo = (!formatId || formatId === 'shop-video') && !!info.video;
-  const wantImages = (!formatId || formatId === 'shop-images') && info.images.length > 0;
-  const wantDetail = (!formatId || formatId === 'shop-detail') && info.detailImages.length > 0;
-  if (!wantVideo && !wantImages && !wantDetail) {
-    throw new VdlError('bad_input', '这个商品没有该类型的素材（可选 shop-video / shop-images / shop-detail）');
+/** 部分失败仍保持原有失败语义，同时把可交付文件与可重试序号带回各入口。 */
+export class ShopImageError extends VdlError {
+  constructor(public result: ShopGetResult, failures: ShopPicture[]) {
+    super(failures[0].code || 'download_failed',
+      failures.length + ' 张图片未保存。' + failures[0].reason, '按失败序号重试，或重试整组以补齐图片');
   }
+}
 
+function pictureFailure(picture: ShopPicture, err: unknown) {
+  if (err instanceof DownloadCancelled) throw err;
+  picture.path = null;
+  picture.skipped = false;
+  picture.code = err instanceof VdlError ? err.code : 'download_failed';
+  picture.reason = err instanceof VdlError ? err.message : '图片请求或写入失败';
+}
+
+export async function saveShopMedia(
+  info: ShopInfo, formatId: string | null, outDir: string, opts: ShopSelection = {},
+): Promise<ShopGetResult> {
+  const plan = selectedPictures(info, formatId, shopSelection(opts));
   const { dir, db } = await openProduct(info, outDir);
   try {
     const warnings: string[] = [];
     let videoBytes = 0;
     let skipped = true;
     let path = dir;
-    if (wantVideo && info.video) {
+    if (plan.video && info.video) {
       path = join(dir, 'video.mp4');
       if (existsSync(path)) videoBytes = statSync(path).size;
       else {
@@ -530,33 +562,59 @@ export async function saveShopMedia(
       warnings.push('商品视频为平台原格式，未转码');
     }
 
-    const images = wantImages ? await downloadImages(db, dir, 'images', info.images) : null;
-    const detail = wantDetail ? await downloadImages(db, dir, 'detail', info.detailImages) : null;
-    if (images) warnings.push(images.summary);
-    if (detail) warnings.push(detail.summary);
-    if (!wantVideo && wantImages !== wantDetail) path = join(dir, wantImages ? 'images' : 'detail');
+    const pictures: ShopPicture[] = [];
+    const saved = new Map<ShopPicture, string>();
+    for (const item of plan.pictures) {
+      throwIfCancelled();
+      const { kind, index, imageKey } = item;
+      const picture: ShopPicture = { kind, index, imageKey, path: null, skipped: false };
+      try {
+        const file = await savePicture(db, dir, item);
+        picture.path = file.path;
+        picture.skipped = file.skipped;
+        saved.set(picture, file.digest);
+      } catch (err) {
+        pictureFailure(picture, err);
+      }
+      pictures.push(picture);
+      report(pictures.length, plan.pictures.length);
+    }
     throwIfCancelled();
-    const mainFiles = images?.files || [];
-    const detailFiles = detail?.files || [];
-    const imageBytes = [...mainFiles, ...detailFiles].reduce((total, file) => total + verifiedSize(file), 0);
-    return {
+    const imageFiles: string[] = [];
+    const detailImageFiles: string[] = [];
+    let imageBytes = 0;
+    // 最后一张下载期间，前面的文件可能被移动。交付前再核对内容并按实际文件计数。
+    for (const [picture, hash] of saved) {
+      try {
+        const file = picture.path!;
+        if (!sameContents(file, hash)) throw new VdlError('bad_payload', '图片在下载期间被移走或修改');
+        imageBytes += statSync(file).size;
+        (picture.kind === 'image' ? imageFiles : detailImageFiles).push(file);
+      } catch (err) {
+        pictureFailure(picture, err);
+      }
+    }
+    if (imageFiles.length) warnings.push('商品图 ' + imageFiles.length + ' 张：' + join(dir, 'images'));
+    if (detailImageFiles.length) warnings.push('详情长图 ' + detailImageFiles.length + ' 张：' + join(dir, 'detail'));
+    if (!plan.video && !!imageFiles.length !== !!detailImageFiles.length) path = join(dir, imageFiles.length ? 'images' : 'detail');
+    const result: ShopGetResult = {
       source: { platform: 'douyin-shop', sourceId: info.productId || null,
-        primary: wantVideo ? 'video' : null, actualFormat: wantVideo ? 'shop-video' : null },
-      path, bytes: wantVideo ? videoBytes : imageBytes, warnings,
-      skipped: skipped && (images?.skipped ?? true) && (detail?.skipped ?? true),
-      imageFiles: mainFiles.map(file => file.path),
-      detailImageFiles: detailFiles.map(file => file.path),
-      imageBytes,
+        primary: plan.video ? 'video' : null, actualFormat: plan.video ? 'shop-video' : null },
+      path, bytes: plan.video ? videoBytes : imageBytes, warnings, pictures,
+      skipped: skipped && pictures.every(file => file.skipped), imageFiles, detailImageFiles, imageBytes,
     };
+    const failures = pictures.filter(file => !file.path);
+    if (failures.length) throw new ShopImageError(result, failures);
+    return result;
   } finally {
     db.close();
   }
 }
 
 export async function getShopImpl(
-  input: string, formatId: string | null, outDir: string,
+  input: string, formatId: string | null, outDir: string, opts: ShopSelection = {},
 ): Promise<ShopGetResult> {
-  return saveShopMedia(await fetchShopInfo(input), formatId, outDir);
+  return saveShopMedia(await fetchShopInfo(input), formatId, outDir, opts);
 }
 
 export const probeShop = scopedOperation(probeShopImpl);

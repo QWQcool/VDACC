@@ -1,8 +1,7 @@
 /**
  * QQ 音乐引擎（3.1）。
  *
- * - 档位只认接口实际给的 purl：QQ 音乐现在连搜索都要登录，320K/FLAC 还取决于账号会员，
- *   所以不按歌曲元数据里的 `size_320mp3` / `size_flac` 猜档位。
+ * - 关键词搜索走 music_search.ts 的公开目录。实际档位由账号权益和接口返回的 purl 决定。
  * - 登录可选：`auth qq` 扫码导出 cookie 后自动带 `comm.uin` + `comm.authst`(qm_keyst)。
  *   实测同一首歌登录前后可能完全一样——档位由**账号会员权限**决定。
  * - 下载：流式落盘 + 限速 + 续传，ffmpeg 写 title/artist/album 与封面，失败降级保留音频。
@@ -696,8 +695,6 @@ export async function playlistTracks(
  * - 320K/FLAC：登录后仍实测 104003（《雨爱》《我怀念的》《告白气球》等），
  *   档位由账号会员权限决定；代码已带 uin+authst，换会员账号会自动生效，但没有验证过。
  *   这里只保证「如实报告受限」，不做任何绕过。
- * - 搜索：`DoSearchForQQMusicDesktop` 时好时坏——同一账号一次 code=0 返回 3 条，
- *   下一次 2001；不接关键词搜索，只吃 mid / 分享链接。
  * - 其它容器（APE / 192K AAC / DTS）：没验证，先不铺。
  */
 

@@ -72,7 +72,8 @@
     }
   }
 
-  const sidecarFields = ['srtStatus', 'srtCid', 'srt', 'srtCount', 'srtLang', 'srtReason', 'danmakuCount'];
+  const sidecarFields = ['srtStatus', 'srtCid', 'srt', 'srtCount', 'srtLang', 'srtReason', 'danmakuCount',
+    'chapterStatus', 'chapterCount', 'chapterReason'];
 
   function upsert(job) {
     const at = jobs.findIndex((one) => one.id === job.id);
@@ -116,7 +117,7 @@
           // 取消可能发生在 onReady 之前：补一次
           if (job.cancelRequested) engine().cancelTransfer(transferId).catch(() => undefined);
         },
-      }, { subs: job.subs, danmaku: job.danmaku, cover: job.cover });
+      }, { subs: job.subs, subLang: job.subLang, chapters: job.chapters, danmaku: job.danmaku, cover: job.cover });
       job.status = 'done';
       job.percent = 100;
       job.path = result.path;
@@ -222,7 +223,7 @@
       if (!target) return { status: 400, data: { ok: false, error: { code: 'bad_input', message: '缺少 url' } } };
       try {
         // probeAny：平台识别在 core/platform.ts，界面不重复判断（否则会出现两边认成不同平台）
-        const result = await engine().probeAny(target);
+        const result = await engine().probeAny(target, body.inspectOnly === true);
         return { status: 200, data: result };
       } catch (error) {
         return {
@@ -273,6 +274,7 @@
           ...(nameText ? { name: nameText } : {}),
           // 附属产物开关与桌面 /api/jobs 同名字段；端上目前只有 B站 认它们
           subs: !!body.subs, danmaku: !!body.danmaku, cover: !!body.cover,
+          subLang: body.subLang, chapters: body.chapters === true,
           status: 'queued', percent: 0, bytes: 0, total: 0, createdAt: Date.now(),
         };
         jobs.unshift(job);

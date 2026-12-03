@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { request } from '../core/http';
-import type { SubtitleStatus } from '../core/types';
+import { format, type BiliChapter, type BiliSubtitleTrack, type ProbeResult, type SubtitleStatus } from '../core/types';
 
 const REFERER = 'https://www.bilibili.com/';
 
@@ -12,8 +12,15 @@ export interface SubtitleTarget {
   durationMs: number;
 }
 
-type PlayerApi = (path: string, referer: string) => Promise<any>;
-type Track = { lan: string; url: string };
+export type PlayerApi = (path: string, referer: string) => Promise<any>;
+type Track = BiliSubtitleTrack & { url: string };
+export interface PlayerInfo {
+  tracks: Track[];
+  failure?: SubtitleResult;
+  chapters: BiliChapter[];
+  chapterReason?: string;
+  chapterQueryFailed?: boolean;
+}
 type Cue = { from: number; to: number; content: string };
 
 export interface SubtitleResult {
@@ -51,10 +58,31 @@ function matchesTarget(target: SubtitleTarget, data: any): boolean {
   return !!target.epId && String(data?.ep_id) === target.epId;
 }
 
-/** 只把平台明确给出的空数组归为零轨。错误信息不带临时字幕 URL。 */
-async function listTracks(target: SubtitleTarget, api: PlayerApi): Promise<Track[] | SubtitleResult> {
+/** 章节只来自当前 P 的播放器。缺结束时间时按下一章或片长闭合，绝不拿分 P 标题拼章节。 */
+function parseChapters(rows: unknown, durationMs: number): BiliChapter[] {
+  if (!Array.isArray(rows)) return [];
+  const points = rows.map(row => ({
+    title: String(row?.content || row?.title || '').trim(),
+    startMs: row?.from == null ? NaN : Math.round(Number(row.from) * 1000),
+    endMs: Math.round(Number(row?.to) * 1000),
+  })).filter(p => p.title && Number.isSafeInteger(p.startMs) && p.startMs >= 0
+    && (!durationMs || p.startMs < durationMs)).sort((a, b) => a.startMs - b.startMs);
+  const chapters: BiliChapter[] = [];
+  for (const [index, point] of points.entries()) {
+    const limit = points[index + 1]?.startMs ?? (durationMs || Infinity);
+    const endMs = Math.min(limit, point.endMs > point.startMs ? point.endMs : limit);
+    if (Number.isSafeInteger(endMs) && endMs > point.startMs) chapters.push({ ...point, endMs });
+  }
+  return chapters;
+}
+
+/** 字幕和章节共用一次身份核验。零轨时仍可有章节，只有明确的空数组才归为零轨。 */
+export async function readPlayer(target: SubtitleTarget, api: PlayerApi, retryEmpty = true): Promise<PlayerInfo> {
   const empty = noSubtitle(target.cid);
-  const failed = (srtStatus: SubtitleStatus, srtReason: string) => ({ ...empty, srtStatus, srtReason });
+  const failed = (srtStatus: SubtitleStatus, srtReason: string): PlayerInfo => ({
+    tracks: [], failure: { ...empty, srtStatus, srtReason },
+    chapters: [], chapterReason: srtReason, chapterQueryFailed: true,
+  });
   if (!target.epId && !(target.aid && target.cid)) {
     return failed('identity_mismatch', '稿件缺少 aid 或 CID，无法确认字幕归属');
   }
@@ -67,22 +95,61 @@ async function listTracks(target: SubtitleTarget, api: PlayerApi): Promise<Track
       if (!matchesTarget(target, data)) {
         return failed('identity_mismatch', '播放器返回的稿件或分集标识与请求不符，未保存字幕');
       }
+      const chapters = parseChapters(data.view_points, target.durationMs);
+      const info: PlayerInfo = { tracks: [], chapters };
+      if (!chapters.length) info.chapterReason = '平台未提供可用章节';
       const rows = data?.subtitle?.subtitles;
-      if (!Array.isArray(rows)) return failed('invalid_content', '平台未返回有效字幕列表');
-      const tracks: Track[] = rows.map((row) => ({
-        lan: String(row?.lan || '').trim(), url: String(row?.subtitle_url || '').trim(),
-      })).filter((track) => track.url && track.lan);
-      if (tracks.length) return tracks.sort((a, b) => priority(a.lan) - priority(b.lan));
-      if (rows.length) return failed('invalid_content', '字幕轨缺少语言或可下载地址');
-      result = failed('no_tracks', '平台返回的字幕列表为空');
+      const needsLogin = [data.need_login_subtitle, data.subtitle?.need_login_subtitle]
+        .some(value => value === true || value === 1 || value === '1');
+      if (needsLogin && (!Array.isArray(rows) || !rows.some(row => row?.subtitle_url))) {
+        info.failure = { ...empty, srtStatus: 'login_required', srtReason: '平台提示需要登录才能查看字幕，请登录 B 站后重试' };
+        return info;
+      }
+      if (!Array.isArray(rows)) {
+        info.failure = { ...empty, srtStatus: 'invalid_content', srtReason: '平台未返回有效字幕列表' };
+        return info;
+      }
+      for (const row of rows) {
+        const lang = String(row?.lan || '').trim();
+        const url = String(row?.subtitle_url || '').trim();
+        if (!lang || !url) continue;
+        info.tracks.push({ lang, label: String(row.lan_doc || lang), ai: /^ai-/i.test(lang), url });
+      }
+      if (info.tracks.length) {
+        info.tracks.sort((a, b) => priority(a.lang) - priority(b.lang));
+        return info;
+      }
+      info.failure = rows.length
+        ? { ...empty, srtStatus: 'invalid_content', srtReason: '字幕轨缺少语言或可下载地址' }
+        : { ...empty, srtStatus: 'no_tracks', srtReason: '平台返回的字幕列表为空，可登录 B 站后复查当前分 P' };
+      if (rows.length || !retryEmpty) return info;
+      result = info;
     } catch (err) {
       const code = (err as { code?: string })?.code;
       const detail = code && /^(http_\d+|api_error|not_found)$/.test(code) ? `（${code}）` : '';
-      result = failed('request_failed', `字幕列表请求失败${detail}，稍后可重取`);
+      if (!result.chapters.length) result = failed('request_failed', `播放器请求失败${detail}，稍后可重取`);
     }
     if (!attempt) await new Promise((resolve) => setTimeout(resolve, 400));
   }
   return result;
+}
+
+/** 只公开语言和章节，临时正文地址仅在本次请求中使用。 */
+export async function inspectPlayer(probe: ProbeResult, target: SubtitleTarget, api: PlayerApi) {
+  const info = await readPlayer(target, api, false);
+  const media = probe.media!;
+  media.subtitleTracks = info.tracks.map(({ lang, label, ai }) => ({ lang, label, ai }));
+  media.subtitleStatus = info.failure?.srtStatus || 'available';
+  media.subtitleReason = info.failure?.srtReason || undefined;
+  media.chapters = info.chapters;
+  media.chapterReason = info.chapterReason;
+  if (info.tracks.length) probe.formats.push(format({ id: 'subtitle', label: '仅字幕', ext: 'srt' }));
+  return probe;
+}
+
+/** 防止语言码进入路径时与其它语言重名。平台常用语言码保持原样。 */
+export function subtitleSuffix(language?: string): string {
+  return language ? '.' + encodeURIComponent(language).replace(/\./g, '%2E') + '.srt' : '.srt';
 }
 
 /** 丢弃空行、倒序或无时间的条目，防止只有序号和时间码的文件被计为成功。 */
@@ -103,12 +170,18 @@ function parseCues(body: unknown): Cue[] {
 /** 下载和端上发布共用校验。写盘失败与轨道无关，此时换语言没有帮助。 */
 export async function saveBiliSubtitle(
   target: SubtitleTarget, api: PlayerApi, publish: (text: string) => Promise<string>,
+  language?: string, player?: PlayerInfo,
 ): Promise<SubtitleResult> {
-  const tracks = await listTracks(target, api);
-  if (!Array.isArray(tracks)) return tracks;
+  const info = player || await readPlayer(target, api);
+  if (info.failure) return info.failure;
+  const tracks = language ? info.tracks.filter(track => track.lang === language) : info.tracks;
+  if (!tracks.length) return {
+    ...noSubtitle(target.cid), srtStatus: 'language_unavailable',
+    srtReason: `没有指定字幕轨 ${language}，可用语言：${info.tracks.map(t => t.lang).join('、')}`,
+  };
   let firstFailure: SubtitleResult | undefined;
   for (const track of tracks) {
-    const result = { ...noSubtitle(target.cid), srtLang: track.lan };
+    const result = { ...noSubtitle(target.cid), srtLang: track.lang };
     const fail = (srtStatus: SubtitleStatus, srtReason: string) => ({ ...result, srtStatus, srtReason });
     let response: Response;
     try {

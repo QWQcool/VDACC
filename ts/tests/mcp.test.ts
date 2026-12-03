@@ -28,10 +28,10 @@ describe('MCP 协议帧', () => {
     expect(res).toBeNull();
   });
 
-  test('tools/list 给出四个工具，且都声明了必填入参', () => {
+  test('tools/list 给出工具清单与必填入参', () => {
     return handleRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { call: okCall({}) }).then((res) => {
       const names = res.result.tools.map((t: any) => t.name);
-      expect(names).toEqual(['probe', 'get', 'album', 'jobs']);
+      expect(names).toEqual(['search', 'probe', 'get', 'album', 'jobs']);
       for (const tool of res.result.tools) {
         expect(tool.description.length).toBeGreaterThan(10);
         expect(tool.inputSchema.type).toBe('object');
@@ -63,6 +63,29 @@ describe('工具映射', () => {
     ],
     warnings: [],
   };
+
+  test('仅查当前 P 和按语言单取字幕保留 CID、人工轨与 AI 轨的区别', async () => {
+    const url = 'BV1234567890?p=2';
+    const tracks = [{ lang: 'zh-CN', ai: false }, { lang: 'ai-zh', ai: true }];
+    const inspect = await handleRpc({
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'probe', arguments: { url, inspect_only: true } },
+    }, { call: async (path, init) => {
+      expect(path).toBe('/api/probe');
+      expect(init?.body).toEqual({ url, inspectOnly: true });
+      return { status: 200, data: { ...probeData, media: { cid: 222, subtitleTracks: tracks } } };
+    } });
+    expect(JSON.parse(inspect.result.content[0].text)).toMatchObject({ cid: 222, subtitleTracks: tracks });
+    const get = await handleRpc({
+      jsonrpc: '2.0', id: 2, method: 'tools/call',
+      params: { name: 'get', arguments: { url, format_id: 'subtitle', sub_lang: 'ai-zh' } },
+    }, { call: async (path, init) => {
+      expect(path).toBe('/api/jobs');
+      expect(init?.body).toMatchObject({ url, formatIds: ['subtitle'], subs: true, subLang: 'ai-zh' });
+      return { status: 202, data: { ok: true, job: { id: 'ab', status: 'queued' } } };
+    } });
+    expect(JSON.parse(get.result.content[0].text).job_id).toBe('ab');
+  });
 
   test('probe 只留有用字段（整份结果几 KB，塞进上下文就浪费）', async () => {
     const res = await handleRpc(
@@ -339,8 +362,20 @@ describe('摘要函数', () => {
     expect(summarizeAlbum({})).toMatchObject({ ok: false, tracks: [] });
   });
 
-  test('工具清单是固定的四项（防止手滑加第 5 个又没写描述）', () => {
-    expect(TOOLS.map((t) => t.name)).toEqual(['probe', 'get', 'album', 'jobs']);
+  test('search 透传关键词、页码、平台分组，全部失败保留每站错误', async () => {
+    expect(TOOLS.find(t => t.name === 'search')?.inputSchema.required).toEqual(['query']);
+    const args = { query: '歌手 live', page: 2, pageSize: 3, platform: 'qq' };
+    const msg = { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'search', arguments: args } };
+    for (const ok of [true, false]) {
+      const data = { ok, groups: [{ platform: 'qq', error: ok ? null : { code: 'network' } }] };
+      const reply = await handleRpc(msg, { call: async (path, init) => {
+        expect(path).toBe('/api/search');
+        expect(init).toEqual({ method: 'POST', body: args });
+        return { status: ok ? 200 : 502, data };
+      } });
+      expect(!!reply.result.isError).toBe(!ok);
+      expect(JSON.parse(reply.result.content[0].text)).toEqual(data);
+    }
   });
 });
 

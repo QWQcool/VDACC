@@ -616,7 +616,9 @@ async function getNeteaseImpl(input: string, formatId: string | null, outDir: st
 }
 
 export function previewNetease(formatId: string): string {
-  return formatUrls().get(formatId)?.url || "";
+  // 官方接口仍可能给 HTTP，音乐 CDN 支持原路径的 HTTPS，预览代理只接受加密地址。
+  const url = formatUrls().get(formatId)?.url || '';
+  return url.replace(/^http:\/\/([\w.-]+\.music\.12[67]\.net)\//i, 'https://$1/');
 }
 
 export const probeNetease = scopedOperation(probeNeteaseImpl);

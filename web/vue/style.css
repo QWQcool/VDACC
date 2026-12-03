@@ -152,6 +152,13 @@
 
 /* ── 输入 ───────────────────────────────── */
 .probe-row { display: flex; gap: 10px; }
+.music-query select.input { flex: 0 1 9rem; font: inherit; }
+.music-group { margin-top: 20px; }
+.music-row, .music-pages { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+.music-row { padding: 10px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.music-row a { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+.music-note { color: var(--text-2); font-size: 13px; line-height: 1.6; margin-top: 6px; }
+.music-pages { margin-top: 16px; justify-content: center; }
 
 .input {
   flex: 1; min-width: 0;
@@ -310,11 +317,12 @@
 }
 .shop-thumb:hover { border-color: var(--accent); }
 .shop-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.shop-idx {
-  position: absolute; right: 4px; bottom: 4px; padding: 1px 5px;
-  border-radius: 4px; background: var(--surface); opacity: .88;
-  font-family: var(--font-mono); font-size: 10px; color: var(--text-2);
+.picture-result { margin: 6px 0; overflow-wrap: anywhere; font-size: 12px; }
+.check-option {
+  display: inline-flex; align-items: center; gap: 6px; padding: 6px 0;
+  font-size: 12px; color: var(--text-2); cursor: pointer;
 }
+.check-option input { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
 
 /* ── 开关 ───────────────────────────────── */
 .switch { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-2); cursor: pointer; }
@@ -555,7 +563,7 @@
   .media { flex-direction: column; }
   .thumb { width: 100%; }
   .probe-row { flex-wrap: wrap; }
-  .probe-row .input { flex-basis: 100%; }
+  .probe-row .input, .music-query select.input { flex-basis: 100%; }
   .probe-row .btn { width: 100%; }
   .quality-tray { width: 100%; }
   /* 别把 5 个档位挤成一行（会只剩「10…」）；给个下限让它换行 */
@@ -580,9 +588,11 @@
   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
   overflow: hidden; white-space: pre-wrap; word-break: break-word;
 }
-.part-row { align-items: center; }
+.part-row { align-items: center; flex-wrap: wrap; }
 .part-row .name { min-width: 120px; }
-.part-opts { display: flex; align-items: center; gap: 4px; flex: none; }
+.part-opts, .subtitle-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.subtitle-tools { margin: 10px 0; gap: 12px; }
+.part-opts select.input, .subtitle-tools select.input { width: auto; max-width: 100%; padding: 5px 9px; font: inherit; }
 .chip {
   font-size: 11px; line-height: 1; padding: 5px 8px; border-radius: 999px;
   border: 1px solid var(--line); background: var(--surface);

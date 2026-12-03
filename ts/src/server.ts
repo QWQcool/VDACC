@@ -7,6 +7,7 @@ import { dirname, join, normalize, resolve } from 'node:path';
 import { claimStore, jobStorePath, waitForBackend } from './core/backend';
 import { bundledPage } from './web_assets';
 import { planAlbum } from './core/album';
+import { requireBili, subtitleLanguage } from './core/bili_options';
 import { DownloadCancelled } from './core/cancel';
 import { loadConfig, saveConfig } from './core/config';
 import { fail, VdlError } from './core/errors';
@@ -15,11 +16,12 @@ import { writeJsonAtomic } from './core/storage';
 import { UA } from './core/http';
 import { platformOf } from './core/platform';
 import { pickSha256For, runDoctor } from './core/doctor';
-import { matchActiveJob, type JobRequest } from './core/jobmatch';
+import { matchActiveJob, reusableHistory, type JobRequest } from './core/jobmatch';
+import { retryPicture, shopSelection } from './core/shop_selection';
 import { runOperation } from './core/operation';
 import { currentLimitBytesPerSec, setLimitBytesPerSec } from './core/rate';
 import { getDouyin, previewDouyin, probeDouyin } from './engines/douyin';
-import { getShop, probeShop } from './engines/douyin_shop';
+import { getShop, probeShop, ShopImageError } from './engines/douyin_shop';
 import { resolveTarget } from './core/dispatch';
 import {
   albumTracks as neteaseAlbum, playlistTracks as neteasePlaylist,
@@ -27,10 +29,11 @@ import {
 } from './engines/netease';
 import { albumTracks as qqAlbum, playlistTracks as qqPlaylist, getQQ, previewQQ, probeQQ } from './engines/qq';
 import { getKuwo, probeKuwo } from './engines/kuwo';
+import { searchMusic } from './engines/music_search';
 import { albumTracks as kugouAlbum, playlistTracks as kugouPlaylist, getKugou, probeKugou } from './engines/kugou';
 import { canHandle as canSniff, getSniff, probeSniff } from './engines/sniff';
 import {
-  getBilibiliApi, previewBilibili, previewBilibiliAudio, probeBilibiliApi, refetchSidecars, sidecarWarnings,
+  getBilibiliApi, inspectBilibiliApi, previewBilibili, previewBilibiliAudio, probeBilibiliApi, refetchSidecars, sidecarWarnings,
 } from './engines/bilibili_api';
 import {
   SITES as AUTH_SITES, authErrorOf, clearAuthError, login as authLogin,
@@ -40,7 +43,7 @@ import { QR_SITES, logoutSite as qrLogout, qrGenerate, qrPoll, type QrSite } fro
 import { renewStatus } from './auth_renew';
 import { fetchCollection, parseCollectionTarget } from './engines/bilibili_collection';
 import { componentPath, genericInstalled, getGeneric, probeGeneric } from './engines/generic';
-import { shopImageFields, type DownloadOptions, type Job, type ProbeResult } from './core/types';
+import { MUSIC_SITES, shopImageFields, type DownloadOptions, type Job, type ProbeResult } from './core/types';
 import { buildArtifacts, refreshArtifacts } from './core/artifacts';
 
 const argv = process.argv.slice(2);
@@ -168,10 +171,13 @@ async function probeUrl(url: string): Promise<ProbeResult> {
 async function downloadUrl(url: string, formatId: string,
                              opts: DownloadOptions = {}) {
   const resolved = await resolveTarget(url);
+  if ((opts.imageIndices || opts.detailIndices) && resolved.platform !== 'douyin-shop') {
+    throw new VdlError('bad_input', '选图只支持商城商品');
+  }
   url = resolved.target;
   switch (resolved.platform) {
     case 'douyin': return getDouyin(url, formatId, OUT, opts);
-    case 'douyin-shop': return getShop(url, formatId, OUT);
+    case 'douyin-shop': return getShop(url, formatId, OUT, opts);
     case 'netease': return getNetease(url, formatId, OUT, {
       lyricsOnly: opts.lyricsOnly, translateLyrics: opts.lyricsTranslate,
     });
@@ -202,17 +208,20 @@ function createJob(opts: JobRequest): Job {
     id: randomBytes(4).toString('hex'), url, formatId: formatId || '',
     ...(name ? { name } : {}),
     status: 'queued', percent: 0, bytes: 0, total: 0, createdAt: Date.now(),
-    ...(opts.subs ? { subs: true } : {}),
+    ...(opts.subs || opts.subLang || formatId === 'subtitle' ? { subs: true } : {}),
+    ...(opts.subLang ? { subLang: opts.subLang } : {}),
+    ...(opts.chapters ? { chapters: true } : {}),
     ...(opts.danmaku ? { danmaku: true } : {}),
     ...(opts.cover ? { cover: true } : {}),
     // 歌词开关：false 不落字段，任务 JSON 里不出现无意义的 `lyricsOnly:false`
     ...(opts.lyricsOnly ? { lyricsOnly: true } : {}),
     ...(opts.lyricsTranslate ? { lyricsTranslate: true } : {}),
+    ...shopSelection(opts),
   };
 }
 
 /** 整批先检查冲突（包括批次内部），统一持久化后再启动，避免失败时已有部分任务在下载。 */
-function submitJobs(requests: JobRequest[]): { created: Job[]; reused: Job[] } {
+function submitJobs(requests: JobRequest[], force = false): { created: Job[]; reused: Job[] } {
   const created: Job[] = [];
   const reused: Job[] = [];
   const candidates = [...jobs.values()];
@@ -232,6 +241,13 @@ function submitJobs(requests: JobRequest[]): { created: Job[]; reused: Job[] } {
       }
     }
     if (duplicate) { reused.push(duplicate); continue; }
+    if (!force) {
+      const latest = candidates.findLast(job => job.url === request.url);
+      if (latest && reusableHistory(latest, request, OUT)) {
+        reused.push(latest);
+        continue;
+      }
+    }
     const job = createJob(request);
     candidates.push(job);
     created.push(job);
@@ -302,7 +318,9 @@ async function runJob(job: Job): Promise<void> {
     try {
       const out = await runOperation(() => downloadUrl(job.url, job.formatId, {
         cover: job.cover, subs: job.subs, danmaku: job.danmaku,
+        subLang: job.subLang, chapters: job.chapters,
         lyricsOnly: job.lyricsOnly, lyricsTranslate: job.lyricsTranslate,
+        imageIndices: job.imageIndices, detailIndices: job.detailIndices, imageKeys: job.imageKeys,
       }), {
         cancelled: () => !!job.cancelRequested,
         progress(written, total) {
@@ -321,6 +339,9 @@ async function runJob(job: Job): Promise<void> {
         ...('lyricsFiles' in out ? { lyricsFiles: out.lyricsFiles } : {}),
         ...('imageFiles' in out ? shopImageFields(out) : {}),
         ...('srt' in out ? jobSidecars(out) : {}),
+        ...('chapterStatus' in out ? {
+          chapterStatus: out.chapterStatus, chapterCount: out.chapterCount, chapterReason: out.chapterReason,
+        } : {}),
         warnings: out.warnings || [],
       });
     } catch (err) {
@@ -330,6 +351,15 @@ async function runJob(job: Job): Promise<void> {
       } else {
         job.status = 'failed';
         job.error = failBody('ts', err).error;
+        if (err instanceof ShopImageError) {
+          const out = err.result;
+          Object.assign(job, {
+            ...shopImageFields(out), artifacts: buildArtifacts(out, job.formatId, job),
+            bytes: out.bytes, total: 0, warnings: out.warnings,
+            percent: Math.round(100 * (out.imageFiles.length + out.detailImageFiles.length) / out.pictures.length),
+            ...(out.bytes ? { path: out.path } : {}),
+          });
+        }
       }
       job.finishedAt = Date.now();
     } finally {
@@ -423,12 +453,12 @@ export function startServer(opts: ServeOptions = {}) {
     if (path === '/api/health') {
       return json({
         // 与根 package.json / ts/package.json 保持一致（server 要能单独编译成 exe，不读文件）
-        ok: true, version: '4.0.0', schema: 2, outDir: OUT,
+        ok: true, version: '4.1.0', schema: 2, outDir: OUT,
         jobs: order.length, engine: 'ts',
         theme: (loadConfig().theme || 'light'),
         limitRate: currentLimitBytesPerSec(),
         // qrSites 决定「登录」按钮走扫码弹层还是走电脑上的 Edge。
-        capabilities: { qrSites: QR_SITES },
+        capabilities: { qrSites: QR_SITES, musicSearch: MUSIC_SITES, historyReuse: true },
         warnings: persistenceWarning ? [persistenceWarning] : [],
       });
     }
@@ -459,11 +489,21 @@ export function startServer(opts: ServeOptions = {}) {
       });
     }
 
+    if (path === '/api/search' && req.method === 'POST') {
+      const body = await req.json().catch(() => null);
+      const result = await searchMusic(body || {});
+      return json(result, result.ok ? 200 : 502);
+    }
+
     if (path === '/api/probe' && req.method === 'POST') {
       const body = (await req.json().catch(() => null)) || {};
       const target = String(body.url || '').trim();
       if (!target) return json({ ok: false, error: { code: 'bad_input', message: '缺少 url' } }, 400);
       try {
+        if (body.inspectOnly === true) {
+          requireBili(target);
+          return json(await inspectBilibiliApi(target));
+        }
         return json(await probeUrl(target));
       } catch (err) {
         return json(failBody('ts', err));
@@ -695,7 +735,11 @@ export function startServer(opts: ServeOptions = {}) {
         return json({ ok: false, error: { code: 'unsupported', message: '附属重取只支持 B站' } }, 400);
       }
       try {
+        if (job.formatId === 'subtitle') {
+          return json({ ok: false, error: { code: 'bad_input', message: '纯字幕任务请直接重试' } }, 400);
+        }
         const out = await refetchSidecars(job.url, job.path, {
+          subLang: job.subLang,
           subs: true, danmaku: job.danmaku === true, expectedCid: job.srtCid,
         });
         const previous = sidecarWarnings(job);
@@ -873,18 +917,25 @@ export function startServer(opts: ServeOptions = {}) {
       if (!ids.length || ids.length > 20 || (Array.isArray(body.formatIds) && body.formatIds.length !== ids.length)) {
         throw new VdlError('bad_input', '每次提交 1–20 个有效档位');
       }
+      const subLang = subtitleLanguage(body.subLang);
+      if (subLang || body.chapters === true || ids.includes('subtitle')) requireBili(target);
       // 附属产物开关：只认显式 true，避免字符串 "false" 之类被当成开启
       const opts = {
         cover: body.cover === true,
-        subs: body.subs === true,
+        subs: body.subs === true || !!subLang,
+        subLang, chapters: body.chapters === true,
         danmaku: body.danmaku === true,
         // 网易云歌词：`lyricsOnly` 让这个任务只产 .lrc（不下载音频）
         lyricsOnly: body.lyricsOnly === true,
         lyricsTranslate: body.lyricsTranslate === true,
+        ...shopSelection(body),
       };
       // 显示名：批量入口（专辑/歌单/收藏夹/分P）已经知道标题，带上它任务卡才不是一串 id
       const name = displayName(body.name);
-      const created = submitJobs([...new Set(ids)].map((formatId) => ({ url: target, formatId, name, ...opts })));
+      if (ids.length > 1 && (opts.imageIndices || opts.detailIndices)) {
+        throw new VdlError('bad_input', '选图时只需一个任务，同时下载视频可指定 shop-video');
+      }
+      const created = submitJobs([...new Set(ids)].map((formatId) => ({ url: target, formatId, name, ...opts })), body.force === true);
       return json({
         ok: true, jobs: created.created, reused: created.reused.map((j) => j.id),
         job: created.created[0] || created.reused[0],
@@ -934,7 +985,7 @@ export function startServer(opts: ServeOptions = {}) {
       const failed = order
         .map((id) => jobs.get(id))
         .filter((job): job is Job => !!job && job.status === 'failed');
-      const result = submitJobs(failed);
+      const result = submitJobs(failed, true);
       return json({ ok: true, failed: failed.length, created: result.created.length });
     }
 
@@ -964,7 +1015,18 @@ export function startServer(opts: ServeOptions = {}) {
       if (!['done', 'failed', 'cancelled'].includes(job.status)) {
         throw new VdlError('bad_input', `任务尚未结束（${job.status}）`, '等待该任务结束后重试');
       }
-      const { created, reused } = submitJobs([job]);
+      const raw = await req.text();
+      let selection: { imageKind?: unknown; imageIndex?: unknown } = {};
+      if (raw) {
+        try { selection = JSON.parse(raw); }
+        catch { throw new VdlError('bad_input', '重试参数必须是 JSON 对象'); }
+        if (!selection || typeof selection !== 'object' || Array.isArray(selection)) {
+          throw new VdlError('bad_input', '重试参数必须是 JSON 对象');
+        }
+      }
+      const request = selection.imageKind !== undefined || selection.imageIndex !== undefined
+        ? retryPicture(job, selection.imageKind, selection.imageIndex) : job;
+      const { created, reused } = submitJobs([request], true);
       return json({ ok: true, job: created[0] || reused[0], reused: reused.length > 0 }, 202);
     }
 
