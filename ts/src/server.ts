@@ -519,7 +519,15 @@ export function startServer(opts: ServeOptions = {}) {
       if (!file) {
         return new Response('not found', { status: 404 });
       }
-      return new Response(Bun.file(file));
+      // 页面/脚本/样式必须每次回源校验。以前这里只返回 Bun.file，没有 Cache-Control：
+      // 浏览器按「Last-Modified 至今的 10%」做启发式缓存，于是**同步了远端改动、也重启了服务，
+      // 页面仍是几天前的旧 JS**（缩略图画廊根本不渲染，看起来像抓不到图）。本地服务校验一次
+      // 只花几百字节，别为了这点开销把「明明改好了却看不到」的坑留给自己。
+      // 图片/字体这类内容寻址资源不加，保持默认。
+      const cacheable = /\.(?:html|js|mjs|css|json)$/i.test(rel);
+      return new Response(Bun.file(file), {
+        headers: cacheable ? { 'Cache-Control': 'no-cache' } : {},
+      });
     }
 
     if (!authorized(req, url)) return json({ ok: false, error: { code: 'unauthorized', message: 'token 无效' } }, 401);

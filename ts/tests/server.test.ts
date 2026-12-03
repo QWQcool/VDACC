@@ -109,6 +109,19 @@ describe('服务端安全边界', () => {
     expect(await (await authed('/api/preview?path=' + encodeURIComponent(join(TMP, 'out', 'inside.txt')))).text()).toBe('inside');
   });
 
+  // 静态页/脚本/样式必须每次回源校验。缺了 no-cache 时浏览器按「Last-Modified 至今的 10%」
+  // 做启发式缓存，症状是「代码已改好、服务也重启了，页面还是几天前的旧 JS」。
+  test('页面与脚本声明 no-cache，图片等二进制资源保持默认', async () => {
+    for (const path of ['/', '/vue/app.js', '/vue/style.css', '/vue/i18n.js']) {
+      const res = await fetch(BASE + path);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('cache-control')).toBe('no-cache');
+    }
+    const icon = await fetch(BASE + '/assets/icon-192.png');
+    expect(icon.status).toBe(200);
+    expect(icon.headers.get('cache-control')).toBeNull();
+  });
+
   // 成品预览地址：界面不再自己拼 URL（手机壳里会拼成 file:///api/preview…）
   test('preview-url 给出可直接播放的地址，越界路径拒绝', async () => {
     const inside = join(TMP, 'out', 'inside.txt');
