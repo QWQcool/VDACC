@@ -13,11 +13,11 @@ import { request } from '../../../../ts/src/core/http';
 import { VdlError } from '../../../../ts/src/core/errors';
 import { safeName } from '../../../../ts/src/core/naming';
 import { readId3v2 } from '../../../../ts/src/core/tags';
-import { format, type Format, type ProbeResult } from '../../../../ts/src/core/types';
+import { audioFormat, format, type Format, type ProbeResult } from '../../../../ts/src/core/types';
 import { call } from '../shims/bridge';
 import { readHead } from './staging';
 import {
-  assertNotTruncated, downloadToStaging, type MusicHooks, probeAudioUrl, publishStaged,
+  assertNotTruncated, verifyStagedFlac, downloadToStaging, type MusicHooks, probeAudioUrl, publishStaged,
   stemOf, tagStaged, writeTextSidecar,
 } from './music-common';
 
@@ -310,6 +310,7 @@ export async function downloadKuwo(
     onReady: hooks.onReady,
   });
   assertNotTruncated(bytes, cached.expected, '音频');
+  await verifyStagedFlac(name, fmt.ext);
 
   // 元数据降级时，文件自带的 ID3 比 rid 命名可靠：读得出来就改名（不猜）
   if (info.degraded) {
@@ -352,6 +353,7 @@ export async function downloadKuwo(
     bytes: published.bytes,
     name,
     label: fmt.label,
+    actualFormat: audioFormat(fmt),
     resumeFrom,
     ms: Date.now() - started,
     warnings,

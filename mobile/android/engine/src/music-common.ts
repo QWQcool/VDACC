@@ -8,12 +8,27 @@
  * 与桌面端的差异：桌面用 ffmpeg 写标签；端上没有 ffmpeg，用 `audiometa` 自己拼字节。
  * 因此这里把「标签写失败」降级成 warning——音频已经下好了，不能因为标签丢文件。
  */
+import { assertFlacHeader } from '../../../../ts/src/core/audio_quality';
 import { UA, request } from '../../../../ts/src/core/http';
 import { VdlError } from '../../../../ts/src/core/errors';
 import { call } from '../shims/bridge';
 import { startTransfer } from '../shims/transfer';
 import { buildAudioTag, imageSize, type AudioMeta } from './audiometa';
 import { readHead, rewriteStaged, writeTextAndPublish } from './staging';
+
+/** 必须在标签处理的降级分支外检查，否则假无损只会变成标签警告并被发布。 */
+export async function verifyStagedFlac(name: string, ext: string): Promise<void> {
+  if (ext !== 'flac') return;
+  const head = await readHead(name, 8);
+  try {
+    assertFlacHeader(head.bytes);
+  } catch (error) {
+    // 只清空本次无效的暂存，否则重试会续传同一份错误文件。
+    const opened = await call<{ handle: string }>('fs.openWrite', { name });
+    await call('fs.closeWrite', { handle: opened.handle });
+    throw error;
+  }
+}
 
 export type AudioProbeResult = { ok: boolean; size: number; reason: string };
 

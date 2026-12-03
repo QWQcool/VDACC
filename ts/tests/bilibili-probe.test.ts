@@ -237,6 +237,10 @@ describe('B站 probe：档位、音轨与接口错误', () => {
     expect(seen.some((u) => u.includes('v1920.m4s'))).toBe(false);
     // 这个环境把 VDL_FFMPEG 指到了不存在的路径：必须如实说明「没转封装」
     expect(out.warnings.join(' ')).toContain('ffmpeg');
+    expect(out.srtStatus).toBe('not_requested');
+    const again = await getBilibiliApi(BVID, 'audio', outDir, { subs: true, danmaku: true });
+    expect(again).toMatchObject({ skipped: true, srtStatus: 'unsupported', srt: null, srtCount: 0 });
+    expect(again.warnings.join(' ')).toContain('仅音频档下载时不取弹幕');
   });
 
   test('B2d 没有音频轨时单独下音频：no_stream，不生成空文件', async () => {

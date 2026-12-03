@@ -962,7 +962,9 @@ createApp({
     };
 
     /** 只有 B站 的成品任务才有附属可重取。 */
-    const isBiliJob = (j) => /bilibili\.com|b23\.tv|^BV[0-9A-Za-z]{10}$/.test(String(j.url || ''));
+    // 手机本地引擎尚无补取接口，连接电脑时仍由桌面服务处理。
+    const isBiliJob = (j) => !window.VDACC_ENGINE
+      && /bilibili\.com|b23\.tv|^BV[0-9A-Za-z]{10}(?:\?[^\s]*)?$/i.test(String(j.url || ''));
 
     async function refetchJobSidecars(job) {
       const data = await api(`/api/jobs/${job.id}/sidecar`, { method: 'POST' });

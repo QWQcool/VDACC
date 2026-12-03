@@ -12,13 +12,13 @@ import { request } from '../../../../ts/src/core/http';
 import { VdlError } from '../../../../ts/src/core/errors';
 import { httpHint } from '../../../../ts/src/core/hints';
 import { safeName } from '../../../../ts/src/core/naming';
-import { format, type Format, type ProbeResult } from '../../../../ts/src/core/types';
+import { audioFormat, format, type Format, type ProbeResult } from '../../../../ts/src/core/types';
 import type { AlbumInfo, AlbumTrack } from '../../../../ts/src/core/album';
 import { bareNumericId, emptyCollection } from '../../../../ts/src/core/collection';
 import { collectPages } from '../../../../ts/src/core/paging';
 import { md5Hex } from '../shims/md5';
 import {
-  assertNotTruncated, downloadToStaging, type MusicHooks, probeAudioUrl, publishStaged,
+  assertNotTruncated, verifyStagedFlac, downloadToStaging, type MusicHooks, probeAudioUrl, publishStaged,
   stemOf, tagStaged,
 } from './music-common';
 
@@ -69,8 +69,10 @@ async function trackerCdn(hash: string): Promise<{ url: string; ext: string; bit
   try {
     const data = await json(`${TRACKER}${hash}&key=${trackerKey(hash)}`);
     if (Number(data?.status) !== 1 || !data?.url) return null;
-    const ext = String(data.extName || '').toLowerCase() === 'flac' ? 'flac' : 'mp3';
-    return { url: String(data.url), ext, bitrate: Number(data.bitRate || 0), size: Number(data.fileSize || 0) };
+    const ext = String(data.extName || /\.(flac|mp3)(?:[?#]|$)/i.exec(data.url)?.[1] || '').toLowerCase();
+    const rate = Number(data.bitRate || 0);
+    const bitrate = rate > 0 && rate < 10000 ? rate * 1000 : rate;
+    return { url: String(data.url), ext, bitrate, size: Number(data.fileSize || 0) };
   } catch {
     return null;
   }
@@ -142,12 +144,14 @@ export async function probeImpl(input: string): Promise<KugouProbeInternal> {
   const quality = await searchQualities(title, artist, hash);
   if (quality.sq) {
     const got = await trackerCdn(quality.sq.hash);
-    if (got) candidates.push({ id: 'kg-flac', url: got.url, ext: 'flac', bitrate: got.bitrate, size: got.size || quality.sq.size, source: 'trackercdn SQ' });
+    if (got && got.ext && got.ext !== 'flac') warnings.push(`SQ 返回 ${got.ext}，已跳过该无损档`);
+    else if (got) candidates.push({ id: 'kg-flac', url: got.url, ext: 'flac', bitrate: got.bitrate, size: got.size || quality.sq.size, source: 'trackercdn SQ' });
     else warnings.push('SQ(FLAC) 取址失败，已跳过');
   }
   if (quality.hq) {
     const got = await trackerCdn(quality.hq.hash);
-    if (got) candidates.push({ id: 'kg-320', url: got.url, ext: got.ext, bitrate: got.bitrate || 320000, size: got.size || quality.hq.size, source: 'trackercdn 320' });
+    if (got && got.bitrate > 0 && got.bitrate < 304000) warnings.push(`320K 档实际仅 ${Math.round(got.bitrate / 1000)}K，已跳过`);
+    else if (got) candidates.push({ id: 'kg-320', url: got.url, ext: got.ext === 'flac' ? 'flac' : 'mp3', bitrate: got.bitrate, size: got.size || quality.hq.size, source: 'trackercdn 320' });
   }
   if (!quality.sq && !quality.hq) {
     if (quality.status === 'failed') {
@@ -261,6 +265,7 @@ export async function downloadKugou(
     onReady: hooks.onReady,
   });
   assertNotTruncated(bytes, cached.expected, '音频');
+  await verifyStagedFlac(name, fmt.ext);
 
   const warnings = await tagStaged(name, {
     title: info.title, artist: info.artist, album: info.album,
@@ -273,6 +278,7 @@ export async function downloadKugou(
     bytes: published.bytes,
     name,
     label: fmt.label,
+    actualFormat: audioFormat(fmt),
     resumeFrom,
     ms: Date.now() - started,
     warnings,

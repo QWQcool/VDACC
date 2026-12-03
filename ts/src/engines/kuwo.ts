@@ -10,14 +10,14 @@ import { operationState, scopedOperation } from '../core/operation';
 import { closeSync, existsSync, mkdirSync, openSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { streamToFile, tagAudio } from '../core/audio';
+import { streamToFile, tagAudio, verifyFlacFile } from '../core/audio';
 import { releaseDest, reserveDest } from '../core/dest';
 import { VdlError } from '../core/errors';
 import { httpHint } from '../core/hints';
 import { UA, request } from '../core/http';
 import { safeName } from '../core/naming';
 import { readId3v2 } from '../core/tags';
-import { format, type Format, type Media, type ProbeResult } from '../core/types';
+import { audioFormat, format, type Format, type Media, type ProbeResult } from '../core/types';
 
 const SEARCH = 'http://search.kuwo.cn/r.s?ft=music&itemset=web_2013&client=kt&pn=0&rn=10&rformat=json&encoding=utf8&all=';
 const SONG_INFO = 'https://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=';
@@ -359,7 +359,8 @@ async function getKuwoImpl(input: string, formatId: string | null, outDir: strin
   const warnings: string[] = [];
   try {
   if (existsSync(dest)) {
-    return { path: dest, bytes: statSync(dest).size, skipped: true, warnings: [] };
+    await verifyFlacFile(dest, fmt.ext);
+    return { path: dest, bytes: statSync(dest).size, skipped: true, actualFormat: audioFormat(fmt), warnings: [] };
   }
 
   const part = dest + '.part';
@@ -395,6 +396,7 @@ async function getKuwoImpl(input: string, formatId: string | null, outDir: strin
       // 标签读不出来就保持 rid 命名
     }
   }
+  await verifyFlacFile(part, fmt.ext, true);
   renameSync(part, dest);
 
   if (info.lrc) {
@@ -404,7 +406,7 @@ async function getKuwoImpl(input: string, formatId: string | null, outDir: strin
     dest, title: info.title, artist: info.artist, album: info.album,
     coverUrl: info.cover, referer: REFERER,
   }));
-  return { path: dest, bytes: statSync(dest).size, skipped: false, warnings };
+  return { path: dest, bytes: statSync(dest).size, skipped: false, actualFormat: audioFormat(fmt), warnings };
   } finally {
     releaseDest(dest);
   }

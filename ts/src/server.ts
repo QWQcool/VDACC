@@ -38,7 +38,7 @@ import { QR_SITES, logoutSite as qrLogout, qrGenerate, qrPoll, type QrSite } fro
 import { renewStatus } from './auth_renew';
 import { fetchCollection, parseCollectionTarget } from './engines/bilibili_collection';
 import { componentPath, genericInstalled, getGeneric, probeGeneric } from './engines/generic';
-import type { DownloadOptions, Job, ProbeResult } from './core/types';
+import { shopImageFields, type DownloadOptions, type Job, type ProbeResult } from './core/types';
 
 const argv = process.argv.slice(2);
 const flag = (name: string, def: string) => {
@@ -286,6 +286,7 @@ async function runOne(): Promise<void> {
 /** 只复制引擎确认的附属结果，保留任务自己的下载开关。补取失败时也要同步空值。 */
 function jobSidecars(out: Awaited<ReturnType<typeof refetchSidecars>>) {
   return {
+    srtStatus: out.srtStatus, srtCid: out.srtCid,
     srt: out.srt, srtCount: out.srtCount, srtLang: out.srtLang, srtReason: out.srtReason,
     danmakuXml: out.danmaku, danmakuAss: out.danmakuAss, danmakuCount: out.danmakuCount,
     danmakuRendered: out.danmakuRendered, danmakuSkipped: out.danmakuSkipped,
@@ -324,7 +325,9 @@ async function runJob(job: Job): Promise<void> {
         status: 'done', percent: 100, bytes: out.bytes, total: out.bytes,
         path: out.path, skipped: out.skipped, finishedAt: Date.now(),
         ...('cover' in out ? { coverPath: out.cover } : {}),
+        ...('actualFormat' in out ? { actualFormat: out.actualFormat } : {}),
         ...('lyricsFiles' in out ? { lyricsFiles: out.lyricsFiles } : {}),
+        ...('imageFiles' in out ? shopImageFields(out) : {}),
         ...('srt' in out ? jobSidecars(out) : {}),
         warnings: out.warnings || [],
       });
@@ -405,7 +408,7 @@ export function startServer(opts: ServeOptions = {}) {
     if (path === '/api/health') {
       return json({
         // 与根 package.json / ts/package.json 保持一致（server 要能单独编译成 exe，不读文件）
-        ok: true, version: '3.8.0', schema: 2, outDir: OUT,
+        ok: true, version: '3.9.0', schema: 2, outDir: OUT,
         jobs: order.length, engine: 'ts',
         theme: (loadConfig().theme || 'light'),
         limitRate: currentLimitBytesPerSec(),
@@ -677,7 +680,7 @@ export function startServer(opts: ServeOptions = {}) {
       }
       try {
         const out = await refetchSidecars(job.url, job.path, {
-          subs: true, danmaku: job.danmaku === true,
+          subs: true, danmaku: job.danmaku === true, expectedCid: job.srtCid,
         });
         const previous = sidecarWarnings(job);
         const retained = (job.warnings || []).filter((warning) => !previous.includes(warning));

@@ -4,7 +4,6 @@ import type { BiliSidecarStatus, DownloadOptions } from '../core/types';
 import { releaseDest, reserveDest } from '../core/dest';
 import { runFfmpeg } from '../core/ffmpeg';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 
@@ -17,6 +16,10 @@ import { report } from '../core/progress';
 import { currentLimitBytesPerSec, throttle } from '../core/rate';
 import { parseDanmakuXml, toAss } from '../core/danmaku';
 import { format, type Format, type Media, type Part, type ProbeResult } from '../core/types';
+
+import { resolveBiliTarget, selectPage, type BilibiliTarget } from './bilibili_target';
+import { noSubtitle, saveBiliSubtitle, type SubtitleTarget } from './bilibili_subtitles';
+export { pickSubtitle, subtitleFits, srtTime, toSrt } from './bilibili_subtitles';
 
 const API = 'https://api.bilibili.com';
 const BUCKETS: Array<[number, string]> = [
@@ -51,7 +54,7 @@ const refresher = operationState(() => ({ value: null as null | (() => Promise<v
  * 直接写进 `.srt` 就是用户看到的「字幕全是错的」。拿到正文后必须核对时间轴跨度。
  */
 const subtitleState = operationState(() => ({
-  value: null as { bvid?: string; cid?: number; aid?: number; epId?: string; durationMs?: number } | null,
+  value: null as SubtitleTarget | null,
 }));
 
 /** 供下载前预览：视频轨地址。 */
@@ -390,60 +393,34 @@ function foldDash(dash: any, durationMs: number): Format[] {
   return out;
 }
 
-interface Target {
-  kind: 'video' | 'ep' | 'ss';
-  bvid?: string;
-  page: number;
-  epId?: string;
-  seasonId?: string;
-}
-
-function parseTarget(input: string): Target {
-  const raw = (input || '').trim();
-  const url = /^BV[0-9A-Za-z]{10}$/.test(raw)
-    ? `https://www.bilibili.com/video/${raw}` : raw;
-  const ep = /\/bangumi\/play\/ep(\d+)/.exec(url);
-  if (ep) return { kind: 'ep', page: 1, epId: ep[1] };
-  const ss = /\/bangumi\/play\/ss(\d+)/.exec(url);
-  if (ss) return { kind: 'ss', page: 1, seasonId: ss[1] };
-  const bv = /(BV[0-9A-Za-z]{10})/.exec(url);
-  if (!bv) throw new VdlError('bad_input', `识别不出 BV 号或番剧 ID: ${input}`);
-  let page = 1;
-  try { page = Number(new URL(url).searchParams.get('p') || 1) || 1; } catch { /* ignore */ }
-  return { kind: 'video', bvid: bv![1], page };
-}
-
 async function probeBilibiliApiImpl(input: string): Promise<ProbeResult> {
   urlCache().clear();
   subtitleState().value = null;
-  const target = parseTarget(input);
+  const target = await resolveBiliTarget(input);
   return target.kind === 'video' ? probeVideo(target) : probeBangumi(target);
 }
 
-async function probeVideo(target: Target): Promise<ProbeResult> {
-  const bvid = target.bvid!;
-  const view = await apiJson(`/x/web-interface/view?bvid=${bvid}`,
-    `https://www.bilibili.com/video/${bvid}`);
-  const pages: any[] = view.pages || [];
-  const page = Math.min(Math.max(1, target.page), Math.max(1, pages.length));
-  const current = pages[page - 1] || { cid: view.cid, part: '' };
-  const referer = `https://www.bilibili.com/video/${bvid}?p=${page}`;
+async function probeVideo(target: Extract<BilibiliTarget, { kind: 'video' }>): Promise<ProbeResult> {
+  const query = target.bvid ? 'bvid=' + target.bvid : 'aid=' + target.aid;
+  const view = await apiJson('/x/web-interface/view?' + query, 'https://www.bilibili.com/');
+  const { bvid, cid, fallbackMs, parts, sourceUrl } = selectPage(view, target);
+  const referer = sourceUrl;
 
   const play = await apiJson(
-    `/x/player/playurl?bvid=${bvid}&cid=${current.cid}&qn=120&fnval=4048&fourk=1`, referer);
+    `/x/player/playurl?bvid=${bvid}&cid=${cid}&qn=120&fnval=4048&fourk=1`, referer);
   if (!play?.dash) throw new VdlError('no_stream', '没有 DASH 流（可能需要登录或该视频受限）');
 
-  const durationMs = Number(play.timelength || 0) || Number(view.duration || 0) * 1000;
+  const durationMs = Number(play.timelength || 0) || fallbackMs;
   const formats = foldDash(play.dash, durationMs);
   if (!formats.length) throw new VdlError('no_stream', '没有视频轨');
   const warnings = dashWarnings(play.dash);
   subtitleState().value = {
-    bvid, cid: Number(current.cid), aid: Number(view.aid || 0), durationMs,
+    bvid, cid, aid: Number(view.aid || 0), durationMs,
   };
   // 地址过期时用同一套参数再取一遍，foldDash 会把新地址写回 urlCache
   refresher().value = async () => {
     const again = await apiJson(
-      `/x/player/playurl?bvid=${bvid}&cid=${current.cid}&qn=120&fnval=4048&fourk=1`, referer);
+      `/x/player/playurl?bvid=${bvid}&cid=${cid}&qn=120&fnval=4048&fourk=1`, referer);
     if (!again?.dash) {
       throw new VdlError('url_expired', '播放地址已过期，重新获取失败',
         '稍后重试；持续失败请重新解析该视频');
@@ -451,21 +428,7 @@ async function probeVideo(target: Target): Promise<ProbeResult> {
     foldDash(again.dash, durationMs);
   };
 
-  // 单 P 也回 parts[1]：分析页要显示「第 1 P · CID · 时长」，空数组会让界面退化成
-  // "没有分P"的另一种样子。cid 一并带上，界面才不用为它再打一次接口。
-  // 只有真多 P 才拼 `?p=`：单 P 若写成 `?p=1`，它和 media.source_url 就成了两个不同字符串，
-  // 后端的"同链接同档位去重"会认不出来（分析页与直接解析会各建一个任务）。
-  const multi = pages.length > 1;
-  const partRows = pages.length ? pages : [{ page: 1, part: '', cid: current.cid, duration: 0 }];
-  const parts: Part[] = partRows.map((p) => ({
-    index: Number(p.page || 1),
-    title: p.part || (multi ? `P${p.page || 1}` : (view.title || '')),
-    // 单 P 的 pages[0].duration 只有秒级；此时用播放接口算出的 durationMs 更准
-    duration_ms: multi ? Number(p.duration || 0) * 1000 : durationMs,
-    url: `https://www.bilibili.com/video/${bvid}${multi ? `?p=${p.page}` : ''}`,
-    selected: Number(p.page || 1) === page,
-    cid: Number(p.cid || 0) || undefined,
-  }));
+  if (parts.length === 1) parts[0].duration_ms = durationMs;
 
   return {
     schema: 2, ok: true, platform: 'bilibili', engine: 'bilibili-api',
@@ -477,14 +440,14 @@ async function probeVideo(target: Target): Promise<ProbeResult> {
       thumbnail: view.pic || '',
       // 简介只给界面看；空串不写，避免所有平台都被塞一个无意义的 desc 键
       ...(String(view.desc || '').trim() ? { desc: String(view.desc).trim() } : {}),
-      source_url: `https://www.bilibili.com/video/${bvid}${pages.length > 1 ? `?p=${page}` : ''}`,
+      source_url: sourceUrl,
       platform: 'bilibili', parts,
     },
     formats, warnings, error: null,
   };
 }
 
-async function probeBangumi(target: Target): Promise<ProbeResult> {
+async function probeBangumi(target: Exclude<BilibiliTarget, { kind: 'video' }>): Promise<ProbeResult> {
   const query = target.kind === 'ep' ? `ep_id=${target.epId}` : `season_id=${target.seasonId}`;
   const referer = target.kind === 'ep'
     ? `https://www.bilibili.com/bangumi/play/ep${target.epId}`
@@ -495,8 +458,9 @@ async function probeBangumi(target: Target): Promise<ProbeResult> {
   if (!episodes.length) throw new VdlError('no_stream', '这个番剧没有可播放的剧集');
 
   const index = target.kind === 'ep'
-    ? Math.max(0, episodes.findIndex((e) => String(e.id) === String(target.epId)))
+    ? episodes.findIndex((e) => String(e.id) === target.epId)
     : 0;
+  if (index < 0) throw new VdlError('not_found', '番剧中找不到指定剧集');
   const ep = episodes[index];
   const epReferer = `https://www.bilibili.com/bangumi/play/ep${ep.id}`;
 
@@ -512,7 +476,7 @@ async function probeBangumi(target: Target): Promise<ProbeResult> {
   const formats = foldDash(ssr.length ? mergeDash(dash, ssr) : dash, durationMs);
   if (!formats.length) throw new VdlError('no_stream', '没有视频轨');
   const warnings = dashWarnings(dash);
-  subtitleState().value = { epId: String(ep.id), durationMs };
+  subtitleState().value = { epId: String(ep.id), cid: Number(ep.cid) || undefined, durationMs };
   // 番剧的地址同样会过期；重取时也要再补一次 SSR 那档 4K，否则刷新后会掉档
   refresher().value = async () => {
     const again = await apiJson(
@@ -728,191 +692,39 @@ async function saveDanmaku(videoPath: string): Promise<{
   }
 }
 
-interface SubEntry { lan: string; name: string; url: string }
-
-/**
- * wbi 签名（B站 web 播放器同款）：把 nav 里两张图的名字拼起来，按固定表打散取前 32 位当密钥，
- * 再对「排序后的 query + 密钥」取 md5 作为 `w_rid`。
- *
- * 为什么必须签：`/x/player/v2`（未签名）对同一稿件会**概率性返回别的稿件的字幕**——
- * 2026-11-09 实测 207s 的 MV 连续三次拿到跨度 746s/1606s/1337s 的无关字幕；
- * 而签名的 `/x/player/wbi/v2` 与页面播放器一致，同一稿件重复请求结果稳定。
- */
-const MIXIN_KEY_TAB = [
-  46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
-  33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61,
-  26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
-];
-let wbiCache: { key: string; at: number } | null = null;
-
-async function wbiMixinKey(): Promise<string> {
-  if (wbiCache && Date.now() - wbiCache.at < 30 * 60_000) return wbiCache.key;
-  try {
-    const headers: Record<string, string> = { 'User-Agent': UA, Referer: 'https://www.bilibili.com/' };
-    const cookie = cookieHeader();
-    if (cookie) headers.Cookie = cookie;
-    const res = await fetch(`${API}/x/web-interface/nav`, { headers });
-    const nav = await res.json() as any;
-    const base = (u: string) => String(u).slice(String(u).lastIndexOf('/') + 1).split('.')[0];
-    const raw = base(nav?.data?.wbi_img?.img_url || '') + base(nav?.data?.wbi_img?.sub_url || '');
-    if (raw.length < 64) return '';
-    const key = MIXIN_KEY_TAB.map((i) => raw[i]).join('').slice(0, 32);
-    wbiCache = { key, at: Date.now() };
-    return key;
-  } catch {
-    // 拿不到密钥就退回未签名请求（配合下面的时长校验，宁可没有字幕也不写错的）
-    return '';
-  }
-}
-
-async function signedQuery(params: Record<string, string | number>): Promise<string> {
-  const all: Record<string, string> = {
-    ...Object.fromEntries(Object.entries(params).map(([k, v]) => [k, String(v)])),
-    wts: String(Math.floor(Date.now() / 1000)),
-  };
-  const query = Object.keys(all).sort()
-    .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(all[k].replace(/[!'()*]/g, ''))}`)
-    .join('&');
-  const key = await wbiMixinKey();
-  if (!key) return query;
-  const wRid = createHash('md5').update(query + key).digest('hex');
-  return `${query}&w_rid=${wRid}`;
-}
-
-/** Agent 需要区分平台明确返回空列表和请求失败，才能决定是否值得重试。 */
-async function fetchSubtitleList(): Promise<{ list: SubEntry[]; reason?: string }> {
-  const subCtx = subtitleState().value;
-  if (!subCtx) return { list: [], reason: '缺少稿件或分集信息，无法查询字幕' };
-  const params: Record<string, string | number> = subCtx.aid
-    ? { aid: subCtx.aid, cid: subCtx.cid || 0 }
-    : { ep_id: subCtx.epId || '' };
-  let reason = '本次没有取得可下载的字幕轨';
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const query = await signedQuery(params);
-      const data = await apiJson(`/x/player/wbi/v2?${query}`, 'https://www.bilibili.com/');
-      const tracks = data?.subtitle?.subtitles;
-      const list = (Array.isArray(tracks) ? tracks : [])
-        .map((s: any) => ({
-          lan: String(s.lan || ''),
-          name: String(s.lan_doc || s.lan || ''),
-          url: String(s.subtitle_url || ''),
-        }))
-        .filter((s: SubEntry) => s.url);
-      if (list.length) return { list };
-      if (!Array.isArray(tracks)) reason = '平台未返回字幕列表，无法确认是否有字幕';
-      else reason = tracks.length ? '字幕轨缺少可下载地址' : '平台返回的字幕列表为空';
-    } catch {
-      reason = '字幕列表请求失败，稍后可重取';
-    }
-    if (attempt === 0) await new Promise((r) => setTimeout(r, 400));
-  }
-  return { list: [], reason };
-}
-
-/**
- * 选轨：**人工优先**，AI 只兜底。
- *
- * 以前是 `list.find(/^(ai-)?zh/)`，列表顺序里 ai-zh 常常排在前面，于是有人工中文字幕的稿件
- * 也会被换成 AI 版（质量差一截）。顺序：人工中文 → 任意人工 → ai-zh → 第一条。
- */
-export function pickSubtitle<T extends { lan: string }>(list: T[]): T | undefined {
-  const manual = list.filter((s) => !/^ai-/i.test(s.lan));
-  return manual.find((s) => /^zh/i.test(s.lan)) || manual[0]
-    || list.find((s) => /^ai-zh/i.test(s.lan)) || list[0];
-}
-
-/**
- * 字幕正文与该视频是否对得上——这是「字幕全是错的」的兜底闸门。
- *
- * 判据只用时间轴：最后一行必须落在片长附近（容许 max(8s, 2%)），
- * 且不能只覆盖前一半（>=60s 的片子，最后一行至少要到片长一半）。
- * 对不上就丢弃并说清数字，绝不写一个看起来正常的错文件。
- */
-export function subtitleFits(
-  body: Array<{ from: number; to: number; content?: string }>, durationMs: number,
-): { ok: boolean; reason?: string } {
-  if (!body.length) return { ok: false, reason: '字幕正文是空的' };
-  if (!durationMs || durationMs < 5000) return { ok: true };
-  const duration = durationMs / 1000;
-  const last = Math.max(...body.map((l) => Number(l.to) || 0));
-  const tolerance = Math.max(8, duration * 0.02);
-  if (last > duration + tolerance) {
-    return { ok: false, reason: `字幕时间轴到 ${last.toFixed(0)}s，而视频只有 ${duration.toFixed(0)}s` };
-  }
-  if (duration >= 60 && last < duration / 2) {
-    return { ok: false, reason: `字幕只覆盖到 ${last.toFixed(0)}s / ${duration.toFixed(0)}s，明显不完整` };
-  }
-  return { ok: true };
-}
-
-const pad2 = (n: number) => String(n).padStart(2, '0');
-
-/** 秒 → `HH:MM:SS,mmm`（SRT 用逗号，不是小数点）。 */
-export function srtTime(sec: number): string {
-  const ms = Math.max(0, Math.round(sec * 1000));
-  return `${pad2(Math.floor(ms / 3600000))}:${pad2(Math.floor((ms % 3600000) / 60000))}:` +
-    `${pad2(Math.floor((ms % 60000) / 1000))},${String(ms % 1000).padStart(3, '0')}`;
-}
-
-/** B站字幕 JSON（`body[].from/to/content`）→ SRT。正文里的换行原样保留。 */
-export function toSrt(body: Array<{ from: number; to: number; content: string }>): string {
-  return (body || []).map((line, i) =>
-    `${i + 1}\n${srtTime(line.from)} --> ${srtTime(line.to)}\n` +
-    `${String(line.content || '').replace(/\r/g, '')}\n`).join('\n');
-}
-
-async function saveSubtitle(videoPath: string): Promise<{
-  srt: string | null; count: number; lang?: string; reason?: string;
-}> {
-  const { list, reason } = await fetchSubtitleList();
-  const pick = pickSubtitle(list);
-  if (!pick) return { srt: null, count: 0, reason };
-  const url = pick.url.startsWith('//') ? `https:${pick.url}` : pick.url;
-  try {
-    const res = await fetch(url, { headers: { 'User-Agent': UA, Referer: 'https://www.bilibili.com/' } });
-    if (!res.ok) return { srt: null, count: 0, lang: pick.lan, reason: `字幕正文 HTTP ${res.status}` };
-    const json = await res.json() as any;
-    const lines: Array<{ from: number; to: number; content: string }> = (json?.body || [])
-      .filter((l: any) => l && Number.isFinite(Number(l.from)) && Number.isFinite(Number(l.to)))
-      .map((l: any) => ({ from: Number(l.from), to: Number(l.to), content: String(l.content ?? '') }))
-      .sort((a, b) => a.from - b.from);
-    // 闸门：内容再像也不能替代时间轴证据，对不上就丢弃（B站 会返回别的稿件的字幕）
-    const fits = subtitleFits(lines, Number(subtitleState().value?.durationMs || 0));
-    if (!fits.ok) {
-      return { srt: null, count: 0, lang: pick.lan, reason: `平台返回的字幕与本视频对不上：${fits.reason}` };
-    }
-    const text = toSrt(lines);
-    if (!text.trim()) return { srt: null, count: 0, lang: pick.lan, reason: '字幕正文是空的' };
-    // 重取附属也可从仅音频任务进入。按实际扩展名取文件干，保证写入目标始终与主文件不同。
-    const ext = extname(videoPath);
-    const stem = ext && ext.toLowerCase() !== '.srt' ? videoPath.slice(0, -ext.length) : videoPath;
-    const target = `${stem}.srt`;
-    writeFileSync(target, text, 'utf8');
-    // count 是字幕行数（跟弹幕条数同量纲），不是字幕轨数
-    return { srt: target, count: lines.length, lang: pick.lan };
-  } catch (err) {
-    return { srt: null, count: 0, lang: pick.lan, reason: (err as Error).message };
-  }
+async function saveSubtitle(mediaPath: string, target: SubtitleTarget) {
+  return saveBiliSubtitle(target, apiJson, async (text) => {
+    // 重取附属也可从仅音频任务进入，目标必须始终与主文件不同。
+    const ext = extname(mediaPath);
+    const stem = ext && ext.toLowerCase() !== '.srt' ? mediaPath.slice(0, -ext.length) : mediaPath;
+    const path = stem + '.srt';
+    writeFileSync(path, text, 'utf8');
+    return path;
+  });
 }
 
 /**
  * 只重取附属文件：复用 probe 拿到 bvid+cid（或 ep_id），不重新下载视频。
  * 字幕永远重取；弹幕只在任务当初开了 danmaku 时重取。
  */
-export async function refetchSidecars(
-  input: string, videoPath: string, opts: { subs?: boolean; danmaku?: boolean } = {},
-) {
+export const refetchSidecars = scopedOperation(async (
+  input: string, videoPath: string, opts: { subs?: boolean; danmaku?: boolean; expectedCid?: number | null } = {},
+) => {
   await probeBilibiliApi(input);
+  // 稿件可能改过分 P 顺序，短链也可能重新指向别处。补取时必须仍是原下载的那一 P。
+  if (opts.expectedCid && opts.expectedCid !== subtitleState().value?.cid) {
+    throw new VdlError('identity_mismatch', '当前分 P 的 CID 与原下载不同，已停止补取');
+  }
   return saveSidecars(videoPath, opts.subs !== false, !!opts.danmaku);
-}
+});
 
 /** 首次下载和补取共用相同的结果，失败也要覆盖旧路径和计数。 */
 async function saveSidecars(mediaPath: string, subs: boolean, danmaku: boolean) {
-  const sub = subs ? await saveSubtitle(mediaPath) : { srt: null, count: 0 };
+  const target = subtitleState().value!;
+  const sub = subs ? await saveSubtitle(mediaPath, target) : noSubtitle(target.cid);
   const dm = danmaku ? await saveDanmaku(mediaPath) : null;
   return {
-    srt: sub.srt, srtCount: sub.count, srtLang: sub.lang || null, srtReason: sub.reason || null,
+    ...sub,
     danmaku: dm?.xml || null, danmakuCount: dm?.count || 0,
     danmakuAss: dm?.ass || null, danmakuRendered: dm?.rendered || 0, danmakuSkipped: dm?.skipped || 0,
     danmakuSupported: dm ? dm.supported : null,
@@ -970,11 +782,18 @@ async function getBilibiliApiImpl(
   const destExt = isAudioOnly ? fmt.ext : containerFor(fmt.acodec);
   const dest = reserveDest(outDir, `${stem}.${destExt}`);
   try {
-  // 仅音频：只下 DASH 的 audio 轨，不碰视频轨。字幕/弹幕对音频没有意义，这里也不取。
+  // 两种仅音频档都只下音轨。显式要求附属时让 CLI、Web、MCP 得到同一提示。
   if (isAudioOnly) {
     const audioUrl = urlCache().get(fmt.id)?.audio || '';
     if (!audioUrl) throw new VdlError('no_stream', '这个视频没有音频轨，不能单独下载音频');
-    if (existsSync(dest)) return { path: dest, bytes: statSync(dest).size, skipped: true, warnings: [] };
+    const sidecars = await saveSidecars(dest, false, false);
+    if (opts.subs) {
+      sidecars.srtStatus = 'unsupported';
+      sidecars.srtReason = '仅音频档下载时不取字幕，可在任务完成后单独补取';
+    }
+    const warnings = sidecarWarnings(sidecars);
+    if (opts.danmaku) warnings.push('仅音频档下载时不取弹幕');
+    if (existsSync(dest)) return { path: dest, bytes: statSync(dest).size, skipped: true, warnings, ...sidecars };
 
     const aPart = dest + '.audio.m4s';
     const planned = await probeStreamSize(audioUrl);
@@ -990,7 +809,6 @@ async function getBilibiliApiImpl(
 
     // DASH 音频是 fMP4：`-c copy` 只转封装、不重编码（FLAC 也是原样搬，不重采样）。
     // 没有 ffmpeg 时保留原始字节，但**要说明没转封装**，不能假装已经变成标准容器。
-    const warnings: string[] = [];
     const tmp = `${dest}.mux.${destExt}`;
     const run = await runFfmpeg(['-y', '-hide_banner', '-loglevel', 'error', '-i', aPart, '-vn', '-c', 'copy', tmp]);
     if (run.code === 0 && existsSync(tmp)) {
@@ -1003,7 +821,7 @@ async function getBilibiliApiImpl(
         ? `没有找到 ffmpeg：已保留 DASH 原始音频（仍是 fMP4 容器，部分播放器可能不识别 .${destExt}）`
         : `转封装为 ${destExt} 失败（ffmpeg 退出码 ${run.code}）：已保留 DASH 原始音频`);
     }
-    return { path: dest, bytes: statSync(dest).size, skipped: false, warnings };
+    return { path: dest, bytes: statSync(dest).size, skipped: false, warnings, ...sidecars };
   }
   const completed = async (skipped: boolean) => {
     // 视频已存在也要让 --subs / --danmaku 生效：附属产物不能因为跳过视频就一起跳过

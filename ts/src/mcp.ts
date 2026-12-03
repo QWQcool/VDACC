@@ -21,7 +21,7 @@
 import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { firstUrl, platformOf } from './core/platform';
-import type { CollectionPage, Job } from './core/types';
+import { shopImageFields, type CollectionPage, type Job } from './core/types';
 import { COLLECTION_PAGE_SIZE } from './engines/bilibili_collection';
 
 export const SERVER_NAME = 'vdacc';
@@ -57,7 +57,8 @@ export const TOOLS: ToolDef[] = [
     name: 'get',
     description:
       '按档位下载到本机输出目录。B站 会本地合并音视频（需要 ffmpeg）；'
-      + '完成后核对 path、skipped、warnings 和附属文件路径。done 只表示主任务完成，要求字幕时核对 srt、srtCount 和 srtReason。wait_ms>0 时最多等这么久拿结果，'
+      + '商城图片按 imageFiles、detailImageFiles 查实际路径，两组图片合计 imageBytes 字节。'
+      + '完成后核对 path、skipped、warnings 和附属文件路径，音乐实际档位看 actualFormat。done 只表示主任务完成，要求字幕时核对 srt、srtCount 和 srtReason。wait_ms>0 时最多等这么久拿结果，'
       + '否则立刻返回 job_id，用 jobs 查进度。',
     inputSchema: {
       type: 'object',
@@ -174,13 +175,17 @@ export function summarizeJob(job: Job | null | undefined) {
     bytes: job.bytes,
     path: job.path || null,
     formatId: job.formatId,
+    actualFormat: job.actualFormat ?? null,
     skipped: job.skipped ?? null,
     srt: job.srt ?? null,
+    srtStatus: job.srtStatus ?? null,
+    srtCid: job.srtCid ?? null,
     srtCount: job.srtCount ?? null,
     srtLang: job.srtLang ?? null,
     srtReason: job.srtReason ?? null,
     coverPath: job.coverPath ?? null,
     lyricsFiles: job.lyricsFiles ?? null,
+    ...shopImageFields(job),
     danmakuXml: job.danmakuXml ?? null,
     danmakuAss: job.danmakuAss ?? null,
     danmakuCount: job.danmakuCount ?? null,

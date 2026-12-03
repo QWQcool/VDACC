@@ -126,6 +126,9 @@ bun ts/src/cli.ts get   "<链接>" --format shop-images  # 只下图
 
 落盘布局：`下载\<商品标题>\video.mp4` + `下载\<商品标题>\images\01.webp…`
 
+中断后用相同选项重试。程序逐张核对来源和本地文件，补取缺失或损坏的图片。首次升级时，缺少核对记录的旧图需要重新获取。
+结果中的 `imageFiles` 和 `detailImageFiles` 分别列出主图和详情图，`imageBytes` 是两组图片的总字节数。
+
 **前置条件**：这条链路要过浏览器（商品数据来自带 `a_bogus` 的接口），所以要
 **Node + `playwright-core` + 系统 Edge**（`cd ts && bun install` 已装 playwright-core；
 `vdl auth` 也依赖同样的三样）。抓一次约 15–20 秒。
@@ -272,7 +275,8 @@ Claude Desktop / Claude Code 的 `mcpServers` 配置（路径换成你的仓库�
 
 1. `probe {"url":"<视频链接>"}`。多 P 取目标 `parts[].url`。按 `available`、实际标签、格式、码率及警告选档，`id` 用于传参。
 2. `get {"url":"<分P链接>","format_id":"<档位ID>","subs":true,"wait_ms":30000}`。收到 `job_id` 时，用 `jobs {"id":"<job_id>"}` 续查。
-3. 主任务完成后读 `path`。另存的字幕看 `srt`、`srtLang`、`srtCount`，缺失时看 `srtReason` 和 `warnings`。
+3. 主任务完成后读 `path`。B 站分享短链可直接传入，指定分 P 时保留 `p` 参数。用 `srtCid` 核对分 P，`srtStatus` 区分未请求、零轨、失败和保存成功。字幕路径、语言、行数见 `srt`、`srtLang`、`srtCount`，失败原因见 `srtReason` 和 `warnings`。
+   音乐任务用 `formatId` 核对请求档位，`actualFormat` 查看实际档位。旧任务缺少该字段时音质未知。
    封面与弹幕看 `coverPath`、`danmakuXml`、`danmakuAss`。旧任务未记录的字段可能为 `null`。
 4. 网易云只取歌词时可直接调用 `get {"url":"<歌曲链接>","lyrics_only":true,"lyrics_translate":true}`，完成后从 `lyricsFiles` 取本次保存的歌词。
 5. 浏览歌单或 B 站收藏夹、合集时，先用 `album`。当 `hasMore` 为真时，将 `nextOffset` 原样作为下一次的 `offset`，按需对所选条目调用 `get`。

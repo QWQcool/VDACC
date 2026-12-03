@@ -415,6 +415,9 @@
                 </div>
                 <div class="job-meta">
                   <span>{{ j.formatId || '—' }}</span>
+                  <span v-if="j.actualFormat">{{ t('actualQuality') }} {{ j.actualFormat.label }}</span>
+                  <span v-if="j.imageFiles">{{ t('savedImages') }} {{ j.imageFiles.length + (j.detailImageFiles || []).length }} · {{ size(j.imageBytes) }}</span>
+                  <span v-if="j.srtLang && j.srtCount">{{ t('subs') }} {{ j.srtLang }}</span>
                   <span>{{ size(j.bytes) }}<template v-if="j.total"> / {{ size(j.total) }}</template></span>
                   <span>{{ j.percent }}%</span>
                   <span v-if="j.srtCount || j.danmakuCount">{{ t('sidecar') }} {{ j.srtCount || 0 }}/{{ j.danmakuCount || 0 }}</span>

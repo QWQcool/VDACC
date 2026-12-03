@@ -6,7 +6,7 @@
  * 断言口径见 docs/design/netease-capability-baseline.md §4。
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -177,10 +177,32 @@ describe('网易云 probe：档位呈现', () => {
 
     const probe = await probeNetease(SID);
     const lossless = probe.formats.find((f) => f.id === 'lossless');
-    // id 仍是 lossless（显式 --format lossless 还能命中），但 label 必须说实际码率
-    expect(lossless?.label).toBe('320K');
-    expect(lossless?.ext).toBe('mp3');
+    expect(lossless?.available).toBe(false);
+    expect(lossless?.reason).toContain('320K');
+    expect(probe.formats.filter(f => f.available)).toMatchObject([
+      { id: 'exhigh', ext: 'mp3', bitrate: 320000, recommended: true },
+    ]);
+    expect(await codeOf(() => getNetease(SID, 'lossless', outDir))).toBe('no_stream');
+    await runOperation(async () => {
+      await probeNetease(SID);
+      expect(previewNetease('lossless')).toBe('');
+      expect(previewNetease('exhigh')).toContain('320000.mp3');
+    });
     expect(probe.warnings.some((w) => w.includes('实际返回 320K'))).toBe(true);
+  });
+
+  test('多个请求返回同一低档时只列一次，自动下载报告实际档，旧的高档任务拒绝降级', async () => {
+    stubDetail();
+    const lower = urlBody([{ br: 128000, size: 200_000 }]);
+    stubUrls({ 999000: lower, 320000: lower, 128000: lower });
+    stubHead({ '128000': 200_000 });
+    stubDownload(200_000);
+    const probe = await probeNetease(SID);
+    expect(probe.formats.filter(f => f.available).map(f => f.id)).toEqual(['standard']);
+    expect(await codeOf(() => getNetease(SID, 'exhigh', outDir))).toBe('no_stream');
+    const result = await getNetease(SID, null, outDir);
+    expect(result.actualFormat).toMatchObject({ id: 'standard', ext: 'mp3', bitrate: 128000 });
+    expect(result.path).toEndWith('.mp3');
   });
 
   test('N0c 真无损的 br 是 FLAC 编码实际码率，不能判成降级', async () => {
@@ -291,6 +313,28 @@ describe('网易云 get：不静默降级、不把片段当完整', () => {
     stubDownload(200_000);
 
     expect(await codeOf(() => getNetease(SID, 'lossless', outDir))).toBe('no_stream');
+  });
+
+  test('平台声明 FLAC 也要检查文件头，下载和复用旧成品都拒绝伪装的 MP3', async () => {
+    stubDetail();
+    stubUrls({ 999000: urlBody([{ br: 477000, type: 'flac', size: 200_000 }]) });
+    stubHead({ '477000': 200_000 });
+    const payload = new Uint8Array(200_000);
+    payload.set([0x49, 0x44, 0x33]);
+    routes.push({
+      name: 'audio', match: url => url.startsWith(CDN),
+      handle: () => new Response(payload),
+    });
+    expect(await codeOf(() => getNetease(SID, 'lossless', outDir))).toBe('bad_payload');
+    expect(readdirSync(outDir)).toEqual([]);
+
+    // 只模拟判档所需的 FLAC 标记与 STREAMINFO 头；本用例不验证整曲解码。
+    payload.set([0x66, 0x4c, 0x61, 0x43, 0x80, 0, 0, 34]);
+    const good = await getNetease(SID, 'lossless', outDir);
+    expect(good.actualFormat).toMatchObject({ id: 'lossless', ext: 'flac', bitrate: 477000 });
+    writeFileSync(good.path, 'ID3 旧文件');
+    expect(await codeOf(() => getNetease(SID, 'lossless', outDir))).toBe('bad_payload');
+    expect(readFileSync(good.path, 'utf8')).toBe('ID3 旧文件');
   });
 
   test('N6 实际字节远小于接口声明：不报「完成」', async () => {

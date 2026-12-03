@@ -60,7 +60,7 @@ function mockBili(onSubtitle: () => Promise<void> = async () => {}, subtitleFail
     const reply = (data: any) => Response.json({ code: 0, data });
     if (url.pathname === '/x/web-interface/view') {
       const isA = url.searchParams.get('bvid') === A;
-      return reply({ title: isA ? 'Alpha' : 'Beta', pic: 'https://media.invalid/cover',
+      return reply({ aid: isA ? 1 : 2, title: isA ? 'Alpha' : 'Beta', pic: 'https://media.invalid/cover',
         pages: [{ page: 1, cid: isA ? 111 : 222 }], duration: 10 });
     }
     if (url.pathname === '/x/player/playurl') return reply({ timelength: 10000, dash: {
@@ -75,9 +75,9 @@ function mockBili(onSubtitle: () => Promise<void> = async () => {}, subtitleFail
         sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
       } });
     }
-    if (url.pathname === '/x/player/wbi/v2' || url.pathname === '/x/player/v2') {
+    if (url.pathname === '/x/player/wbi/v2') {
       await onSubtitle();
-      return reply({ subtitle: { subtitles: [{ lan: 'zh', subtitle_url: 'https://media.invalid/sub' }] } });
+      return reply({ aid: 1, cid: 111, subtitle: { subtitles: [{ lan: 'zh', subtitle_url: 'https://media.invalid/sub' }] } });
     }
     if (url.pathname === '/x/v1/dm/list.so') return new Response('<i><d p="0,1,25,16777215">Alpha</d></i>');
     if (url.pathname === '/sub') return subtitleFails ? new Response('failed', { status: 500 })
@@ -149,7 +149,7 @@ test('任务保留真实产物，补取失败清掉旧路径和计数，恢复�
     }
     expect(job).toMatchObject({
       status: 'done', skipped: true, cover: true, coverPath: `${stem}.png`,
-      srt: `${stem}.srt`, srtCount: 1, srtLang: 'zh', srtReason: null,
+      srt: `${stem}.srt`, srtCount: 1, srtLang: 'zh', srtReason: null, srtStatus: 'saved', srtCid: 111,
       danmaku: true, danmakuXml: `${stem}.danmaku.xml`, danmakuAss: `${stem}.danmaku.ass`, danmakuCount: 1,
     });
     mockBili(undefined, true);

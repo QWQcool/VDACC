@@ -10,6 +10,7 @@
  * 这里**只覆盖音乐类引擎**（能按单曲 URL 直接下的）：B站 / 抖音 有自己的探测与下载入口，
  * 酷我只有单曲没有批量列表，所以都不在这张表里。
  */
+import type { AudioFormat } from '../core/types';
 import { getKugou } from './kugou';
 import { getNetease } from './netease';
 import { getQQ } from './qq';
@@ -19,6 +20,7 @@ export interface MusicDownloadOutcome {
   path: string;
   bytes: number;
   skipped?: boolean;
+  actualFormat?: AudioFormat;
   warnings?: string[];
 }
 

@@ -16,12 +16,12 @@
 import { UA, request } from '../../../../ts/src/core/http';
 import { VdlError } from '../../../../ts/src/core/errors';
 import { safeName } from '../../../../ts/src/core/naming';
-import { format, type Format, type ProbeResult } from '../../../../ts/src/core/types';
+import { audioFormat, format, type Format, type ProbeResult } from '../../../../ts/src/core/types';
 import type { AlbumInfo, AlbumTrack } from '../../../../ts/src/core/album';
 import { accountUin, loggedIn } from './account';
 import { randomBytes } from '../shims/crypto';
 import {
-  assertNotTruncated, downloadToStaging, type MusicHooks, publishStaged, stemOf, tagStaged,
+  assertNotTruncated, verifyStagedFlac, downloadToStaging, type MusicHooks, publishStaged, stemOf, tagStaged,
   writeTextSidecar,
 } from './music-common';
 
@@ -501,6 +501,7 @@ export async function downloadQQ(
   });
   // 「能播放」不等于「拿到整曲」：30 秒试听也有几百 KB，所以按接口声明的整曲字节比
   assertNotTruncated(bytes, cached.declared, '音频');
+  await verifyStagedFlac(name, fmt.ext);
 
   const warnings = await tagStaged(name, {
     title: probe.media!.title,
@@ -526,6 +527,7 @@ export async function downloadQQ(
     bytes: published.bytes,
     name,
     label: fmt.label,
+    actualFormat: audioFormat(fmt),
     resumeFrom,
     ms: Date.now() - started,
     warnings,

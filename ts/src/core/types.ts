@@ -19,8 +19,26 @@ export interface DownloadOptions {
 }
 export interface CoverResult { cover: string | null; warnings: string[] }
 
+/** 仅列本次清单中已核对的图片。混合任务的 bytes 仍对应主视频，图片大小单列。 */
+export interface ShopImageFiles {
+  imageFiles: string[];
+  detailImageFiles: string[];
+  imageBytes: number;
+}
+
+/** 三个入口共用同一份清单。旧任务缺少记录时不能把未知数量写成零。 */
+export function shopImageFields(result: Partial<ShopImageFiles>): Partial<ShopImageFiles> {
+  const { imageFiles, detailImageFiles, imageBytes } = result;
+  return imageFiles ? { imageFiles, detailImageFiles, imageBytes } : {};
+}
+
+export type SubtitleStatus = 'not_requested' | 'unsupported' | 'saved' | 'no_tracks' | 'request_failed'
+  | 'identity_mismatch' | 'invalid_timeline' | 'invalid_content' | 'write_failed';
+
 /** 旧任务可能没有这些字段。已尝试但没有产物时保留 null 和 0，供调用方区分。 */
 export interface BiliSidecarStatus {
+  srtStatus?: SubtitleStatus;
+  srtCid?: number | null;
   srt?: string | null;
   srtCount?: number;
   srtLang?: string | null;
@@ -33,7 +51,7 @@ export interface BiliSidecarStatus {
   danmakuSkipped?: number;
 }
 
-export interface Job extends DownloadOptions, BiliSidecarStatus {
+export interface Job extends DownloadOptions, BiliSidecarStatus, Partial<ShopImageFiles> {
   id: string;
   url: string;
   /**
@@ -43,6 +61,8 @@ export interface Job extends DownloadOptions, BiliSidecarStatus {
    */
   name?: string;
   formatId: string;
+  /** 音乐引擎实际选中的档位。省略表示旧任务、尚未选定或仅取歌词。 */
+  actualFormat?: AudioFormat;
   status: 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
   percent: number;
   bytes: number;
@@ -105,6 +125,13 @@ export interface Format {
   available: boolean;
   reason: string | null;
   subtitles: Array<{ lang: string; name: string }>;
+}
+
+/** 仅公开可核对的档位字段。码率来自平台，未知时保留 null。 */
+export type AudioFormat = Pick<Format, 'id' | 'label' | 'ext' | 'bitrate'>;
+
+export function audioFormat({ id, label, ext, bitrate }: Format): AudioFormat {
+  return { id, label, ext, bitrate };
 }
 
 export interface ErrorBody {

@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { streamToFile, tagAudio } from '../core/audio';
+import { streamToFile, tagAudio, verifyFlacFile } from '../core/audio';
 import { releaseDest, reserveDest } from '../core/dest';
 import { VdlError } from '../core/errors';
 import { httpHint } from '../core/hints';
@@ -20,7 +20,7 @@ import { safeName } from '../core/naming';
 import type { AlbumInfo, AlbumTrack } from '../core/album';
 import { bareNumericId, emptyCollection } from '../core/collection';
 import { collectPages } from '../core/paging';
-import { format, type Format, type Media, type ProbeResult } from '../core/types';
+import { audioFormat, format, type Format, type Media, type ProbeResult } from '../core/types';
 
 const SONG_INFO = 'https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=';
 const SEARCH = 'https://mobiles.kugou.com/api/v3/search/song?format=json&keyword=';
@@ -281,8 +281,10 @@ async function trackerCdn(hash: string): Promise<{ url: string; ext: string; bit
   try {
     const data = await json(`${TRACKER}${hash}&key=${trackerKey(hash)}`);
     if (Number(data?.status) !== 1 || !data?.url) return null;
-    const ext = String(data.extName || '').toLowerCase() === 'flac' ? 'flac' : 'mp3';
-    return { url: String(data.url), ext, bitrate: Number(data.bitRate || 0), size: Number(data.fileSize || 0) };
+    const ext = String(data.extName || /\.(flac|mp3)(?:[?#]|$)/i.exec(data.url)?.[1] || '').toLowerCase();
+    const rate = Number(data.bitRate || 0);
+    const bitrate = rate > 0 && rate < 10000 ? rate * 1000 : rate;
+    return { url: String(data.url), ext, bitrate, size: Number(data.fileSize || 0) };
   } catch {
     return null;
   }
@@ -350,12 +352,14 @@ async function probeKugouImpl(input: string): Promise<ProbeResult> {
   const quality = await searchQualities(title, artist, hash);
   if (quality.sq) {
     const got = await trackerCdn(quality.sq.hash);
-    if (got) candidates.push({ id: 'kg-flac', url: got.url, ext: 'flac', bitrate: got.bitrate, size: got.size || quality.sq.size, source: 'trackercdn SQ' });
+    if (got && got.ext && got.ext !== 'flac') warnings.push(`SQ 返回 ${got.ext}，已跳过该无损档`);
+    else if (got) candidates.push({ id: 'kg-flac', url: got.url, ext: 'flac', bitrate: got.bitrate, size: got.size || quality.sq.size, source: 'trackercdn SQ' });
     else warnings.push('SQ(FLAC) 取址失败，已跳过');
   }
   if (quality.hq) {
     const got = await trackerCdn(quality.hq.hash);
-    if (got) candidates.push({ id: 'kg-320', url: got.url, ext: got.ext, bitrate: got.bitrate || 320000, size: got.size || quality.hq.size, source: 'trackercdn 320' });
+    if (got && got.bitrate > 0 && got.bitrate < 304000) warnings.push(`320K 档实际仅 ${Math.round(got.bitrate / 1000)}K，已跳过`);
+    else if (got) candidates.push({ id: 'kg-320', url: got.url, ext: got.ext === 'flac' ? 'flac' : 'mp3', bitrate: got.bitrate, size: got.size || quality.hq.size, source: 'trackercdn 320' });
   }
   // 三种情况必须分开说：取不到档位信息 / 搜不到这首 / 平台明确标了付费。
   // 旧实现把它们全写成「未放行（付费曲或账号未登录），只提供公开试听档」——
@@ -459,7 +463,8 @@ async function getKugouImpl(input: string, formatId: string | null, outDir: stri
   const dest = reserveDest(outDir, `${safeName(nameBase)}_${safeName(qualityTag, 16, fmt.id)}.${cached.ext}`);
   try {
   if (existsSync(dest)) {
-    return { path: dest, bytes: statSync(dest).size, skipped: true, warnings: [] };
+    await verifyFlacFile(dest, fmt.ext);
+    return { path: dest, bytes: statSync(dest).size, skipped: true, actualFormat: audioFormat(fmt), warnings: [] };
   }
 
   const part = dest + '.part';
@@ -474,13 +479,14 @@ async function getKugouImpl(input: string, formatId: string | null, outDir: stri
       `只拿到 ${actual} 字节，探测到的整首约 ${cached.expected} 字节`,
       '可能被截断：重试续传，或换档位再试');
   }
+  await verifyFlacFile(part, fmt.ext, true);
   renameSync(part, dest);
 
   const warnings = await tagAudio({
     dest, title: info.title, artist: info.artist, album: info.album,
     coverUrl: info.cover, referer: REFERER,
   });
-  return { path: dest, bytes: statSync(dest).size, skipped: false, warnings };
+  return { path: dest, bytes: statSync(dest).size, skipped: false, actualFormat: audioFormat(fmt), warnings };
   } finally {
     releaseDest(dest);
   }

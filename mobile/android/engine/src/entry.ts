@@ -11,6 +11,7 @@
  */
 import { safeName } from '../../../../ts/src/core/naming';
 import { firstUrl, platformOf } from '../../../../ts/src/core/platform';
+import type { AudioFormat, BiliSidecarStatus } from '../../../../ts/src/core/types';
 import { currentLimitBytesPerSec, parseLimit, setLimitBytesPerSec } from '../../../../ts/src/core/rate';
 import { activeDestCount, releaseDest, reserveDest } from '../../../../ts/src/core/dest';
 import { CookieJar, request } from '../../../../ts/src/core/http';
@@ -232,10 +233,13 @@ function bilibiliChecks(): Check[] {
     aggregateProgress(0, 50, 0, 400).join('|'), '50|400'));
 
   // 分P 与番剧：界面靠 `?p=` 选分P，靠 ep/ss 认番剧，认错就是下错集
-  checks.push(check('parseTarget 认裸 BV', parseTarget('BV1SknF6KE5g').bvid, 'BV1SknF6KE5g'));
+  const video = parseTarget('BV1SknF6KE5g');
+  checks.push(check('parseTarget 认裸 BV', video.kind === 'video' && video.bvid, 'BV1SknF6KE5g'));
   checks.push(check('parseTarget 取 ?p=3', parseTarget('https://www.bilibili.com/video/BV1SknF6KE5g?p=3').page, 3));
-  checks.push(check('parseTarget 认番剧 ep', parseTarget('https://www.bilibili.com/bangumi/play/ep12345').epId, '12345'));
-  checks.push(check('parseTarget 认番剧 ss', parseTarget('https://www.bilibili.com/bangumi/play/ss678').seasonId, '678'));
+  const ep = parseTarget('https://www.bilibili.com/bangumi/play/ep12345');
+  const ss = parseTarget('https://www.bilibili.com/bangumi/play/ss678');
+  checks.push(check('parseTarget 认番剧 ep', ep.kind === 'ep' && ep.epId, '12345'));
+  checks.push(check('parseTarget 认番剧 ss', ss.kind === 'ss' && ss.seasonId, '678'));
   let badCode = 'ok';
   try {
     parseTarget('https://example.com/nothing');
@@ -509,7 +513,8 @@ export async function probeShare(text: string) {
   return { ...result, ms: Date.now() - started };
 }
 
-export type DownloadResult = {
+export type DownloadResult = BiliSidecarStatus & {
+  actualFormat?: AudioFormat;
   path: string;
   bytes: number;
   name: string;
@@ -518,10 +523,6 @@ export type DownloadResult = {
   ms: number;
   /** 非致命问题（标签写失败、封面跳过…）：界面要显示出来，不能吞掉。 */
   warnings?: string[];
-  /** 字幕行数（B站 `--subs`）：>0 才说明真的落了 .srt */
-  srtCount?: number;
-  /** 弹幕条数（B站 `--danmaku`） */
-  danmakuCount?: number;
 };
 
 /** 附属产物开关：界面提交任务时带上（与桌面端 `/api/jobs` 的字段同名）。 */

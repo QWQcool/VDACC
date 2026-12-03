@@ -52,7 +52,8 @@ class Http {
             requestMethod = method
             connectTimeout = timeout
             readTimeout = timeout
-            instanceFollowRedirects = true
+            // 短链由引擎逐跳校验目标，再决定是否继续；其他请求沿用自动跳转。
+            instanceFollowRedirects = payload.optBoolean("followRedirects", true)
             // 默认 UA 是 Java/xx，平台会直接判成爬虫；真 UA 由 JS 侧传进来
             setRequestProperty("User-Agent", "vdacc")
         }

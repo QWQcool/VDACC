@@ -6,7 +6,7 @@ import {
   albumTracks as neteaseAlbum, playlistTracks as neteasePlaylist,
   expandShortLink, getNetease, probeNetease,
 } from './engines/netease';
-import { AUDIO_FORMAT_ID, getBilibiliApi, probeBilibiliApi } from './engines/bilibili_api';
+import { getBilibiliApi, probeBilibiliApi } from './engines/bilibili_api';
 import { albumTracks as qqAlbum, playlistTracks as qqPlaylist, getQQ, probeQQ } from './engines/qq';
 import { getKuwo, probeKuwo } from './engines/kuwo';
 import { albumTracks as kugouAlbum, playlistTracks as kugouPlaylist, getKugou, probeKugou } from './engines/kugou';
@@ -18,7 +18,7 @@ import { VdlError, fail } from './core/errors';
 import { platformOf } from './core/platform';
 import { parseLimit, setLimitBytesPerSec } from './core/rate';
 import { genericInstalled, getGeneric, probeGeneric } from './engines/generic';
-import type { ProbeResult } from './core/types';
+import { shopImageFields, type ProbeResult } from './core/types';
 
 const argv = Bun.argv.slice(2);
 const cmd = argv[0] || '';
@@ -302,7 +302,7 @@ if (cmd === 'auth') {
           const out = await downloader(track.url, formatId, outDir);
           ok += 1;
           console.log(`  ${out.skipped ? '已存在' : '完成'} ${out.path} ` +
-            `(${(out.bytes / 1048576).toFixed(2)} MB)`);
+            `(${(out.bytes / 1048576).toFixed(2)} MB)${out.actualFormat ? ` · ${out.actualFormat.label}` : ''}`);
           for (const w of ((out as any).warnings || [])) console.error(`  注意：${w}`);
         } catch (err) {
           const e = err as VdlError;
@@ -322,10 +322,6 @@ if (cmd === 'auth') {
     if (['douyin', 'douyin-shop', 'bilibili', 'netease', 'qq', 'kuwo', 'kugou'].includes(platform)) {
       if ((has('--subs') || has('--danmaku')) && platform !== 'bilibili') {
         console.error(`--subs / --danmaku 目前只支持 B站，${platform} 会忽略这些参数`);
-      }
-      if (platform === 'bilibili' && flag('--format', '') === AUDIO_FORMAT_ID
-        && (has('--subs') || has('--danmaku'))) {
-        console.error('--format audio 只下音频轨，--subs / --danmaku 会被忽略');
       }
       if ((has('--lyrics') || has('--lyrics-translate')) && platform !== 'netease') {
         console.error(`--lyrics / --lyrics-translate 目前只支持网易云，${platform} 会忽略`);
@@ -352,8 +348,14 @@ if (cmd === 'auth') {
         console.log(JSON.stringify({
           schema: 2, ok: true, path: out.path, bytes: out.bytes, skipped: out.skipped,
           warnings: 'warnings' in out ? out.warnings : [],
+          ...('actualFormat' in out ? { actualFormat: out.actualFormat } : {}),
+          ...('imageFiles' in out ? shopImageFields(out) : {}),
           ...(has('--cover') ? { cover: (out as any).cover || null } : {}),
-          ...(has('--subs') ? { srt: (out as any).srt || null, srt_count: (out as any).srtCount || 0 } : {}),
+          ...('srtStatus' in out ? {
+            srt: out.srt, srt_count: out.srtCount,
+            srt_status: out.srtStatus, srt_cid: out.srtCid,
+            srt_lang: out.srtLang, srt_reason: out.srtReason,
+          } : has('--subs') ? { srt: null, srt_count: 0 } : {}),
         }, null, 2));
       } else {
         // 小于 1 MB 用 KB 显示：歌词这类 1–2 KB 的产物不该印成 (0.00 MB)
@@ -361,19 +363,18 @@ if (cmd === 'auth') {
           ? `${(out.bytes / 1048576).toFixed(2)} MB`
           : `${Math.max(1, Math.round(out.bytes / 1024))} KB`;
         console.log(`${out.skipped ? '已存在' : '完成'} ${out.path} (${size})`);
+        if ('actualFormat' in out && out.actualFormat) console.log(`音质 ${out.actualFormat.label}（${out.actualFormat.ext}）`);
         if ('warnings' in out) for (const warning of out.warnings) console.error(`提示：${warning}`);
-        if (has('--subs')) {
-          const srt = (out as any).srt as string | null;
-          const lang = (out as any).srtLang as string | null;
-          const reason = (out as any).srtReason as string | null;
+        if (has('--subs') && 'srtStatus' in out && out.srtStatus !== 'unsupported') {
+          const { srt, srtLang: lang, srtReason: reason } = out;
           if (srt) {
             const kind = lang && /^ai-/i.test(lang) ? 'AI 自动生成' : '人工';
-            console.log(`字幕 ${srt}（${kind} · ${lang || '未知轨'} · ${(out as any).srtCount || 0} 行）`);
+            console.log(`字幕 ${srt}（${kind} · ${lang || '未知轨'} · ${out.srtCount} 行）`);
           } else {
             console.log(`字幕：没有可用字幕${reason ? `（${reason}）` : ''}`);
           }
         }
-        if (has('--danmaku')) {
+        if (has('--danmaku') && 'danmakuSupported' in out && out.danmakuSupported !== null) {
           const dm = out as any;
           if (dm.danmakuSupported === false) console.log('弹幕：番剧的弹幕暂不支持');
           else if (dm.danmaku) {

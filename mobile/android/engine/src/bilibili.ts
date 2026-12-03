@@ -22,6 +22,12 @@ import { call } from '../shims/bridge';
 import { startTransfer } from '../shims/transfer';
 import { writeTextAndPublish } from './staging';
 
+import { resolveBiliTarget, selectPage, type BilibiliTarget } from '../../../../ts/src/engines/bilibili_target';
+import { noSubtitle, saveBiliSubtitle, type SubtitleTarget } from '../../../../ts/src/engines/bilibili_subtitles';
+import type { SubtitleResult } from '../../../../ts/src/engines/bilibili_subtitles';
+export { parseTarget, type BilibiliTarget } from '../../../../ts/src/engines/bilibili_target';
+export { srtTime, toSrt } from '../../../../ts/src/engines/bilibili_subtitles';
+
 const API = 'https://api.bilibili.com';
 const REFERER = 'https://www.bilibili.com/';
 /** 按**宽度**归档：宽银幕 1920×816 / 4096×1740 按高度会整体下移一档（桌面端踩过）。 */
@@ -104,36 +110,6 @@ export function foldDash(
   return { formats, urls };
 }
 
-export type BilibiliTarget = {
-  kind: 'video' | 'ep' | 'ss';
-  bvid?: string;
-  page: number;
-  epId?: string;
-  seasonId?: string;
-};
-
-export function parseTarget(input: string): BilibiliTarget {
-  const raw = (input || '').trim();
-  // 允许直接贴 BV 号（桌面端同样接受裸 BV）
-  const url = /^BV[0-9A-Za-z]{10}$/.test(raw) ? `https://www.bilibili.com/video/${raw}` : raw;
-  const ep = /\/bangumi\/play\/ep(\d+)/.exec(url);
-  if (ep) return { kind: 'ep', page: 1, epId: ep[1] };
-  const ss = /\/bangumi\/play\/ss(\d+)/.exec(url);
-  if (ss) return { kind: 'ss', page: 1, seasonId: ss[1] };
-  const bv = /(BV[0-9A-Za-z]{10})/.exec(url);
-  if (!bv) {
-    throw new VdlError('bad_input', `识别不出 BV 号或番剧 ID：${input}`,
-      '手机端还不能跟随 b23.tv 短链，请贴 bilibili.com 的完整链接或 BV 号');
-  }
-  let page = 1;
-  try {
-    page = Number(new URL(url).searchParams.get('p') || 1) || 1;
-  } catch {
-    // 不是标准 URL（裸 BV），用默认 P1
-  }
-  return { kind: 'video', bvid: bv[1], page };
-}
-
 async function apiJson(path: string, referer: string): Promise<any> {
   const name = path.split('?')[0];
   const res = await request(API + path, {
@@ -174,8 +150,6 @@ async function dashWarnings(dash: any): Promise<string[]> {
   return warnings;
 }
 
-export type SubtitleTarget = { bvid?: string; cid?: number; epId?: string };
-
 export type BilibiliProbeInternal = {
   probe: ProbeResult;
   urls: Map<string, DashUrls>;
@@ -184,7 +158,7 @@ export type BilibiliProbeInternal = {
 
 /** 内部 probe：下载要用同一份地址表与字幕上下文，所以不拆成两个函数。 */
 export async function probeImpl(input: string): Promise<BilibiliProbeInternal> {
-  const target = parseTarget(input);
+  const target = await resolveBiliTarget(input);
   return target.kind === 'video' ? probeVideo(target) : probeBangumi(target);
 }
 
@@ -193,33 +167,24 @@ export async function probeBilibili(input: string): Promise<ProbeResult> {
   return (await probeImpl(input)).probe;
 }
 
-async function probeVideo(target: BilibiliTarget): Promise<BilibiliProbeInternal> {
-  const bvid = target.bvid!;
-  const view = await apiJson(`/x/web-interface/view?bvid=${bvid}`,
-    `https://www.bilibili.com/video/${bvid}`);
-  const pages: any[] = view.pages || [];
-  const page = Math.min(Math.max(1, target.page), Math.max(1, pages.length));
-  const current = pages[page - 1] || { cid: view.cid, part: '' };
-  const referer = `https://www.bilibili.com/video/${bvid}?p=${page}`;
+async function probeVideo(target: Extract<BilibiliTarget, { kind: 'video' }>): Promise<BilibiliProbeInternal> {
+  const query = target.bvid ? 'bvid=' + target.bvid : 'aid=' + target.aid;
+  const view = await apiJson('/x/web-interface/view?' + query, 'https://www.bilibili.com/');
+  const { bvid, cid, fallbackMs, parts, sourceUrl } = selectPage(view, target);
+  const referer = sourceUrl;
 
   const play = await apiJson(
-    `/x/player/playurl?bvid=${bvid}&cid=${current.cid}&qn=120&fnval=4048&fourk=1`, referer);
+    `/x/player/playurl?bvid=${bvid}&cid=${cid}&qn=120&fnval=4048&fourk=1`, referer);
   if (!play?.dash) {
     throw new VdlError('no_stream', '没有 DASH 流（可能需要登录或该视频受限）',
       '该视频可能需要登录或更高权益：在「设置 → 账号」登录 B站 后重试（桌面端也可 vdl auth bilibili）');
   }
 
-  const durationMs = Number(play.timelength || 0) || Number(view.duration || 0) * 1000;
+  const durationMs = Number(play.timelength || 0) || fallbackMs;
   const { formats, urls } = foldDash(play.dash, durationMs);
   if (!formats.length) throw new VdlError('no_stream', '没有视频轨');
 
-  const parts: Part[] = pages.length > 1 ? pages.map((p) => ({
-    index: Number(p.page || 0),
-    title: p.part || `P${p.page}`,
-    duration_ms: Number(p.duration || 0) * 1000,
-    url: `https://www.bilibili.com/video/${bvid}?p=${p.page}`,
-    selected: Number(p.page) === page,
-  })) : [];
+  if (parts.length === 1) parts[0].duration_ms = durationMs;
 
   const probe: ProbeResult = {
     schema: 2,
@@ -232,7 +197,7 @@ async function probeVideo(target: BilibiliTarget): Promise<BilibiliProbeInternal
       author: view.owner?.name || '',
       duration_ms: durationMs || null,
       thumbnail: view.pic || '',
-      source_url: `https://www.bilibili.com/video/${bvid}${pages.length > 1 ? `?p=${page}` : ''}`,
+      source_url: sourceUrl,
       platform: 'bilibili',
       parts,
     },
@@ -240,10 +205,10 @@ async function probeVideo(target: BilibiliTarget): Promise<BilibiliProbeInternal
     warnings: await dashWarnings(play.dash),
     error: null,
   };
-  return { probe, urls, sub: { bvid, cid: Number(current.cid) } };
+  return { probe, urls, sub: { bvid, cid, aid: Number(view.aid), durationMs } };
 }
 
-async function probeBangumi(target: BilibiliTarget): Promise<BilibiliProbeInternal> {
+async function probeBangumi(target: Exclude<BilibiliTarget, { kind: 'video' }>): Promise<BilibiliProbeInternal> {
   const query = target.kind === 'ep' ? `ep_id=${target.epId}` : `season_id=${target.seasonId}`;
   const referer = target.kind === 'ep'
     ? `https://www.bilibili.com/bangumi/play/ep${target.epId}`
@@ -254,8 +219,9 @@ async function probeBangumi(target: BilibiliTarget): Promise<BilibiliProbeIntern
   if (!episodes.length) throw new VdlError('no_stream', '这个番剧没有可播放的剧集');
 
   const index = target.kind === 'ep'
-    ? Math.max(0, episodes.findIndex((e) => String(e.id) === String(target.epId)))
+    ? episodes.findIndex((e) => String(e.id) === target.epId)
     : 0;
+  if (index < 0) throw new VdlError('not_found', '番剧中找不到指定剧集');
   const ep = episodes[index];
   const epReferer = `https://www.bilibili.com/bangumi/play/ep${ep.id}`;
 
@@ -297,7 +263,7 @@ async function probeBangumi(target: BilibiliTarget): Promise<BilibiliProbeIntern
     warnings: await dashWarnings(dash),
     error: null,
   };
-  return { probe, urls, sub: { epId: String(ep.id) } };
+  return { probe, urls, sub: { epId: String(ep.id), cid: Number(ep.cid) || undefined, durationMs } };
 }
 
 /* ───────────────────────────── 大小探测与进度 ───────────────────────────── */
@@ -338,70 +304,9 @@ async function probeStreamSize(url: string): Promise<number> {
 
 /* ───────────────────────────── 字幕 / 弹幕 ───────────────────────────── */
 
-const pad2 = (n: number) => String(n).padStart(2, '0');
-
-/** 秒 → `HH:MM:SS,mmm`（SRT 用逗号，不是小数点）。 */
-export function srtTime(sec: number): string {
-  const ms = Math.max(0, Math.round(sec * 1000));
-  return `${pad2(Math.floor(ms / 3600000))}:${pad2(Math.floor((ms % 3600000) / 60000))}:`
-    + `${pad2(Math.floor((ms % 60000) / 1000))},${String(ms % 1000).padStart(3, '0')}`;
-}
-
-/** B站字幕 JSON（`body[].from/to/content`）→ SRT。 */
-export function toSrt(body: Array<{ from: number; to: number; content: string }>): string {
-  return (body || []).map((line, i) =>
-    `${i + 1}\n${srtTime(line.from)} --> ${srtTime(line.to)}\n`
-    + `${String(line.content || '').replace(/\r/g, '')}\n`).join('\n');
-}
-
 /** 数 `<d ` 标签；弹幕 XML 的条目就是 `<d p="...">文本</d>`。 */
 export function countDanmaku(xml: string): number {
   return (xml.match(/<d /g) || []).length;
-}
-
-type SubEntry = { lan: string; name: string; url: string };
-
-export async function fetchSubtitleList(sub: SubtitleTarget): Promise<SubEntry[]> {
-  const query = sub.bvid ? `bvid=${sub.bvid}&cid=${sub.cid}` : `ep_id=${sub.epId}`;
-  // player/v2 偶发返回空（风控/抖动），空一次就重试一次，别把「暂时没拿到」当「没有字幕」
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const data = await apiJson(`/x/player/v2?${query}`, REFERER);
-      const list = (data?.subtitle?.subtitles || [])
-        .map((s: any) => ({
-          lan: String(s.lan || ''),
-          name: String(s.lan_doc || s.lan || ''),
-          url: String(s.subtitle_url || ''),
-        }))
-        .filter((s: SubEntry) => s.url);
-      if (list.length) return list;
-    } catch {
-      // 重试一次再放弃
-    }
-    if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 400));
-  }
-  return [];
-}
-
-async function saveSubtitle(stem: string, sub: SubtitleTarget): Promise<{ count: number; note?: string }> {
-  const list = await fetchSubtitleList(sub);
-  if (!list.length) return { count: 0, note: '没有可用字幕或字幕获取失败' };
-  const pick = list.find((s) => /^(ai-)?zh/i.test(s.lan)) || list[0];
-  const url = pick.url.startsWith('//') ? `https:${pick.url}` : pick.url;
-  try {
-    const res = await request(url, {
-      headers: { 'User-Agent': UA, Referer: REFERER },
-      timeoutMs: 20_000,
-    });
-    if (!res.ok) return { count: 0, note: `字幕下载失败 HTTP ${res.status}` };
-    const json = await res.json() as { body?: Array<{ from: number; to: number; content: string }> };
-    const text = toSrt(json?.body || []);
-    if (!text.trim()) return { count: 0, note: '字幕内容为空' };
-    await writeTextAndPublish(`${stem}.srt`, text);
-    return { count: (json?.body || []).length };
-  } catch (error) {
-    return { count: 0, note: `字幕获取失败：${(error as Error).message}` };
-  }
 }
 
 async function saveDanmaku(stem: string, sub: SubtitleTarget): Promise<{ count: number; note?: string }> {
@@ -437,7 +342,7 @@ export type BilibiliDownloadOptions = {
   maxMuxBytes?: number;
 };
 
-export type BilibiliDownloadResult = {
+export type BilibiliDownloadResult = SubtitleResult & {
   path: string;
   bytes: number;
   name: string;
@@ -445,7 +350,6 @@ export type BilibiliDownloadResult = {
   resumeFrom: number;
   ms: number;
   warnings: string[];
-  srtCount: number;
   danmakuCount: number;
   /** 真的合并了没有：拆轨时为 false，界面/日志一眼能看出来 */
   muxed: boolean;
@@ -615,13 +519,14 @@ export async function downloadBilibili(
   }
 
   // 附属产物：失败只 warning，绝不把已下好的视频判成失败（与桌面端同一条规矩）
-  let srtCount = 0;
-  let danmakuCount = 0;
-  if (options.subs) {
-    const srt = await saveSubtitle(stem, sub);
-    srtCount = srt.count;
-    if (srt.note) warnings.push(`${srt.note}，主文件已保留`);
+  const subtitle = options.subs
+    ? await saveBiliSubtitle(sub, apiJson, async (text) => (await writeTextAndPublish(stem + '.srt', text)).path)
+    : noSubtitle(sub.cid);
+  if (subtitle.srtReason) warnings.push(subtitle.srtReason + '，主文件已保留');
+  if (subtitle.srt && /^ai-/i.test(subtitle.srtLang || '')) {
+    warnings.push('字幕来自平台 AI 自动生成（' + subtitle.srtLang + '），可能与音频不完全一致');
   }
+  let danmakuCount = 0;
   if (options.danmaku) {
     const dm = await saveDanmaku(stem, sub);
     danmakuCount = dm.count;
@@ -636,7 +541,7 @@ export async function downloadBilibili(
     resumeFrom: vHandle.resumeFrom,
     ms: Date.now() - started,
     warnings,
-    srtCount,
+    ...subtitle,
     danmakuCount,
     muxed,
   };

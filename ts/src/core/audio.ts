@@ -6,12 +6,31 @@
 import { existsSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 
+import { assertFlacHeader } from './audio_quality';
 import { throwIfCancelled } from './cancel';
 import { VdlError } from './errors';
 import { runFfmpeg } from './ffmpeg';
 import { UA } from './http';
 import { report } from './progress';
 import { throttle } from './rate';
+
+/** 无效的暂存文件不能留给下次 Range 续传；用户已有的成品只检查，保留原件。 */
+export async function verifyFlacFile(path: string, ext: string, staged = false): Promise<void> {
+  if (ext !== 'flac') return;
+  const handle = await open(path, 'r');
+  const head = new Uint8Array(8);
+  try {
+    await handle.read(head, 0, head.length, 0);
+  } finally {
+    await handle.close();
+  }
+  try {
+    assertFlacHeader(head);
+  } catch (error) {
+    if (staged) unlinkSync(path);
+    throw error;
+  }
+}
 
 export async function streamToFile(url: string, part: string, referer: string): Promise<number> {
   let resume = existsSync(part) ? statSync(part).size : 0;

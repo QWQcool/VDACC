@@ -29,7 +29,8 @@ import { UA, request } from '../core/http';
 import { safeName } from '../core/naming';
 import { report } from '../core/progress';
 import { throttle } from '../core/rate';
-import { format, type Format, type ProbeResult } from '../core/types';
+import { verifyFlacFile } from '../core/audio';
+import { audioFormat, format, type Format, type ProbeResult } from '../core/types';
 
 const DETAIL = 'https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg';
 const MUSICU = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
@@ -423,7 +424,8 @@ async function getQQImpl(input: string, formatId: string | null, outDir: string)
     `${probe.media!.id}_${safeName(probe.media!.title)}_${safeName(fmt.label, 16, fmt.id)}.${cached.ext}`);
   try {
   if (existsSync(dest)) {
-    return { path: dest, bytes: statSync(dest).size, skipped: true, warnings: [] };
+    await verifyFlacFile(dest, fmt.ext);
+    return { path: dest, bytes: statSync(dest).size, skipped: true, actualFormat: audioFormat(fmt), warnings: [] };
   }
 
   const part = dest + '.part';
@@ -441,6 +443,7 @@ async function getQQImpl(input: string, formatId: string | null, outDir: string)
       '可能是试听片段或下载被截断：确认账号权益后重试，或改用其它档位');
   }
 
+  await verifyFlacFile(part, fmt.ext, true);
   // 歌词是附属产物：失败了也照样出音频，不往上抛
   const lyric = await fetchLyric(probe.media!.id);
   if (lyric) writeFileSync(dest.replace(/\.\w+$/, '.lrc'), lyric + '\n', 'utf8');
@@ -495,7 +498,7 @@ async function getQQImpl(input: string, formatId: string | null, outDir: string)
     warnings.push('写入标签失败，已保留音频');
   }
 
-  return { path: dest, bytes: statSync(dest).size, skipped: false, warnings };
+  return { path: dest, bytes: statSync(dest).size, skipped: false, actualFormat: audioFormat(fmt), warnings };
   } finally {
     releaseDest(dest);
   }

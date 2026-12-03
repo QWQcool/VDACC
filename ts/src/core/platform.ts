@@ -29,7 +29,7 @@ export function platformOf(input: string): Platform {
   if (/(^|\.)kugou\.com$/i.test(hostOf(target))) return 'kugou';
   if (/^\d{1,12}$/.test(raw) ||
       /(^|\.)(music\.163\.com|163cn\.tv)$/i.test(hostOf(target))) return 'netease';
-  if (/^BV[0-9A-Za-z]{10}$/.test(raw) ||
+  if (/^BV[0-9A-Za-z]{10}(?:\?[^\s]*)?$/.test(raw) ||
       /(^|\.)(bilibili\.com|b23\.tv)$/i.test(hostOf(target))) return 'bilibili';
   return 'unsupported';
 }

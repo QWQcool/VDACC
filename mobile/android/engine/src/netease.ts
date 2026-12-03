@@ -7,14 +7,14 @@
  * - **落盘不走同一段代码**：桌面用 `node:fs` + ffmpeg 打标签，端上只能走原生流式下载
  *   + `audiometa` 写标签。硬要共用就会出现「一端能用、另一端 import 到 node:fs 直接崩」。
  *
- * 端上没有登录能力（不移植 playwright）：所以永远按匿名档位取，
- * 会员专享曲会如实报 `need_login` —— 不假装能下，也不把「没权益」说成「文件坏了」。
  */
 import { request } from '../../../../ts/src/core/http';
 import { VdlError } from '../../../../ts/src/core/errors';
 import { loggedIn } from './account';
 import { safeName } from '../../../../ts/src/core/naming';
-import { format, type Format, type ProbeResult } from '../../../../ts/src/core/types';
+import { audioFormat, type AudioFormat, type ProbeResult } from '../../../../ts/src/core/types';
+import { collectNeteaseFormats, LEVELS, selectNeteaseFormat, type UrlEntry } from '../../../../ts/src/engines/netease_quality';
+import { verifyStagedFlac } from './music-common';
 import type { AlbumInfo, AlbumTrack } from '../../../../ts/src/core/album';
 import { buildAudioTag, imageSize, type Cover } from './audiometa';
 import { readHead, rewriteStaged, writeTextAndPublish } from './staging';
@@ -23,15 +23,6 @@ import { startTransfer } from '../shims/transfer';
 
 const API = 'https://music.163.com';
 
-/** 与桌面端同一张表：只探无损/320K 会让没权益的账号一首歌都下不了。 */
-const LEVELS: Array<[number, string, string]> = [
-  [999000, 'lossless', '无损 FLAC'],
-  [320000, 'exhigh', '极高 320K'],
-  [128000, 'standard', '标准 128K'],
-  [96000, 'low', '较低 96K'],
-];
-
-type UrlEntry = { url: string; declared: number; ext: string; label: string };
 /** `song` 只给下载侧取专辑名/发行时间用，不进对外契约。 */
 type ProbeBundle = { probe: ProbeResult; urls: Map<string, UrlEntry>; song: any };
 
@@ -250,82 +241,15 @@ async function probeImpl(input: string): Promise<ProbeBundle> {
   const song = (detail.songs || [])[0];
   if (!song) throw new VdlError('not_found', `查不到这首歌（id=${sid}）`);
 
-  const formats: Format[] = [];
-  const denied: string[] = [];
-  const deniedCodes: number[] = [];
-  const warnings: string[] = [];
-
-  // 四档「要地址」并行发出。
-  // 为什么必须并行：登录后四档都会给地址，串行就是 4 次 API + 4 次 HEAD 共 8 个来回，
-  // 真机上表现为「点了解析十几秒没反应、还以为卡死」（2026-10-30 实测）。
-  const levelResponses = await Promise.all(LEVELS.map(([br]) => apiJson(
-    `/api/song/enhance/player/url?ids=%5B${sid}%5D&br=${br}`,
-  ).catch(() => null)));
-
-  const picked: Array<{ br: number; level: string; label: string; item: any; url: string }> = [];
-  for (const [index, [br, level, label]] of LEVELS.entries()) {
-    const data = levelResponses[index];
-    const item = data ? (data.data || [])[0] : null;
-    const code = Number(item?.code ?? 0);
-    const url = String(item?.url || '');
-
-    if (!item || code !== 200 || !url) {
-      const reason = !item
-        ? '接口没有返回这个档位'
-        : code !== 200
-          ? `接口未放行（code=${item.code}）`
-          : '接口没有给出地址（url 为空）';
-      formats.push(format({ id: level, label, ext: 'mp3', acodec: 'mp3', bitrate: br, available: false, reason }));
-      denied.push(`${label}${code && code !== 200 ? `(code=${code})` : ''}`);
-      if (code && code !== 200) deniedCodes.push(code);
-      continue;
-    }
-    picked.push({ br, level, label, item, url });
-  }
-
-  // HEAD 也并行：拿真实字节数是为了识别试听片段，但不该让用户为它多等四倍
-  const sizes = await Promise.all(picked.map((one) => headSize(one.url)));
-
-  for (const [position, one] of picked.entries()) {
-    const { br, level, label, item, url } = one;
-    const declared = Number(item.size || 0);
-    const real = sizes[position];
-    const ext = String(item.type || 'mp3').toLowerCase();
-    const size = real || declared || 0;
-    // 与桌面端同一条：接口「请求无损给 320K」不报错（实测 br=320000 / type=mp3），
-    // 照抄请求档位会让文件名写着「无损 FLAC」而文件是 320K mp3。
-    // 真无损时 br 是 FLAC 编码后的实际码率（477K/901K/1546K），不能拿它跟 999000 比，
-    // 否则真无损会被误判成降级——无损档改判 type。
-    const actualBr = Number(item.br || 0) || 0;
-    const expectFlac = br >= 999000;
-    const downgraded = expectFlac
-      ? ext !== 'flac'
-      : actualBr > 0 && actualBr < br * 0.95;
-    const shownLabel = downgraded ? `${Math.round(actualBr / 1000)}K` : label;
-    if (downgraded) {
-      warnings.push(`请求${label}档，接口实际返回 ${Math.round(actualBr / 1000)}K（br=${actualBr}、type=${ext}）`
-        + '，可能没有该档权益');
-    }
-    // 地址登记在前：即使下面因为「同一个文件」不单列，显式点名这个 id 仍要能命中
-    urls.set(level, { url, declared, ext, label: shownLabel });
-
-    const sameFile = size > 0 && formats.some((f) => f.available && f.bytes === size);
-    if (sameFile) {
-      warnings.push(`${shownLabel} 接口返回的文件与已有档位字节相同，已合并为一条`);
-    } else {
-      formats.push(format({
-        id: level, label: shownLabel, ext, acodec: ext,
-        bytes: size || null,
-        bitrate: Number(item.br || 0) || null,
-      }));
-      if (real > 0 && declared > 0 && real < declared * 0.6) {
-        const mb = (n: number) => `${(n / 1048576).toFixed(2)} MB`;
-        warnings.push(`${label} 实际可下载 ${mb(real)}，明显小于接口声明 ${mb(declared)}（可能是试听片段）`);
-      }
-    }
-  }
-
-  const available = formats.filter((f) => f.available);
+  // 端上四档并行，单档接口失败仍保留其它档。归类和显式选档与桌面共用。
+  const replies = await Promise.all(LEVELS.map(async ([br]) => {
+    const data = await apiJson(`/api/song/enhance/player/url?ids=%5B${sid}%5D&br=${br}`).catch(() => null);
+    const item = data?.data?.[0];
+    const real = Number(item?.code) === 200 && item?.url ? await headSize(item.url) : 0;
+    return { item, real };
+  }));
+  const { formats, warnings, deniedCodes } = collectNeteaseFormats(replies, urls);
+  const available = formats.filter(f => f.available);
   const signedIn = await loggedIn('netease');
   if (!available.length) {
     const suffix = deniedCodes.length ? `（code=${[...new Set(deniedCodes)].join('/')}）` : '';
@@ -335,12 +259,9 @@ async function probeImpl(input: string): Promise<ProbeBundle> {
         ? '已登录但没有放行：该曲可能是付费单曲、地区受限或已下架；接口只给一个 code，不做猜测'
         : '该曲可能需要会员权益：在「设置 → 账号」里登录后再试');
   }
-  available[0].recommended = true;
   warnings.unshift(signedIn
     ? '已登录，档位以账号实际权益为准'
     : '未登录，仅匿名可取的档位（无损/320K 通常需要对应权益；可在「设置 → 账号」登录）');
-  if (denied.length) warnings.push(`本次未放行：${denied.join('、')}`);
-
   const album = song.album || {};
   const artists = (song.artists || []).map((a: any) => a.name || '').filter(Boolean);
   const probe: ProbeResult = {
@@ -382,6 +303,7 @@ export type NeteaseDownloadResult = {
   bytes: number;
   name: string;
   label: string;
+  actualFormat: AudioFormat;
   resumeFrom: number;
   ms: number;
   warnings: string[];
@@ -436,30 +358,10 @@ export async function downloadNetease(
   const started = Date.now();
   const { probe, urls, song } = await probeImpl(input);
 
-  const wanted = (formatId || '').trim();
-  let fmt: Format | undefined;
-  if (wanted) {
-    fmt = probe.formats.find((f) => f.id === wanted);
-    if (!fmt) {
-      // 未单列但地址登记过的档位（与已有档位同一个文件）仍按 id 命中
-      const alias = urls.get(wanted);
-      if (alias) fmt = format({ id: wanted, label: alias.label, ext: alias.ext, bytes: alias.declared || null });
-    }
-    if (!fmt || !fmt.available) {
-      const usable = probe.formats.filter((f) => f.available).map((f) => f.id).join('、') || '无';
-      throw new VdlError('no_stream', `档位不可用：${wanted}（${fmt?.reason || '该曲没有这个档位'}）`,
-        `可用档位：${usable}——不会自动换成别的档`);
-    }
-  } else {
-    fmt = probe.formats.find((f) => f.recommended && f.available)
-      || probe.formats.find((f) => f.available);
-  }
-  if (!fmt) throw new VdlError('no_stream', '没有可用档位');
-  const cached = urls.get(fmt.id);
-  if (!cached) throw new VdlError('no_stream', '该档位没有可用地址');
-
+  const cached = selectNeteaseFormat(probe.formats, urls, formatId);
+  const fmt = cached.format;
   const label = safeName(fmt.label, 14, fmt.id);
-  const ext = (fmt.ext || cached.ext || 'mp3').toLowerCase();
+  const ext = fmt.ext;
   const name = `${probe.media!.id}_${safeName(probe.media!.title)}_${label}.${ext}`;
 
   const handle = await startTransfer({
@@ -486,6 +388,7 @@ export async function downloadNetease(
 
   const warnings: string[] = [];
 
+  await verifyStagedFlac(name, ext);
   // 标签与封面
   try {
     const cover = await fetchCover(String(probe.media!.thumbnail || ''), warnings);
@@ -530,6 +433,7 @@ export async function downloadNetease(
     bytes: published.bytes,
     name: published.name || name,
     label: fmt.label,
+    actualFormat: audioFormat(fmt),
     resumeFrom: handle.resumeFrom,
     ms: Date.now() - started,
     warnings,

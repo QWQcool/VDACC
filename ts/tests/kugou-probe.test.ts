@@ -166,6 +166,21 @@ describe('酷狗 probe 的措辞与分类', () => {
 });
 
 describe('酷狗 get', () => {
+  test('SQ 返回 MP3、320K 返回 128K 时，两个高档都不能接受旧任务', async () => {
+    stubInfo();
+    stubSearch('free');
+    routes.push({
+      name: 'tracker', match: url => url.includes('trackercdn.kugou.com'),
+      handle: () => json({ status: 1, url: AUDIO + 'low.mp3', extName: 'mp3', bitRate: 128 }),
+    });
+    stubAudio(TOTAL);
+    const probe = await probeKugou(HASH);
+    expect(probe.formats.map(f => f.id)).toEqual(['kg-128']);
+    expect(probe.warnings.join(' ')).toContain('SQ 返回 mp3');
+    expect(await codeOf(() => getKugou(HASH, 'kg-flac', outDir))).toBe('no_stream');
+    expect(await codeOf(() => getKugou(HASH, 'kg-320', outDir))).toBe('no_stream');
+  });
+
   test('G3 显式指定的档位不存在：no_stream，不换成公开档', async () => {
     stubInfo();
     stubSearch('paid');

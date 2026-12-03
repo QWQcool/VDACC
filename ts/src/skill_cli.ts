@@ -60,6 +60,7 @@ async function main() {
     console.log(JSON.stringify({
       schema: 2, ok: true, path: out.path, bytes: out.bytes,
       skipped: 'skipped' in out ? out.skipped : false,
+      ...('actualFormat' in out ? { actualFormat: out.actualFormat } : {}),
       warnings: 'warnings' in out ? out.warnings : [],
     }, null, 2));
     process.exit(0);

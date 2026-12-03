@@ -8,10 +8,12 @@
  *
  * 视频保持平台原格式（实测 HEVC/mp4），**不转码**——转码会掉画质、还要多花几十秒。
  */
+import { Database } from 'bun:sqlite';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
 import { throwIfCancelled } from '../core/cancel';
 import { VdlError } from '../core/errors';
@@ -19,7 +21,7 @@ import { scopedOperation } from '../core/operation';
 import { UA } from '../core/http';
 import { safeName } from '../core/naming';
 import { report } from '../core/progress';
-import { format, type Format, type Media, type ProbeResult } from '../core/types';
+import { format, type Format, type Media, type ProbeResult, type ShopImageFiles } from '../core/types';
 
 const SHOP_HOST = /(^|\.)haohuo\.jinritemai\.com$/i;
 const SHORT_HOST = /(^|\.)v\.douyin\.com$/i;
@@ -321,14 +323,6 @@ async function probeShopImpl(input: string): Promise<ProbeResult> {
   };
 }
 
-const extFromType = (type: string, fallback: string): string => {
-  if (/webp/i.test(type)) return 'webp';
-  if (/png/i.test(type)) return 'png';
-  if (/jpe?g/i.test(type)) return 'jpg';
-  if (/mp4/i.test(type)) return 'mp4';
-  return fallback;
-};
-
 async function downloadVideo(url: string, dest: string): Promise<number> {
   const part = `${dest}.part`;
   rmSync(part, { force: true });
@@ -357,70 +351,161 @@ async function downloadVideo(url: string, dest: string): Promise<number> {
   return statSync(dest).size;
 }
 
-async function downloadImages(urls: string[], dir: string): Promise<number> {
-  mkdirSync(dir, { recursive: true });
-  let total = 0;
-  for (let i = 0; i < urls.length; i += 1) {
-    throwIfCancelled();
-    const res = await fetch(maxImageUrl(urls[i]), { headers: { 'User-Agent': UA } });
-    if (!res.ok) {
-      throw new VdlError(`http_${res.status}`, `第 ${i + 1} 张商品图下载失败 HTTP ${res.status}`);
-    }
-    const buf = Buffer.from(await res.arrayBuffer());
-    const ext = extFromType(res.headers.get('content-type') || '', 'webp');
-    const file = join(dir, `${String(i + 1).padStart(2, '0')}.${ext}`);
-    writeFileSync(file, buf);
-    total += buf.length;
-    report(i + 1, urls.length);
-  }
-  return total;
-}
+const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 
 /**
- * 详情长图下载：**不改 URL**。
- * 主图那套 `maxImageUrl` 会把后缀换成 `resize_q:1440:1440:q100.webp`，
- * 而详情图的 `resize:750:1194` 本身就是原尺寸，替换反而取不到。
+ * 图集与独立 CLI 可能同时写同一商品。SQLite 独占模式在逐张提交之间仍保留目录写锁，
+ * 进程退出则由系统释放。等待期间让出事件循环，否则正在下载的同进程任务无法前进。
  */
-async function downloadDetailImages(urls: string[], dir: string): Promise<number> {
+async function openAlbum(dir: string): Promise<Database> {
   mkdirSync(dir, { recursive: true });
-  let total = 0;
-  for (let i = 0; i < urls.length; i += 1) {
+  for (;;) {
     throwIfCancelled();
-    const res = await fetch(urls[i], { headers: { 'User-Agent': UA, Referer: REFERER } });
-    if (!res.ok) {
-      throw new VdlError(`http_${res.status}`, `第 ${i + 1} 张详情图下载失败 HTTP ${res.status}`);
+    const db = new Database(join(dir, '.vdacc-shop.sqlite'), { create: true });
+    try {
+      db.exec('PRAGMA busy_timeout=0; PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT');
+      db.exec('CREATE TABLE IF NOT EXISTS product (identity TEXT PRIMARY KEY)');
+      db.exec('CREATE TABLE IF NOT EXISTS pictures (slot TEXT PRIMARY KEY, source TEXT, filename TEXT, digest TEXT)');
+      return db;
+    } catch (err) {
+      db.close();
+      if ((err as { code?: string }).code !== 'SQLITE_BUSY') throw err;
+      await Bun.sleep(75);
     }
-    const buf = Buffer.from(await res.arrayBuffer());
-    const ext = extFromType(res.headers.get('content-type') || '', 'jpg');
-    const file = join(dir, `${String(i + 1).padStart(2, '0')}.${ext}`);
-    writeFileSync(file, buf);
-    total += buf.length;
-    report(i + 1, urls.length);
   }
-  return total;
 }
 
-export interface ShopGetResult {
+/** 标题会被截断，同名商品不能复用彼此的图片或视频。旧目录首次使用时补记归属。 */
+async function openProduct(info: ShopInfo, outDir: string) {
+  const title = safeName(info.title, 60, '抖音商品');
+  const identity = digest(info.productId || info.sourceUrl);
+  const suffix = /^\d+$/.test(info.productId) ? info.productId : identity.slice(0, 12);
+  for (const name of [title, title + ' (' + suffix + ')']) {
+    const dir = join(outDir, name);
+    const db = await openAlbum(dir);
+    try {
+      const owner = db.query('SELECT identity FROM product LIMIT 1').get() as { identity: string } | null;
+      if (!owner) db.run('INSERT INTO product VALUES (?)', [identity]);
+      if (!owner || owner.identity === identity) return { dir, db };
+    } catch (err) {
+      db.close();
+      throw err;
+    }
+    db.close();
+  }
+  throw new VdlError('job_conflict', '同名商品目录已被占用，请更换输出目录');
+}
+
+/** CDN 偶尔用 HTTP 200 返回错误页。检查文件头和结束标志，拒绝明显截断的图片。 */
+function imageExtension(data: Buffer): string | null {
+  if (data.length >= 24 && data.toString('ascii', 0, 4) === 'RIFF'
+    && data.toString('ascii', 8, 12) === 'WEBP' && data.readUInt32LE(4) + 8 === data.length
+    && ['VP8 ', 'VP8L', 'VP8X'].includes(data.toString('ascii', 12, 16))
+    && data.readUInt32LE(16) + 20 <= data.length) return 'webp';
+  if (data.length >= 16 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff
+    && data.at(-2) === 0xff && data.at(-1) === 0xd9 && data.includes(Buffer.from([0xff, 0xda]))) return 'jpg';
+  if (data.length >= 57 && data.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
+    && data.toString('ascii', 12, 16) === 'IHDR' && data.includes(Buffer.from('IDAT'))
+    && data.subarray(-12).toString('hex') === '0000000049454e44ae426082') return 'png';
+  if (data.length >= 20 && /^GIF8[79]a$/.test(data.toString('ascii', 0, 6)) && data.at(-1) === 0x3b) return 'gif';
+  return null;
+}
+
+interface PictureRecord { source: string; filename: string; digest: string }
+interface SavedPicture { path: string; digest: string }
+
+/** 只信任清单里当前序号和来源都匹配、内容摘要仍一致的普通文件。 */
+function sameContents(path: string, expected: string): boolean {
+  return !!lstatSync(path, { throwIfNoEntry: false })?.isFile() && digest(readFileSync(path)) === expected;
+}
+
+/** 写完整才发布。中途取消、断网或磁盘写满时保留原文件，未提交的记录下次会重新核对。 */
+function publishImage(path: string, data: Buffer) {
+  const part = path + '.' + randomUUID() + '.part';
+  try {
+    writeFileSync(part, data, { flag: 'wx' });
+    renameSync(part, path);
+  } finally {
+    rmSync(part, { force: true });
+  }
+}
+
+/** 只按成功响应的实际文件格式命名。部分响应即使碰巧带结束标志也不能充当完整图片。 */
+async function fetchImage(url: string, detail: boolean, label: string) {
+  const headers: Record<string, string> = { 'User-Agent': UA };
+  if (detail) headers.Referer = REFERER;
+  const res = await fetch(url, { headers });
+  if (!res.ok) {
+    throw new VdlError('http_' + res.status, label + '下载失败 HTTP ' + res.status);
+  }
+  const data = Buffer.from(await res.arrayBuffer());
+  throwIfCancelled();
+  const ext = imageExtension(data);
+  const length = Number(res.headers.get('content-length') || 0);
+  if (!ext || res.status === 206 || (!res.headers.get('content-encoding') && length && length !== data.length)) {
+    throw new VdlError('bad_payload', label + '格式无效或内容不完整，请重试');
+  }
+  return { data, ext, hash: digest(data) };
+}
+
+/** 来源和摘要必须同时匹配。即使失败发生在最后一张，也只需重取尚未确认的文件。 */
+async function downloadImages(db: Database, dir: string, group: 'images' | 'detail', urls: string[]) {
+  const folder = join(dir, group);
+  const detail = group === 'detail';
+  const label = detail ? '详情长图' : '商品图';
+  const files: SavedPicture[] = [];
+  let skipped = true;
+  mkdirSync(folder, { recursive: true });
+  for (const [i, raw] of urls.entries()) {
+    throwIfCancelled();
+    const number = String(i + 1).padStart(2, '0');
+    const slot = group + '/' + number;
+    // 详情长图已是原尺寸。来源只记录摘要，避免把临时链接参数写到本地清单里。
+    const url = detail ? raw : maxImageUrl(raw);
+    const material = /([a-z0-9_]+_m_[0-9a-f]+)/i.exec(url)?.[1];
+    const source = digest(material || url);
+    const record = db.query<PictureRecord, [string]>('SELECT source, filename, digest FROM pictures WHERE slot=?').get(slot);
+    const known = record?.source === source && record.filename.startsWith(number)
+      && /^\d+(?:-[a-f0-9]+)?\.(webp|jpg|png|gif)$/.test(record.filename)
+      ? join(folder, record.filename) : '';
+    if (known && record && sameContents(known, record.digest)) {
+      files.push({ path: known, digest: record.digest });
+    } else {
+      const { data, ext, hash } = await fetchImage(url, detail, '第 ' + (i + 1) + ' 张' + label);
+      let path = known.endsWith('.' + ext) ? known : join(folder, number + '.' + ext);
+      // 旧版本只有序号，无法确认来源。内容不同则保留旧文件，清单只指向这次核实的版本。
+      if (path !== known && existsSync(path) && !sameContents(path, hash)) {
+        path = join(folder, number + '-' + hash.slice(0, 12) + '.' + ext);
+      }
+      if (!sameContents(path, hash)) publishImage(path, data);
+      db.run('INSERT OR REPLACE INTO pictures VALUES (?, ?, ?, ?)', [slot, source, basename(path), hash]);
+      files.push({ path, digest: hash });
+      skipped = false;
+    }
+    report(i + 1, urls.length);
+  }
+  return { files, skipped, summary: label + ' ' + files.length + ' 张：' + folder };
+}
+
+/** 后续长图还在下载时，先前的主图可能被移动或改写。以交付时的文件核算总数和大小。 */
+function verifiedSize(file: SavedPicture) {
+  if (!sameContents(file.path, file.digest)) {
+    throw new VdlError('bad_payload', '图片在下载期间被移走或修改：' + file.path, '重新提交以补齐图片');
+  }
+  return statSync(file.path).size;
+}
+
+export interface ShopGetResult extends ShopImageFiles {
   path: string;
   bytes: number;
   skipped: boolean;
   warnings: string[];
 }
 
-/**
- * 下载商品素材。默认**视频 + 图集都下**（用户要的就是这套）；
- * `formatId = 'shop-video'` 只要视频，`'shop-images'` 只要图。
- *
- * 目录：`<outDir>/<商品标题>/video.mp4` 与 `<outDir>/<商品标题>/images/01.webp…`
- */
-export async function getShopImpl(
-  input: string, formatId: string | null, outDir: string,
+/** 仅按本次抓取的清单确认产物，目录里的旧图、临时文件和手工文件都不参与计数。 */
+export async function saveShopMedia(
+  info: ShopInfo, formatId: string | null, outDir: string,
 ): Promise<ShopGetResult> {
-  const info = await fetchShopInfo(input);
-  const dir = join(outDir, safeName(info.title, 60, '抖音商品'));
-  mkdirSync(dir, { recursive: true });
-
-  // 三档互斥：不指定 format 时全下；指定哪档就只下哪档
   const wantVideo = (!formatId || formatId === 'shop-video') && !!info.video;
   const wantImages = (!formatId || formatId === 'shop-images') && info.images.length > 0;
   const wantDetail = (!formatId || formatId === 'shop-detail') && info.detailImages.length > 0;
@@ -428,55 +513,47 @@ export async function getShopImpl(
     throw new VdlError('bad_input', '这个商品没有该类型的素材（可选 shop-video / shop-images / shop-detail）');
   }
 
-  const warnings: string[] = [];
-  let skipped = true;
-  // `bytes` 只报 `path` 指向的那个文件，否则「完成 video.mp4 (2.05 MB)」会把图片也算进去
-  let bytes = 0;
-  let path = dir;
-
-  if (wantVideo && info.video) {
-    const dest = join(dir, 'video.mp4');
-    path = dest;
-    if (existsSync(dest)) {
-      bytes = statSync(dest).size;
-    } else {
-      skipped = false;
-      bytes = await downloadVideo(info.video.url, dest);
+  const { dir, db } = await openProduct(info, outDir);
+  try {
+    const warnings: string[] = [];
+    let videoBytes = 0;
+    let skipped = true;
+    let path = dir;
+    if (wantVideo && info.video) {
+      path = join(dir, 'video.mp4');
+      if (existsSync(path)) videoBytes = statSync(path).size;
+      else {
+        videoBytes = await downloadVideo(info.video.url, path);
+        skipped = false;
+      }
+      warnings.push('商品视频为平台原格式，未转码');
     }
-    warnings.push('商品视频为平台原格式，未转码');
-  }
 
-  if (wantImages) {
-    const imgDir = join(dir, 'images');
-    const already = existsSync(imgDir) && readdirSync(imgDir).length > 0;
-    if (!already) {
-      skipped = false;
-      const imageBytes = await downloadImages(info.images, imgDir);
-      // path 只指向一个入口：优先级 video > images > detail
-      if (!wantVideo && !wantDetail) { path = imgDir; bytes = imageBytes; }
-    } else if (!wantVideo && !wantDetail) {
-      // 只下图且已下过：把已有文件的大小算进去，别报 0
-      path = imgDir;
-      bytes = readdirSync(imgDir).reduce((sum, f) => sum + statSync(join(imgDir, f)).size, 0);
-    }
-    warnings.push(`商品图 ${info.images.length} 张：${imgDir}`);
+    const images = wantImages ? await downloadImages(db, dir, 'images', info.images) : null;
+    const detail = wantDetail ? await downloadImages(db, dir, 'detail', info.detailImages) : null;
+    if (images) warnings.push(images.summary);
+    if (detail) warnings.push(detail.summary);
+    if (!wantVideo && wantImages !== wantDetail) path = join(dir, wantImages ? 'images' : 'detail');
+    throwIfCancelled();
+    const mainFiles = images?.files || [];
+    const detailFiles = detail?.files || [];
+    const imageBytes = [...mainFiles, ...detailFiles].reduce((total, file) => total + verifiedSize(file), 0);
+    return {
+      path, bytes: wantVideo ? videoBytes : imageBytes, warnings,
+      skipped: skipped && (images?.skipped ?? true) && (detail?.skipped ?? true),
+      imageFiles: mainFiles.map(file => file.path),
+      detailImageFiles: detailFiles.map(file => file.path),
+      imageBytes,
+    };
+  } finally {
+    db.close();
   }
+}
 
-  if (wantDetail) {
-    const detailDir = join(dir, 'detail');
-    const already = existsSync(detailDir) && readdirSync(detailDir).length > 0;
-    if (!already) {
-      skipped = false;
-      const detailBytes = await downloadDetailImages(info.detailImages, detailDir);
-      if (!wantVideo && !wantImages) { path = detailDir; bytes = detailBytes; }
-    } else if (!wantVideo && !wantImages) {
-      path = detailDir;
-      bytes = readdirSync(detailDir).reduce((sum, f) => sum + statSync(join(detailDir, f)).size, 0);
-    }
-    warnings.push(`详情长图 ${info.detailImages.length} 张：${detailDir}`);
-  }
-
-  return { path, bytes, skipped, warnings };
+export async function getShopImpl(
+  input: string, formatId: string | null, outDir: string,
+): Promise<ShopGetResult> {
+  return saveShopMedia(await fetchShopInfo(input), formatId, outDir);
 }
 
 export const probeShop = scopedOperation(probeShopImpl);

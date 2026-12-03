@@ -72,6 +72,8 @@
     }
   }
 
+  const sidecarFields = ['srtStatus', 'srtCid', 'srt', 'srtCount', 'srtLang', 'srtReason', 'danmakuCount'];
+
   function upsert(job) {
     const at = jobs.findIndex((one) => one.id === job.id);
     if (at >= 0) jobs[at] = job;
@@ -118,11 +120,15 @@
       job.status = 'done';
       job.percent = 100;
       job.path = result.path;
+      if (result.actualFormat) job.actualFormat = result.actualFormat;
       job.bytes = result.bytes;
       job.total = result.bytes;
       job.finishedAt = Date.now();
       // 引擎的 warning 要透出来（标签写失败、封面跳过…），不能一律清空
       job.warnings = result.warnings || [];
+      for (const key of sidecarFields) {
+        if (key in result) job[key] = result[key];
+      }
       // 完成通知：真正的完成时刻在这里（补标签/合并都在引擎里做完了）
       const label = result.name || job.name
         || String(result.path || '').split(/[\\/]/).pop() || '';
@@ -318,6 +324,7 @@
       if (!job) return { status: 404, data: { ok: false, error: { code: 'not_found', message: '任务不存在' } } };
       const next = { ...job, id: nowId(), status: 'queued', percent: 0, bytes: 0, total: 0,
         createdAt: Date.now(), error: undefined, finishedAt: undefined, path: undefined };
+      for (const key of sidecarFields) delete next[key];
       jobs.unshift(next);
       save();
       enqueue(next);

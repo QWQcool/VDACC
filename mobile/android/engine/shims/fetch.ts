@@ -28,6 +28,7 @@ type HttpReply = {
 /** 只声明用到的成员，避免 shim 依赖 lib.dom 的具体类型。 */
 type FetchInit = {
   method?: string;
+  redirect?: RequestRedirect;
   headers?: Record<string, string>;
   body?: unknown;
   signal?: { aborted: boolean; addEventListener?: (type: string, fn: () => void) => void };
@@ -119,6 +120,7 @@ export async function bridgeFetch(input: unknown, init: FetchInit = {}): Promise
 
   const pending = call<HttpReply>('http.request', {
     url, method, headers, bodyBase64, timeoutMs: DEFAULT_TIMEOUT_MS,
+    followRedirects: init.redirect !== 'manual',
   }, { timeoutMs: DEFAULT_TIMEOUT_MS + 5_000 });
 
   // 原生调用不可中断（M1-c 的 transfer 才支持取消），但至少让 JS 侧的 abort 语义成立：

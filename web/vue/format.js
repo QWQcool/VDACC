@@ -2,6 +2,7 @@
 window.VDACC_FORMAT = {
   size(bytes) {
     if (!bytes) return '—';
+    if (bytes < 1024) return `${bytes} B`;
     return bytes >= 1048576
       ? `${(bytes / 1048576).toFixed(2)} MB`
       : `${(bytes / 1024).toFixed(0)} KB`;

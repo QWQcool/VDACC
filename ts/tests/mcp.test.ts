@@ -169,9 +169,27 @@ describe('工具映射', () => {
     });
   });
 
+  test('推荐音质的请求档位可为空，等待和查询都返回实际选档，旧记录保留未知', async () => {
+    const actualFormat = { id: 'standard', label: '标准 128K', ext: 'mp3', bitrate: 128000 };
+    const job = { id: 'song', status: 'done', formatId: '', actualFormat };
+    const get = await handleRpc(
+      { id: 1, method: 'tools/call', params: { name: 'get', arguments: { url: 'u', wait_ms: 500 } } },
+      { call: okCall({ ok: true, job }), waitForJob: async () => job },
+    );
+    expect(JSON.parse(get.result.content[0].text)).toMatchObject({ formatId: '', actualFormat });
+    const jobs = await handleRpc(
+      { id: 2, method: 'tools/call', params: { name: 'jobs', arguments: {} } },
+      { call: okCall({ ok: true, jobs: [job, { id: 'old', status: 'done', formatId: 'lossless' }] }) },
+    );
+    expect(JSON.parse(jobs.result.content[0].text).recent).toMatchObject([
+      { actualFormat }, { actualFormat: null },
+    ]);
+  });
+
   test('主文件成功但字幕缺失，等待和稍后查询都能看到原因', async () => {
     const job = { id: 'abc', status: 'done', skipped: false, path: 'video.mp4',
-      srt: null, srtCount: 0, srtReason: '没有字幕轨', warnings: ['没有可用字幕'] };
+      srt: null, srtCount: 0, srtStatus: 'no_tracks', srtCid: 111,
+      srtReason: '没有字幕轨', warnings: ['没有可用字幕'] };
     for (const [name, args] of [['get', { url: 'u', subs: true, wait_ms: 500 }], ['jobs', { id: job.id }]]) {
       const res = await handleRpc(
         { id: 1, method: 'tools/call', params: { name, arguments: args } },
@@ -179,6 +197,19 @@ describe('工具映射', () => {
       );
       expect(JSON.parse(res.result.content[0].text)).toMatchObject(job);
     }
+  });
+
+  test('商城任务主路径为视频时仍能逐张取图；旧记录的图片数量保持未知', async () => {
+    const files = { imageFiles: ['images/01.webp'], detailImageFiles: ['detail/01.jpg'], imageBytes: 1234 };
+    const query = async (extra: object) => {
+      const response = await handleRpc(
+        { id: 1, method: 'tools/call', params: { name: 'jobs', arguments: { id: 'abc' } } },
+        { call: okCall({ ok: true, job: { id: 'abc', status: 'done', path: 'video.mp4', bytes: 2345, ...extra } }) },
+      );
+      return JSON.parse(response.result.content[0].text);
+    };
+    expect(await query(files)).toMatchObject({ ...files, bytes: 2345 });
+    expect((await query({})).imageFiles).toBeUndefined();
   });
 
   test('只取网易云歌词时传递翻译选项并返回两个实际文件', async () => {
