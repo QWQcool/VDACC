@@ -52,11 +52,6 @@ createApp({
     const previewUrl = ref('');
     // B站 是 DASH 双轨：<video> 只有画面，音轨单独给一个隐藏 <audio>（成品预览没有这一项）
     const previewAudioUrl = ref('');
-    // A1 分析结果（/api/analyze）；analysisBusy 只用于按钮转圈，不阻塞其它操作
-    const analysis = ref(null);
-    const analysisBusy = ref(false);
-    const canAnalyze = ref(true);
-    const previewSeek = ref(null);
     const videoEl = ref(null);
     const audioEl = ref(null);
     // 账号状态（/api/auth）：本地凭据 + 在线校验结果
@@ -596,24 +591,6 @@ createApp({
         : (data.error && data.error.message) || 'failed';
     }
 
-    /** 粗剪清单：纯本地计算，不花额度，所以不需要二次确认。 */
-    async function makeCutlist() {
-      const current = analysis.value;
-      if (!current || analysisBusy.value) return;
-      const result = await runAnalyze(current.source.path, { cutlist: true });
-      if (result) analysis.value = result;
-    }
-
-    /** 在资源管理器里定位产物（复用任务的 reveal 接口，端上会退化成系统分享/打开）。 */
-    async function revealPath(path) {
-      if (!path) return;
-      const data = await api('/api/reveal', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: { path },
-      });
-      if (!data.ok) message.value = (data.error && data.error.message) || 'failed';
-    }
-
     async function revealJob(job) {
       if (!job.path) return;
       const data = await api('/api/reveal', {
@@ -869,7 +846,7 @@ createApp({
       await loginSite(site);
     }
 
-    // ── 剪贴板 →「立即分析」（N21）──
+    // ── 剪贴板 →「立即解析」（N21）──
     // 唧唧Down 是桌面壳，可以直接读 Win32 剪贴板；我们是浏览器页面，只有两条路：
     // ① navigator.clipboard.readText()（需要用户授权，可能被拒）② paste 事件（零权限）。
     // 所以默认关闭，打开时当场请求一次授权：授权失败就明确说"没权限"，不假装在工作。
@@ -1021,7 +998,6 @@ createApp({
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: { path: job.path },
       });
       if (data.ok && data.url) {
-        previewSeek.value = null; // 普通预览从头放；只有从分析面板跳过来才带时间
         previewUrl.value = data.url;
         previewAudioUrl.value = ''; // 本地成品自带音轨，不要再叠一条
       } else message.value = (data.error && data.error.message) || 'failed';
@@ -1031,118 +1007,9 @@ createApp({
       previewAudioUrl.value = '';
     }
 
-    /**
-     * A1 分析：只对视频文件发请求。
-     *
-     * 音频没有视频轨，`analyzeFile` 会报 `bad_input`；按钮就不该出现在那里。
-     * 端上没有 ffmpeg（health.capabilities.analyze = false），也不显示。
-     */
-    const VIDEO_EXT = /\.(mp4|m4v|mkv|mov|webm|flv|ts)$/i;
-    function analyzable(job) {
-      return canAnalyze.value && !!job.path && VIDEO_EXT.test(job.path);
-    }
-    const descConfirm = ref(false);
-    const analysisName = computed(() => {
-      const path = (analysis.value && analysis.value.source && analysis.value.source.path) || '';
-      return path.split(/[\\/]/).pop() || path;
-    });
-
-    async function runAnalyze(path, extra = {}) {
-      analysisBusy.value = true;
-      const data = await api('/api/analyze', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: { path, ...extra },
-      });
-      analysisBusy.value = false;
-      if (!data.ok) {
-        message.value = (data.error && data.error.message) || t('analyzeFailed');
-        return null;
-      }
-      // 帧的显示地址同样问 API：桌面回 /api/preview?token=…，手机回 content://
-      // （自己拼相对路径在手机壳里会变成 file:///api/preview…，图全裂）
-      const frames = await Promise.all((data.frames || []).map(async (frame) => {
-        const resolved = await api('/api/preview-url', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: { path: frame.path },
-        });
-        return { ...frame, url: resolved.ok ? resolved.url : '' };
-      }));
-      return { ...data, frames };
-    }
-
-    async function analyzeJob(job) {
-      if (!job.path || analysisBusy.value) return;
-      const result = await runAnalyze(job.path);
-      if (result) analysis.value = result;
-    }
-
-    /** 勾上「同时判断运镜」时才抽首尾帧：camera 是模型字段，单开 pairFrames 换不来运镜。 */
-    const descPairFrames = ref(false);
-
-    /** A2：逐帧语义描述。要花 API 额度，所以先让用户确认一遍（面板里内联确认，不用原生弹窗）。 */
-    async function describeShots() {
-      const current = analysis.value;
-      if (!current || analysisBusy.value) return;
-      const result = await runAnalyze(current.source.path, {
-        describe: true,
-        maxDescribe: current.frames.length,
-        // 运镜只能由模型给（`describe.ts` 的 camera 字段）：抽首尾帧并排图它才判得出推拉摇移。
-        // 单开 pairFrames 只会多出一堆 pair-*.jpg、camera 仍然为空，所以绑在这里。
-        pairFrames: descPairFrames.value,
-      });
-      if (result) {
-        analysis.value = result;
-        descConfirm.value = false;
-      }
-    }
-
-    /** 风格卡的 `[名称, 次数]` 数组 → 一行文字；空数组给「—」，别留空白让人猜。 */
-    function pairText(pairs) {
-      const list = Array.isArray(pairs) ? pairs : [];
-      return list.length ? list.map(([name, n]) => `${name}×${n}`).join(' / ') : '—';
-    }
-
-    /** A3：风格卡（节奏/景别/运镜/亮度/响度/覆盖度）。纯本地汇总，不花额度。 */
-    async function makeStyleCard() {
-      const current = analysis.value;
-      if (!current || analysisBusy.value) return;
-      const result = await runAnalyze(current.source.path, { styleCard: true });
-      if (result) analysis.value = result;
-    }
-
-    function closeAnalysis() {
-      analysis.value = null;
-      descConfirm.value = false;
-      descPairFrames.value = false;
-    }
-
-    /** 从分析面板跳到成品的某一刻：复用预览浮层，不用再开一个播放器。 */
-    async function seekTo(tMs) {
-      if (!analysis.value) return;
-      const data = await api('/api/preview-url', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: { path: analysis.value.source.path },
-      });
-      if (!data.ok || !data.url) {
-        message.value = (data.error && data.error.message) || 'failed';
-        return;
-      }
-      previewSeek.value = tMs;
-      previewUrl.value = data.url;
-      previewAudioUrl.value = ''; // 分析面板跳的是本地成品，同样自带音轨
-    }
-    const seekToFrame = (frame) => seekTo(frame.t_ms);
-    const seekToScene = (scene) => seekTo(Math.round((scene.start_ms + scene.end_ms) / 2));
-
-    /** `loadedmetadata` 时才允许写 currentTime；更早赋值会被浏览器丢掉。 */
-    function applySeek() {
-      const video = videoEl.value;
-      if (!video || previewSeek.value === null) return;
-      try { video.currentTime = previewSeek.value / 1000; } catch { /* 还没就绪就交给下一次事件 */ }
-    }
-
     // Esc / 焦点循环 / 背景 inert / 滚动锁都交给 overlays.js
     const teardownOverlays = window.VDACC_OVERLAYS.install({
-      settingsOpen, previewUrl, analysis, watch, nextTick,
+      settingsOpen, previewUrl, watch, nextTick,
     });
 
     let events = null;
@@ -1159,8 +1026,6 @@ createApp({
         connected.value = true;
         outDir.value = health.outDir || '';
         limitRate.value = health.limitRate || 0;
-        // 缺 ffmpeg 的机器（端上一定没有）直接不显示「分析」，别让人点了才被告知不能
-        if (health.capabilities && health.capabilities.analyze === false) canAnalyze.value = false;
         // 支持扫码的站点由后端给：前端不写死，加站点时这里自动跟上
         qrSites.value = Array.isArray(health.capabilities?.qrSites) ? health.capabilities.qrSites : [];
         document.documentElement.dataset.theme =
@@ -1207,7 +1072,7 @@ createApp({
       withCover, withSubs, withDanmaku, withLyricsTranslate, size, statusLabel, dur,
       connected, outDir, limitRate, rateText, platformClass, jobName,
       settingsOpen, sOutDir, sTheme, sLimitRateMB, sConcurrency, sGeneric,
-      compStatus, compBusy, previewUrl, previewAudioUrl, audioEl, syncPreviewAudio,
+      compStatus, compBusy, previewUrl, previewAudioUrl, videoEl, audioEl, syncPreviewAudio,
       authRows, authBusy, loadAuth, loginSite, authBadge, authText, renewInfo, loadRenew,
       qrOpen, qrSites, qrSite, qrImage, qrState, qrMessage,
       clipWatch, clipHit, toggleClipWatch, acceptClip, dismissClip,
@@ -1228,9 +1093,6 @@ createApp({
       isShop, shopGroups, shopImageCount, qualityFormats, shopAllSelected, downloadButtonText, formatSub,
       audioFormat, cancel, retry,
       openSettings, saveSettings, installComponent, previewSelected, previewJob, closePreview,
-      analysis, analysisBusy, analysisName, analyzable, analyzeJob, closeAnalysis,
-      descConfirm, describeShots, descPairFrames, makeCutlist, revealPath, makeStyleCard, pairText,
-      seekToFrame, seekToScene, applySeek, videoEl,
     };
   },
 }).mount('#app');

@@ -5,15 +5,11 @@
 定位是「桌面可编程下载内核 + 可选 Web GUI + MCP（给 Agent 用）」。
 > 2026-11-23 起**没有 Skill 了**：SKILL.md 那种「给 Agent 看的说明」会随发版腐化
 > （删之前它把 QQ / 酷我 / 酷狗 都写成不支持），Agent 入口统一走 `ts/src/mcp.ts`（stdio MCP，
-> 四个工具 probe / get / album / jobs），Claude / Codex 原生可用，DSH 装 MCP 桥插件即可。
+> 四个工具 probe / get / album / jobs），支持 stdio MCP 的宿主共用同一入口。
 动手前先读 `Plan.md`（路线图与待决策）。本文只写**不能违反的红线**和**已验证的事实**。
 
-> **内容分析与生成侧：解冻后当天又冻结（2026-11-02）**。计划见
-> [`docs/style-transfer-plan.md`](docs/style-transfer-plan.md)——**它是冻结状态，不是待办**。
-> 冻结原因：拿不到 H3 运行通道（用户不再长租算力；本机 10 GB 显存比 H3 的定位差一个数量级），
-> 于是 A0 第三项与 A5 无法验收。重启条件（租几小时 24–48 GB 卡 / 官方额度 / 或收窄成纯分析）
-> 写在该文档 §0.1。**人物三视图**另有结论：不排期（跨视角一致性不够）。
-> 冻结期间的主线见 `Plan.md` §2.6。
+> **2026-12-03 决策**：移除内置内容分析，下载器负责解析、保存媒体与平台附属文件，内容解读交给外部 Agent。
+> Agent 侧优先维护通用 MCP，宿主专属插件暂缓。当前计划见 `Plan.md` §2.4。历史风格迁移方案仅供查阅。
 
 ## 一、红线（踩过的坑，不要再走回头路）
 
@@ -85,8 +81,7 @@
 
 1. **路由顺序**：专用引擎（抖音/网易云/QQ/酷我/酷狗/B站）→ L2 直链·m3u8（`sniff`）→ `ytdlp-generic` 兜底。
    抖音裸 ID 规则最宽，必须排最前；L2 只认媒体扩展名，不跑页面 JS。
-2. **ffmpeg 是硬前提**：B站 / YouTube 全是 DASH 音视频分离，缺它就只能得到无声视频；
-   `analyze` 也依赖它（`/api/health` 的 `capabilities.analyze` 会为 false）。
+2. **ffmpeg** 用于 DASH 音视频合并、HLS 和音乐标签等。缺少时无法合并分离的音视频轨。
 3. **抖音**：`x-secsdk-web-signature = md5(uifid_timestamp_SALT_query)`，**ttwid + uifid 缺一不可**
    （但**不需要登录 cookie**）；Argus 会概率性 403 或 200+空 body——**单次失败不足以定性，先重试**。
 4. **B站**：清晰度按**宽度**归档（3840/2560/1920/1280/854，按高度会把宽银幕整体下移一档）；
@@ -106,13 +101,8 @@
 ```
 ├─ ts/src/           主线（Bun）：cli.ts / server.ts / auth.ts / skill_cli.ts
 │  ├─ core/          契约层：types / platform / config / http / progress / cancel / rate / naming / errors
-│  ├─ engines/       douyin / netease / qq / kuwo / kugou / bilibili(_api) / sniff(L2) / generic(yt-dlp)
-│  └─ analyze/       A1：分镜(scdet) / 抽帧 / 台词 / 客观指标（不依赖任何模型）
-│                    cutlist.ts 把「分镜 + 静音」翻成 cutlist.csv（切点）与 cutlist.edl（保留段）
-│                    只删 ≥1s 的静音；黑场/口头语/闪白要靠模型判断，猜错就是删正片，不做
-│                    asr.ts 是可选适配器：找本机 whisper.cpp（VDACC_WHISPER_BIN/MODEL）→
-│                    抽 16k wav → 读回 .srt；**不内建模型**，没装只记 warning，不静默降级
-├─ ts/tests/         bun test（当前 425 个）；env.ts 是能力探测（非测试文件），
+│  └─ engines/       douyin / netease / qq / kuwo / kugou / bilibili(_api) / sniff(L2) / generic(yt-dlp)
+├─ ts/tests/         bun test；env.ts 是能力探测（非测试文件），
 │                    capabilities.test.ts 把 ffmpeg/Bun 版本打进输出，缺什么一眼能看到
 ├─ web/              Vue 3 界面（默认入口 /）+ vendor / assets（无 PWA：sw/manifest 已删）
 ├─ ts/src/mcp.ts     MCP server（stdio + 行分隔 JSON-RPC）；默认**在本进程内** startServer({port:0})，
@@ -179,7 +169,7 @@ venv\Scripts\python.exe -m pip install playwright yt-dlp   # 仅 legacy 需要
 ```bash
 bun --version                              # 1.4.x
 ffmpeg -version                            # 9.x；缺了 B站/音乐/m3u8 全废
-bun test ts/tests                          # 425 pass（缺 ffmpeg 时 3 条端到端 skip，capabilities.test.ts 会写明）
+bun test ts/tests                          # 检查失败与跳过项，环境见 capabilities.test.ts
 bun ts/src/cli.ts probe "<抖音或B站链接>" --json
 ```
 
@@ -227,7 +217,7 @@ ffmpeg 已改异步可取消。**限速仍是「每条流」**，总带宽 ≈ �
 - **凭据只在用户目录。** `bun ts/src/cli.ts auth`（legacy：`python -m vdl auth`）写
   `%LOCALAPPDATA%\vdl\auth\`（`storage_state` 里是 HttpOnly cookie），profile 在
   `%LOCALAPPDATA%\vdl\profile`。两者永不入库、永不打印值——日志只报 cookie 名与数量。
-  **测试/冒烟必须设 `VDL_AUTH_DIR` 指到临时目录**：`POST /api/auth/bilibili/logout` 会真删
+  **测试/冒烟必须同时把 `VDL_AUTH_DIR` 和 `LOCALAPPDATA` 指到临时目录**（部分引擎直接从后者定位凭据）：`POST /api/auth/bilibili/logout` 会真删
   `auth/bilibili.json`（2026-11-10 误删过一次，靠同目录 `bilibili.cookies.txt` 还原）。
 - **独立包只能由构建脚本组装。** TS 版：`python tools/build_skill_ts.py --zip`（单文件 `vdl.exe`
   + 脚本内生成的 `README.txt`；**不再产 SKILL.md**）。别手工往 `dist/` 拷代码。

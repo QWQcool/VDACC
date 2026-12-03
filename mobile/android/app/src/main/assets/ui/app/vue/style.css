@@ -289,6 +289,33 @@
 .q.on b { color: var(--accent); }
 .q.on span { color: var(--text-2); }
 
+/* ── 抖音商城图片画廊 ───────────────────────
+   一组开关 + 一组缩略图：先让用户看见图，再决定下哪些。 */
+.shop-gallery { margin-top: 4px; }
+.shop-gallery-head {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 10px;
+}
+.shop-group + .shop-group { margin-top: 14px; }
+.shop-group-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+/* 未勾选时边框在暗色下几乎看不见，靠 ✓/○ 明确它是个可点的开关 */
+.shop-group-toggle { font-size: 12px; padding: 6px 10px; border-color: var(--line-strong); color: var(--text-2); }
+.shop-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px;
+}
+.shop-thumb {
+  position: relative; display: block; aspect-ratio: 1 / 1; overflow: hidden;
+  border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: var(--surface-soft);
+  transition: border-color var(--dur-fast) var(--ease);
+}
+.shop-thumb:hover { border-color: var(--accent); }
+.shop-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.shop-idx {
+  position: absolute; right: 4px; bottom: 4px; padding: 1px 5px;
+  border-radius: 4px; background: var(--surface); opacity: .88;
+  font-family: var(--font-mono); font-size: 10px; color: var(--text-2);
+}
+
 /* ── 开关 ───────────────────────────────── */
 .switch { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-2); cursor: pointer; }
 .switch input { position: absolute; opacity: 0; pointer-events: none; }
@@ -508,82 +535,6 @@
 .qrs-ok { color: #15803d; }
 .qrs-unverified, .qrs-error { color: #b91c1c; }
 
-/* ── 镜头分析（A1） ─────────────────────── */
-.analysis-scrim {
-  position: fixed; inset: 0; z-index: 44; /* 比预览低一层：从分析跳播放时播放器盖在上面 */
-  background: rgba(9, 12, 18, .62);
-  display: grid; place-items: center; padding: 18px;
-}
-.analysis-box {
-  width: min(980px, 96vw); max-height: 88vh; display: flex; flex-direction: column;
-  background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-lg);
-  box-shadow: var(--shadow-lg); overflow: hidden;
-}
-.analysis-box .phead {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 12px 14px; border-bottom: 1px solid var(--line); font-weight: 600; font-size: 13px;
-}
-.analysis-box .phead span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.an-body { overflow: auto; padding: 12px 14px 16px; }
-.an-metrics {
-  display: flex; flex-wrap: wrap; gap: 6px 14px;
-  font-size: 12px; color: var(--text-light); font-variant-numeric: tabular-nums;
-}
-.an-hint { margin: 8px 0 12px; font-size: 12px; color: var(--text-light); }
-.an-frames { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 8px; margin-bottom: 12px; }
-.an-frames figure { margin: 0; flex: 0 0 auto; width: 132px; }
-.an-frames img {
-  width: 132px; height: 74px; object-fit: cover; border-radius: 8px;
-  border: 1px solid var(--line); cursor: pointer; display: block;
-}
-.an-frames figcaption {
-  font-size: 11px; color: var(--text-light); text-align: center; margin-top: 3px;
-  font-variant-numeric: tabular-nums;
-}
-.an-scenes { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
-.an-scenes li {
-  display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap;
-  padding: 5px 6px; border-radius: 8px; font-size: 12px;
-}
-.an-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0 0 10px; }
-.an-cost { font-size: 11px; color: var(--text-light); }
-/* 「同时判断运镜」勾选框：跟额度提示同字号，避免看起来比按钮还重 */
-.an-check {
-  display: inline-flex; align-items: center; gap: 4px;
-  font-size: 11px; color: var(--text-light); cursor: pointer;
-}
-.an-check input { margin: 0; }
-/* 风格卡摘要：独立一行、与时间轴对齐，纯文字不抢视觉 */
-.an-card {
-  display: flex; flex-wrap: wrap; gap: 6px 14px;
-  margin: 0 0 10px; padding: 8px 10px;
-  border-radius: 8px; background: var(--hover, rgba(127, 127, 127, .08));
-  font-size: 11px; color: var(--text-light);
-}
-/* 语义描述独占一行、缩进对齐镜号，避免把时间轴挤散 */
-.an-visual { flex-basis: 100%; padding-left: 3.2em; color: var(--text); }
-.an-v-tag {
-  padding: 0 6px; margin-right: 4px; border-radius: 999px;
-  background: var(--hover, rgba(127, 127, 127, .12)); font-size: 11px;
-}
-.an-v-text { color: var(--text-light); }
-.an-v-cam { color: var(--text); font-weight: 600; }
-.an-scenes li:hover { background: var(--hover, rgba(127, 127, 127, .08)); }
-.an-jump {
-  display: flex; align-items: baseline; gap: 8px; background: none; border: 0; padding: 0;
-  cursor: pointer; color: inherit; font: inherit; font-variant-numeric: tabular-nums;
-}
-.an-idx { min-width: 2em; color: var(--text-light); }
-.an-span { font-weight: 600; }
-.an-dur, .an-luma { color: var(--text-light); }
-.an-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.an-warn { margin: 12px 0 0; font-size: 12px; color: var(--text-light); }
-@media (max-width: 640px) {
-  .an-frames figure, .an-frames img { width: 96px; }
-  .an-frames img { height: 54px; }
-  .an-scenes li { flex-wrap: wrap; }
-}
-
 /* ── 响应式 ─────────────────────────────── */
 @media (max-width: 1180px) {
   .content { grid-template-columns: minmax(0, 1fr); }
@@ -618,8 +569,8 @@
   html, body { scroll-behavior: auto !important; }
 }
 
-/* ── 分析页：动作行 / 简介 / 分P 资源 ─────── */
-.analyze-actions {
+/* ── 解析页：动作行 / 简介 / 分P 资源 ─────── */
+.probe-actions {
   display: flex; align-items: center; gap: 8px; justify-content: flex-end;
   margin-top: 10px; flex-wrap: wrap;
 }

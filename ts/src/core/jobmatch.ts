@@ -1,18 +1,20 @@
-/**
- * 提交任务前的去重判定：同一 URL + 同一档位已经在排队/下载时，不再建第二个任务。
- * 双击、脚本重试、手机端重复点都会走到这里——重复下载同一目标文件最容易互相覆盖。
- */
-export interface ActiveJobLike {
-  url: string;
-  formatId?: string;
-  status: string;
-}
+import type { DownloadOptions, Job } from './types';
 
-const ACTIVE = new Set(['queued', 'running']);
+export type JobRequest = Pick<Job, 'url' | 'name'> & { formatId?: string } & DownloadOptions;
 
-export function isSameActiveJob(
-  job: ActiveJobLike, url: string, formatId: string,
-): boolean {
-  if (!job || !ACTIVE.has(job.status)) return false;
-  return job.url === url && (job.formatId || '') === (formatId || '');
+const options: (keyof DownloadOptions)[] = ['cover', 'subs', 'danmaku', 'lyricsOnly', 'lyricsTranslate'];
+
+/** 推荐档可能落到任一显式档，纯歌词又不按档位命名。目标可能重叠时只能复用完全相同的请求。 */
+export function matchActiveJob(
+  job: JobRequest & { status: string }, request: JobRequest,
+): 'reuse' | 'conflict' | null {
+  if (job.status !== 'queued' && job.status !== 'running') return null;
+  if (job.url !== request.url) return null;
+  const current = job.formatId || '';
+  const wanted = request.formatId || '';
+  if (current !== wanted) {
+    return !current || !wanted || (job.lyricsOnly && request.lyricsOnly) ? 'conflict' : null;
+  }
+  // 老任务缺少后来增加的开关，按关闭处理。显示名只影响任务卡。
+  return options.every((key) => !!job[key] === !!request[key]) ? 'reuse' : 'conflict';
 }

@@ -2,19 +2,18 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
-import { basename, dirname, join, normalize, resolve } from 'node:path';
+import { dirname, join, normalize, resolve } from 'node:path';
 
 import { planAlbum } from './core/album';
 import { DownloadCancelled } from './core/cancel';
 import { configPath, loadConfig, saveConfig } from './core/config';
 import { fail, VdlError } from './core/errors';
-import { ffmpegBin } from './core/ffmpeg';
 import { fetchMediaStream, jailedPath, originAllowed } from './core/security';
 import { writeJsonAtomic } from './core/storage';
 import { UA } from './core/http';
 import { platformOf } from './core/platform';
 import { pickSha256For, runDoctor } from './core/doctor';
-import { isSameActiveJob } from './core/jobmatch';
+import { matchActiveJob, type JobRequest } from './core/jobmatch';
 import { runOperation } from './core/operation';
 import { currentLimitBytesPerSec, setLimitBytesPerSec } from './core/rate';
 import { getDouyin, previewDouyin, probeDouyin } from './engines/douyin';
@@ -29,7 +28,7 @@ import { getKuwo, probeKuwo } from './engines/kuwo';
 import { albumTracks as kugouAlbum, playlistTracks as kugouPlaylist, getKugou, probeKugou } from './engines/kugou';
 import { canHandle as canSniff, getSniff, probeSniff } from './engines/sniff';
 import {
-  getBilibiliApi, previewBilibili, previewBilibiliAudio, probeBilibiliApi, refetchSidecars,
+  getBilibiliApi, previewBilibili, previewBilibiliAudio, probeBilibiliApi, refetchSidecars, sidecarWarnings,
 } from './engines/bilibili_api';
 import {
   SITES as AUTH_SITES, authErrorOf, clearAuthError, login as authLogin,
@@ -203,8 +202,9 @@ function displayName(value: unknown): string | undefined {
   return text ? text.slice(0, 120) : undefined;
 }
 
-function createJob(url: string, formatId: string, opts: DownloadOptions = {}, name?: string): Job {
-  const job: Job = {
+function createJob(opts: JobRequest): Job {
+  const { url, formatId, name } = opts;
+  return {
     id: randomBytes(4).toString('hex'), url, formatId: formatId || '',
     ...(name ? { name } : {}),
     status: 'queued', percent: 0, bytes: 0, total: 0, createdAt: Date.now(),
@@ -215,22 +215,32 @@ function createJob(url: string, formatId: string, opts: DownloadOptions = {}, na
     ...(opts.lyricsOnly ? { lyricsOnly: true } : {}),
     ...(opts.lyricsTranslate ? { lyricsTranslate: true } : {}),
   };
-  jobs.set(job.id, job);
-  order.push(job.id);
-  return job;
 }
 
-/** 先整体持久化再启动；写盘失败时回滚，避免客户端收不到成功却已经开始下载。 */
-function submitJobs(url: string, ids: string[], opts: DownloadOptions, name?: string): { created: Job[]; reused: Job[] } {
-  // 同一 URL + 档位已在队列里就直接复用，避免双击创建两个写同一目标文件的任务
+/** 整批先检查冲突（包括批次内部），统一持久化后再启动，避免失败时已有部分任务在下载。 */
+function submitJobs(requests: JobRequest[]): { created: Job[]; reused: Job[] } {
   const created: Job[] = [];
   const reused: Job[] = [];
-  for (const id of ids) {
-    const dup = order
-      .map((jobId) => jobs.get(jobId))
-      .find((job): job is Job => !!job && isSameActiveJob(job, url, id));
-    if (dup) { reused.push(dup); continue; }
-    created.push(createJob(url, id, opts, name));
+  const candidates = [...jobs.values()];
+  for (const request of requests) {
+    let duplicate: Job | undefined;
+    for (const job of candidates) {
+      const match = matchActiveJob(job, request);
+      if (match === 'conflict') {
+        throw new VdlError('job_conflict', '同一链接的下载选项或档位冲突，本批未创建新任务',
+          '等待同链接任务结束，或将不同选项的任务分开重试');
+      }
+      if (match === 'reuse') duplicate = job;
+    }
+    if (duplicate) { reused.push(duplicate); continue; }
+    const job = createJob(request);
+    candidates.push(job);
+    created.push(job);
+  }
+  if (!created.length) return { created, reused };
+  for (const job of created) {
+    jobs.set(job.id, job);
+    order.push(job.id);
   }
   try { saveStore(); }
   catch (err) {
@@ -273,6 +283,16 @@ async function runOne(): Promise<void> {
   }
 }
 
+/** 只复制引擎确认的附属结果，保留任务自己的下载开关。补取失败时也要同步空值。 */
+function jobSidecars(out: Awaited<ReturnType<typeof refetchSidecars>>) {
+  return {
+    srt: out.srt, srtCount: out.srtCount, srtLang: out.srtLang, srtReason: out.srtReason,
+    danmakuXml: out.danmaku, danmakuAss: out.danmakuAss, danmakuCount: out.danmakuCount,
+    danmakuRendered: out.danmakuRendered, danmakuSkipped: out.danmakuSkipped,
+    danmakuSupported: out.danmakuSupported,
+  };
+}
+
 async function runJob(job: Job): Promise<void> {
   if (job) {
     if (job.cancelRequested) {
@@ -300,17 +320,13 @@ async function runJob(job: Job): Promise<void> {
           emit(job);
         },
       });
-      const extra = out as any;
       Object.assign(job, {
         status: 'done', percent: 100, bytes: out.bytes, total: out.bytes,
-        path: out.path, finishedAt: Date.now(),
-        ...(extra.srtCount ? { srtCount: extra.srtCount } : {}),
-        ...(extra.danmakuCount ? { danmakuCount: extra.danmakuCount } : {}),
-        // ASS 副本的路径与条数跟着任务一起存：用户在界面上能看到"弹幕已转成可直接播放的字幕"
-        ...(extra.danmakuAss ? { danmakuAss: extra.danmakuAss } : {}),
-        ...(extra.danmakuRendered ? { danmakuRendered: extra.danmakuRendered } : {}),
-        ...(extra.danmakuSkipped ? { danmakuSkipped: extra.danmakuSkipped } : {}),
-        warnings: extra.warnings || [],
+        path: out.path, skipped: out.skipped, finishedAt: Date.now(),
+        ...('cover' in out ? { coverPath: out.cover } : {}),
+        ...('lyricsFiles' in out ? { lyricsFiles: out.lyricsFiles } : {}),
+        ...('srt' in out ? jobSidecars(out) : {}),
+        warnings: out.warnings || [],
       });
     } catch (err) {
       if (err instanceof DownloadCancelled) {
@@ -393,9 +409,8 @@ export function startServer(opts: ServeOptions = {}) {
         jobs: order.length, engine: 'ts',
         theme: (loadConfig().theme || 'light'),
         limitRate: currentLimitBytesPerSec(),
-        // 能力位：界面据此决定要不要显示「分析」（端上没有 ffmpeg，按钮就不该出现）；
-        // qrSites 决定「登录」按钮走扫码弹层还是走电脑上的 Edge
-        capabilities: { analyze: !!Bun.which(ffmpegBin()), qrSites: QR_SITES },
+        // qrSites 决定「登录」按钮走扫码弹层还是走电脑上的 Edge。
+        capabilities: { qrSites: QR_SITES },
         warnings: persistenceWarning ? [persistenceWarning] : [],
       });
     }
@@ -664,23 +679,13 @@ export function startServer(opts: ServeOptions = {}) {
         const out = await refetchSidecars(job.url, job.path, {
           subs: true, danmaku: job.danmaku === true,
         });
-        Object.assign(job, {
-          ...(out.srtCount ? { srtCount: out.srtCount } : {}),
-          ...(out.danmakuCount ? { danmakuCount: out.danmakuCount } : {}),
-          ...(out.danmakuAss ? { danmakuAss: out.danmakuAss } : {}),
-          ...(out.danmakuRendered ? { danmakuRendered: out.danmakuRendered } : {}),
-          ...(out.danmakuSkipped ? { danmakuSkipped: out.danmakuSkipped } : {}),
-        });
+        const previous = sidecarWarnings(job);
+        const retained = (job.warnings || []).filter((warning) => !previous.includes(warning));
+        Object.assign(job, jobSidecars(out), { warnings: [...retained, ...sidecarWarnings(out)] });
         scheduleSave();
+        emit(job);
         return json({
-          ok: true, job, srt: out.srt, srtCount: out.srtCount,
-          // 轨与失败原因都要回：字幕拿不到时界面要能说清是「平台没有」还是「给的是别人的，已丢弃」
-          srtLang: out.srtLang || null, srtReason: out.srtReason || null,
-          danmaku: out.danmaku, danmakuCount: out.danmakuCount,
-          danmakuAss: out.danmakuAss || null,
-          danmakuRendered: out.danmakuRendered || 0,
-          danmakuSkipped: out.danmakuSkipped || 0,
-          danmakuSupported: out.danmakuSupported,
+          ok: true, job, ...out,
         });
       } catch (err) {
         return json(failBody('ts', err));
@@ -760,50 +765,6 @@ export function startServer(opts: ServeOptions = {}) {
       }
       const q = new URLSearchParams({ token: TOKEN, path: raw });
       return json({ ok: true, url: `/api/preview?${q}` });
-    }
-
-    // A1 分析：成品 → 分镜 / 帧 / 台词 / 客观指标。只跑 ffmpeg，不调任何模型。
-    // 同步返回（不排队）：一次分析是秒级、并且只读文件，失败要能立刻告诉用户为什么。
-    if (path === '/api/analyze' && req.method === 'POST') {
-      const body = (await req.json().catch(() => null)) || {};
-      const raw = String(body.path || '');
-      const target = jailedPath(OUT, raw);
-      if (!target) {
-        return json({ ok: false, error: { code: 'bad_input', message: '路径不在输出目录内' } }, 400);
-      }
-      const { analyzeFile } = await import('./analyze');
-      const maxFrames = Number(body.maxFrames);
-      try {
-        const result = await analyzeFile(target, {
-          // 产物跟着**配置的输出目录**走：默认落在 cwd/下载 会让自定义 outDir 的用户
-          // 在「成品旁边」找不到帧，也让 /api/preview 的 jail 之外的路径无法显示
-          outDir: join(OUT, '_analysis', basename(target).replace(/\.[^.]+$/, '')),
-          // 上限 200：再多也没人看，但别让请求方一句话把磁盘塞满
-          ...(Number.isFinite(maxFrames) && maxFrames > 0 ? { maxFrames: Math.min(200, Math.round(maxFrames)) } : {}),
-          scenesOnly: body.scenesOnly === true,
-          // A2 要花 API 额度：必须显式传 describe:true，且最多 100 镜
-          describe: body.describe === true,
-          pairFrames: body.pairFrames === true,
-          // 粗剪清单：纯本地，不花额度；产物与 result.json 同级
-          cutlist: body.cutlist === true,
-          // 本地语音识别：要装了 whisper.cpp 才有用，没装只记 warning
-          asr: body.asr === true,
-          ...(typeof body.asrLanguage === 'string' && body.asrLanguage.trim()
-            ? { asrLanguage: String(body.asrLanguage).trim().slice(0, 12) } : {}),
-          ...(Number(body.cutMinSilenceMs) > 0 ? { cutMinSilenceMs: Math.round(Number(body.cutMinSilenceMs)) } : {}),
-          // A3 风格卡：纯本地汇总，不花额度，但要显式要（会多算一遍并落两个文件）
-          styleCard: body.styleCard === true,
-          audio: body.audio !== false,
-          ...(Number(body.maxDescribe) > 0 ? { maxDescribe: Math.min(100, Math.round(Number(body.maxDescribe))) } : {}),
-        });
-        return json(result);
-      } catch (err) {
-        const e = err as VdlError;
-        return json({
-          ok: false,
-          error: { code: e.code || 'analyze_failed', message: e.message || String(err) },
-        });
-      }
     }
 
     if (path === '/api/preview' && req.method === 'POST') {
@@ -901,7 +862,8 @@ export function startServer(opts: ServeOptions = {}) {
         lyricsTranslate: body.lyricsTranslate === true,
       };
       // 显示名：批量入口（专辑/歌单/收藏夹/分P）已经知道标题，带上它任务卡才不是一串 id
-      const created = submitJobs(target, [...new Set(ids)], opts, displayName(body.name));
+      const name = displayName(body.name);
+      const created = submitJobs([...new Set(ids)].map((formatId) => ({ url: target, formatId, name, ...opts })));
       return json({
         ok: true, jobs: created.created, reused: created.reused.map((j) => j.id),
         job: created.created[0] || created.reused[0],
@@ -951,14 +913,8 @@ export function startServer(opts: ServeOptions = {}) {
       const failed = order
         .map((id) => jobs.get(id))
         .filter((job): job is Job => !!job && job.status === 'failed');
-      let created = 0;
-      for (const job of failed) {
-        const result = submitJobs(job.url, [job.formatId || ''], {
-          cover: job.cover, subs: job.subs, danmaku: job.danmaku,
-        });
-        created += result.created.length;
-      }
-      return json({ ok: true, failed: failed.length, created });
+      const result = submitJobs(failed);
+      return json({ ok: true, failed: failed.length, created: result.created.length });
     }
 
     const actionMatch = /^\/api\/jobs\/([0-9a-f]+)\/(cancel|retry)$/.exec(path);
@@ -984,8 +940,8 @@ export function startServer(opts: ServeOptions = {}) {
       if (!['done', 'failed', 'cancelled'].includes(job.status)) {
         throw new VdlError('bad_input', '任务尚未结束，不能重复重试');
       }
-      const [next] = submitJobs(job.url, [job.formatId], { cover: job.cover, subs: job.subs, danmaku: job.danmaku });
-      return json({ ok: true, job: next }, 202);
+      const { created, reused } = submitJobs([job]);
+      return json({ ok: true, job: created[0] || reused[0] }, 202);
     }
 
     const fileMatch = /^\/api\/files\/([0-9a-f]+)$/.exec(path);
@@ -1021,6 +977,7 @@ export function startServer(opts: ServeOptions = {}) {
     return json({ ok: false, error: { code: 'not_found', message: `没有这个接口: ${path}` } }, 404);
     } catch (err) {
       const status = err instanceof VdlError && err.code === 'forbidden' ? 403
+        : err instanceof VdlError && err.code === 'job_conflict' ? 409
         : err instanceof VdlError && err.code === 'bad_input' ? 400 : 500;
       return json(failBody('ts', err), status);
     }
@@ -1029,7 +986,8 @@ export function startServer(opts: ServeOptions = {}) {
 });
 
 console.log(`vdl-ts ${server.port} 已启动`);
-console.log(`  地址: http://127.0.0.1:${server.port}/?token=${TOKEN}`);
+// 内嵌服务的地址由调用方持有，避免把本地访问令牌写进 Agent 宿主日志。
+if (import.meta.main) console.log(`  地址: http://127.0.0.1:${server.port}/?token=${TOKEN}`);
 if (LAN) {
   // 只报内网地址（10/8、172.16/12、192.168/16）：VPN/虚拟网卡的地址手机连不上，列出来只会误导
   const lan = Object.values(networkInterfaces()).flat()

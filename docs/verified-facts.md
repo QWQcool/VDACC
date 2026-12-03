@@ -7,6 +7,12 @@
 > **这是唯一的事实来源**：表中写着「未验证」的，就是没验过，不要当成结论用。
 > 新增事实请加在这里（红线级别的才回写 `AGENTS.md` §二）。
 
+**2026-12-03 · 通用 MCP 联调**（开发分支，临时用户目录，匿名）
+
+- 两个客户端显式连接同一个常驻服务。源码客户端提交网易云 `451703096` 的纯歌词任务后退出，编译版客户端按 ID 读到两份非空歌词文件。同一首歌的音频探测返回 `need_login`，因此只取歌词时直接查询曲目信息和歌词。
+- B 站合集 `4137556` 经 `album` 取到两页不同条目，每页 20 条。单稿 `BV1DSnK6REdy` 经 `get` 保存 5,571,472 字节视频，字幕列表为空。结果含零条计数、原因和警告。
+- 默认内嵌模式已验证编译版握手、工具枚举和空任务查询。跨进程续查验证使用上面的常驻服务配置。
+
 ---
 
 
@@ -53,11 +59,6 @@
 | infOS Package（`integrations/infos/package/`） | Manifest V2：`manifestVersion:2` / `packageId` / `trust:'user'`；上传包**只能**声明 `tool`/`skill`/`event-subscriber`/`service`/`capability-provider`/`context-provider`/`agent-flow`/`presenter`/`web-ui`/`asset`——`application`/`runtime-adapter`/`policy` 声明了会**激活失败**。tool 导出 `createContribution(host)` → `{definition:{name,description,parameters}, execute(args,ctx)}`，返回字符串；`host` 只给 `onDispose` 与 `dataDirectory`。只收已编译 ESM（`.mjs`），拒绝 `node_modules`，**20 MiB ZIP / 64 MiB 解包**。token 每次启动都变，只能放 Package 数据目录的 `config.json` |
 | infOS 宿主实测（2026-11-11，`D:\infOS` 0.9.12） | 后端固定 `127.0.0.1:9120`（`PERO_PORT` 可改），数据目录 `%USERPROFILE%\.infos`；**API 要 `Authorization: Bearer <localToken>`**，`localToken` 在 `<数据目录>\client-access.json`（`INFOS_API_TOKEN` 优先）。装包三步：`POST /api/packages/install`（multipart 字段名 `package`）→ `POST /api/packages/:id/authorize`（`{digest, permissions}`）→ `PUT /api/packages/:id/enabled`；`GET /api/integrations/installed` 是界面投影。**install 返回的 `digest` ≠ 注册表里的 `authorizedDigest`**（宿主侧重算），别拿它当幂等键。数据目录已被某进程占用时后端拒绝启动（`数据目录已有后端进程正在使用`），先看 9120 是否已在监听 |
 | 网易云歌曲链接 | 手机分享形式是 `https://music.163.com/#/song?id=…`，**id 在 hash 里**；只读 `searchParams` 会报「识别不出歌曲 ID」。专辑/歌单链接的 id 不能当歌曲 id |
-| A3 风格卡（`analyze --style-card`） | 产出 `style-card.{md,json}`：节奏 / 景别 / 运镜（**按主类归并**，否则「拉」「拉（轻微）」会分裂成两类）/ 亮度 / 实测响度 / 描述词频（**标注为词频，不是识别**）/ 覆盖度。**不出成品 H3 提示词**——4–15s 拼接与 soundscape 措辞要人写，且 A5 无通道无法验证；卡尾固定列三条边界 |
-| 声音客观量（默认开） | ffmpeg `ebur128` 一次解码：整片 LUFS / LRA / 真峰 / 100ms 包络 / 静音段（≤-50 LUFS 且 ≥300ms）/ 每镜响度（`scenes[].db`）。**必须 `-loglevel info`**——逐帧数值只打在 info 里，用惯常的 `error` 一行都拿不到。解析汇总前要先剔掉带 `TARGET:` 的逐帧行（那些行也带 `I:`/`LRA:`，否则拿到的是最后 100ms 的值）。**只报数字，不判「对白/音乐」**：那要频谱或 ASR，光看音量会编 |
-| 运镜（`--pair-frames`，**必须配 `--describe`**） | `camera` 是**模型字段**（`describe.ts` 的提示词里给的枚举：固定/推/拉/摇/移/升降/环绕/手持晃动），`--pair-frames` 只负责抽「首帧\|尾帧」并排图喂给它——**单开 pairFrames 只会多出 `pair-*.jpg`，`camera` 仍为空**（2026-11-17 实测确认）；界面上是「语义描述」确认区里的一个勾选框，不是独立按钮。2026-11-17 走真实 HTTP 验过：58 镜 / 54 pairs，`maxDescribe=3` → 3 镜 `camera=固定`，describe 3 镜 / 0 失败 / 7766 tokens。**ffmpeg 的 `-frames:v` 是输出选项**，放在两个 `-i` 之间会被当成第二个输入的选项直接报错——要用 `-ss X -t 0.12 -i ...` 限住每个输入。两帧对比分不清「慢推」与「主体走近」，拿不准写「固定」。描述文件合并是**字段级叠加**（camera-only 不清空 subject），且 `<outDir>/visuals.json` 快照会自动作为基线 |
-| A2 语义描述（`analyze --describe` / `--visuals`） | DeepSeek 视觉：本账号只有 **`deepseek-flash`** 支持 `image` 输入（另一个 `deepseek-v4-pro` 只支持 text）。key **只从 `DEEPSEEK_API_KEY` 读**，不落盘、不打印。**它是推理模型**：`max_tokens` 同时覆盖 reasoning 与答案，给 500 会被推理吃光（`finish_reason=length`、content 空）→ 固定 `reasoning_effort: low` + 1200 预算，截断自动加倍重试（上限 4000）。提示词必须写明「不确定留空、不推测剧情、忽略平台角标水印」，全字段留空按失败处理；约 **2.2k tokens/镜** |
-| 分析 A1（`cli analyze` + 界面「分析」） | CLI：`bun ts/src/cli.ts analyze <本地文件>`；界面：已完成视频任务卡的「分析」→ `POST /api/analyze`。产物 `下载/_analysis/<文件名>/{result.json,frame-*.jpg}`；台词**只读同名 `.srt/.lrc`**，没接语音识别；122s/1080P 实测 47 段 / 41 帧 / 10.9s，点第 3 帧预览跳到 6.1s。缺 ffmpeg 时 `/api/health` 的 `capabilities.analyze=false`（端上恒 false）。**抽帧必须带 `-y`**：否则第二次分析时 ffmpeg 等「是否覆盖」，亮度全 null 而截图还是旧的。A2–A5（VLM/H3）仍冻结 |
 
 ffmpeg 为什么是硬前提：B站/YouTube 全是 DASH 音视频分离，yt-dlp 下完会得到
 `.fXXX.mp4` + `.fXXX.m4a` 两个文件然后警告 ffmpeg 不存在，结果是**无声视频**。

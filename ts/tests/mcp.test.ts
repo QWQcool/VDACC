@@ -151,6 +151,62 @@ describe('工具映射', () => {
     expect(jobsPayload.recent[0].extra).toBeUndefined();
   });
 
+  test('B站合集按页查询，页中偏移不重复条目，末页保留失效状态', async () => {
+    const url = 'https://space.bilibili.com/123/channel/collectiondetail?sid=456';
+    const result = await handleRpc(
+      { id: 1, method: 'tools/call', params: { name: 'album', arguments: { url, offset: 21 } } },
+      { call: async (path, init) => {
+        expect(path).toBe('/api/collection');
+        expect(init?.body).toEqual({ url, page: 2 });
+        return { status: 200, data: {
+          ok: true, kind: 'season', title: '合集', total: 22, page: 2, pageSize: 20, hasMore: false,
+          items: [{ bvid: 'already-seen' }, { bvid: '', state: 'gone', title: '已失效', url: '' }],
+        } };
+      } },
+    );
+    expect(JSON.parse(result.result.content[0].text)).toMatchObject({
+      kind: 'season', offset: 21, nextOffset: null, tracks: [{ state: 'gone', title: '已失效' }],
+    });
+  });
+
+  test('主文件成功但字幕缺失，等待和稍后查询都能看到原因', async () => {
+    const job = { id: 'abc', status: 'done', skipped: false, path: 'video.mp4',
+      srt: null, srtCount: 0, srtReason: '没有字幕轨', warnings: ['没有可用字幕'] };
+    for (const [name, args] of [['get', { url: 'u', subs: true, wait_ms: 500 }], ['jobs', { id: job.id }]]) {
+      const res = await handleRpc(
+        { id: 1, method: 'tools/call', params: { name, arguments: args } },
+        { call: okCall({ ok: true, job }), waitForJob: async () => job },
+      );
+      expect(JSON.parse(res.result.content[0].text)).toMatchObject(job);
+    }
+  });
+
+  test('只取网易云歌词时传递翻译选项并返回两个实际文件', async () => {
+    const lyricsFiles = ['song.lrc', 'song.zh.lrc'];
+    const res = await handleRpc(
+      { id: 1, method: 'tools/call', params: { name: 'get', arguments: {
+        url: 'https://music.163.com/song?id=42', lyrics_only: true, lyrics_translate: true, wait_ms: 500,
+      } } },
+      {
+        call: async (_, init) => {
+          expect(init?.body).toMatchObject({ lyricsOnly: true, lyricsTranslate: true });
+          return { status: 202, data: { ok: true, job: { id: 'abc' } } };
+        },
+        waitForJob: async () => ({ id: 'abc', status: 'done', path: lyricsFiles[0], lyricsFiles }),
+      },
+    );
+    expect(JSON.parse(res.result.content[0].text).lyricsFiles).toEqual(lyricsFiles);
+  });
+
+  test('取消是终态，不能提示继续等', async () => {
+    const res = await handleRpc(
+      { id: 1, method: 'tools/call', params: { name: 'get', arguments: { url: 'u', wait_ms: 100 } } },
+      { call: okCall({ ok: true, job: { id: 'abc' } }), waitForJob: async () => ({ status: 'cancelled' }) },
+    );
+    expect(res.result.isError).toBe(true);
+    expect(res.result.content[0].text).toContain('cancelled');
+  });
+
   test('未知工具名明确报错，而不是静默回空', async () => {
     const res = await handleRpc(
       { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'nope', arguments: {} } },
@@ -178,8 +234,7 @@ describe('摘要函数', () => {
     });
     expect(s.formats[0].recommended).toBe(true);
     expect(s.formats[1].available).toBe(false);
-    // reason 不进摘要（太长），但 available 必须真实反映「不可用」
-    expect((s.formats[1] as any).reason).toBeUndefined();
+    expect(s.formats[1].reason).toBe('result=104003');
   });
 
   test('summarizeJob / summarizeAlbum 对缺字段不炸', () => {

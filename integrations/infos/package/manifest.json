@@ -4,7 +4,7 @@
   "name": "VDACC 媒体获取",
   "version": "0.1.0",
   "trust": "user",
-  "description": "调用本机 VDACC 服务解析/下载 抖音、B站、网易云、QQ音乐 等站点的媒体，并可读取本地成品的镜头分析结果。",
+  "description": "调用本机 VDACC 服务解析/下载 抖音、B站、网易云、QQ音乐 等站点的媒体。",
   "contributions": [
     {
       "id": "usage-skill",

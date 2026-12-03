@@ -6,7 +6,7 @@
  * 断言口径见 docs/design/netease-capability-baseline.md §4。
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -312,6 +312,43 @@ describe('网易云 get：不静默降级、不把片段当完整', () => {
     const out: any = await getNetease(SID, 'exhigh', outDir);
     expect(out.bytes).toBe(3_840_000);
     expect(out.warnings.join(' ')).toContain('标签');
+    expect(out.lyricsFiles).toEqual([]);
+  });
+
+  test('下载和补取只报告本次写入的歌词，保留缺译文的警告', async () => {
+    stubDetail();
+    stubUrls({ 320000: urlBody([{ br: 320000, size: 200_000 }]) });
+    stubHead({ '320000': 200_000 });
+    stubDownload(200_000);
+    let translation = '[00:01]译文';
+    routes.push({
+      name: 'lyrics',
+      match: (url) => url.includes('/api/song/lyric?'),
+      handle: () => json({ lrc: { lyric: '[00:01]原文' }, tlyric: { lyric: translation } }),
+    });
+
+    const first = await getNetease(SID, 'exhigh', outDir, { translateLyrics: true });
+    expect(first.skipped).toBe(false);
+    expect(first.lyricsFiles.map((file) => readFileSync(file, 'utf8'))).toEqual(['[00:01]原文\n', '[00:01]译文\n']);
+
+    translation = '';
+    const retry = await getNetease(SID, 'exhigh', outDir, { translateLyrics: true });
+    expect(retry.skipped).toBe(true);
+    expect(retry.lyricsFiles).toEqual([first.lyricsFiles[0]]);
+    expect(retry.warnings).toContain('这首歌没有翻译歌词');
+  });
+
+  test('只取歌词无需音频地址，主路径指向首份文件，同时交付原文和译文', async () => {
+    stubDetail();
+    routes.push({
+      name: 'lyrics',
+      match: (url) => url.includes('/api/song/lyric?'),
+      handle: () => json({ lrc: { lyric: '原文' }, tlyric: { lyric: '译文' } }),
+    });
+
+    const result = await getNetease(SID, null, outDir, { lyricsOnly: true, translateLyrics: true });
+    expect(result.path).toBe(result.lyricsFiles[0]);
+    expect(result.lyricsFiles.map((file) => readFileSync(file, 'utf8'))).toEqual(['原文\n', '译文\n']);
   });
 });
 

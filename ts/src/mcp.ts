@@ -20,6 +20,9 @@
  */
 import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
+import { firstUrl, platformOf } from './core/platform';
+import type { CollectionPage, Job } from './core/types';
+import { COLLECTION_PAGE_SIZE } from './engines/bilibili_collection';
 
 export const SERVER_NAME = 'vdacc';
 // 版本号直接读仓库根 package.json：多一处硬编码就多一个忘改的地方（版本一致性用例只钉了四处）
@@ -40,9 +43,9 @@ export const TOOLS: ToolDef[] = [
   {
     name: 'probe',
     description:
-      '解析一个媒体链接并列出可选档位（只读，不下载）。支持抖音、B站（含分P/番剧）、'
+      '解析一个媒体链接并列出可选档位（只读，不下载）。支持抖音及商城、B站（含分P/番剧）、'
       + '网易云、QQ音乐、酷我、酷狗、m3u8 与直链；可粘贴整段分享文案。'
-      + '把返回的 formats[].id 交给 get 才会真正下载。',
+      + '按 label、ext、bitrate、available 和 warnings 核对实际档位，再把 id 交给 get。分P用所选 parts[].url。',
     inputSchema: {
       type: 'object',
       properties: { url: { type: 'string', description: '链接或整段分享文案' } },
@@ -54,7 +57,7 @@ export const TOOLS: ToolDef[] = [
     name: 'get',
     description:
       '按档位下载到本机输出目录。B站 会本地合并音视频（需要 ffmpeg）；'
-      + '返回 path / bytes / skipped（重复下载）。wait_ms>0 时最多等这么久拿结果，'
+      + '完成后核对 path、skipped、warnings 和附属文件路径。done 只表示主任务完成，要求字幕时核对 srt、srtCount 和 srtReason。wait_ms>0 时最多等这么久拿结果，'
       + '否则立刻返回 job_id，用 jobs 查进度。',
     inputSchema: {
       type: 'object',
@@ -63,7 +66,9 @@ export const TOOLS: ToolDef[] = [
         format_id: { type: 'string', description: 'probe 返回的 formats[].id；留空用推荐档' },
         subs: { type: 'boolean', description: 'B站：同时下载字幕（.srt）' },
         danmaku: { type: 'boolean', description: 'B站：同时下载弹幕（.xml + .ass）' },
-        cover: { type: 'boolean', description: '抖音/直链：同时下载封面' },
+        cover: { type: 'boolean', description: '抖音/B站：同时下载封面' },
+        lyrics_only: { type: 'boolean', description: '网易云：直接取歌词，无需先探测音频档位；完成后读 lyricsFiles' },
+        lyrics_translate: { type: 'boolean', description: '网易云：有翻译时同时保存翻译歌词' },
         wait_ms: { type: 'number', description: '最多阻塞等待毫秒数（0 = 立刻返回 job_id）' },
       },
       required: ['url'],
@@ -79,7 +84,7 @@ export const TOOLS: ToolDef[] = [
       type: 'object',
       properties: {
         url: { type: 'string', description: '专辑/歌单/收藏夹/合集链接' },
-        offset: { type: 'number', description: '从第几首开始（默认 0）' },
+        offset: { type: 'integer', minimum: 0, description: '从 0 开始，续页传上次返回的 nextOffset' },
       },
       required: ['url'],
       additionalProperties: false,
@@ -114,12 +119,15 @@ export function summarizeProbe(data: any) {
     title: media.title || '',
     author: media.author || '',
     duration_ms: media.duration_ms ?? null,
-    parts: (media.parts || []).map((p: any) => ({ index: p.index, title: p.title, url: p.url })),
+    parts: (media.parts || []).map((p: any) => ({
+      index: p.index, title: p.title, url: p.url, cid: p.cid, selected: p.selected,
+    })),
     formats: formats.map((f: any) => ({
       id: f.id, label: f.label, ext: f.ext,
       width: f.width ?? null, height: f.height ?? null,
       bytes: f.bytes ?? null, bitrate: f.bitrate ?? null,
       available: f.available !== false,
+      reason: f.reason || null,
       recommended: !!f.recommended,
     })),
     warnings: (data?.warnings || []).slice(0, 5),
@@ -143,7 +151,20 @@ export function summarizeAlbum(data: any) {
   };
 }
 
-export function summarizeJob(job: any) {
+/** 音乐按条目偏移，B站按页取。页中开始时只返回本页剩余条目，让 nextOffset 正好落在下一页。 */
+function summarizeCollection(data: CollectionPage, offset: number) {
+  const start = (data.page - 1) * data.pageSize;
+  return {
+    ok: true, title: data.title, kind: data.kind, total: data.total, offset,
+    hasMore: data.hasMore, nextOffset: data.hasMore ? start + data.pageSize : null,
+    tracks: data.items.slice(offset - start).map(item => ({
+      id: item.bvid, title: item.title, author: item.author, url: item.url, state: item.state,
+    })),
+    warnings: [],
+  };
+}
+
+export function summarizeJob(job: Job | null | undefined) {
   if (!job) return null;
   return {
     id: job.id,
@@ -152,7 +173,19 @@ export function summarizeJob(job: any) {
     percent: job.percent,
     bytes: job.bytes,
     path: job.path || null,
-    error: job.error ? { code: job.error.code, message: job.error.message } : null,
+    formatId: job.formatId,
+    skipped: job.skipped ?? null,
+    srt: job.srt ?? null,
+    srtCount: job.srtCount ?? null,
+    srtLang: job.srtLang ?? null,
+    srtReason: job.srtReason ?? null,
+    coverPath: job.coverPath ?? null,
+    lyricsFiles: job.lyricsFiles ?? null,
+    danmakuXml: job.danmakuXml ?? null,
+    danmakuAss: job.danmakuAss ?? null,
+    danmakuCount: job.danmakuCount ?? null,
+    warnings: job.warnings || [],
+    error: job.error || null,
   };
 }
 
@@ -182,7 +215,8 @@ export function makeWaiter(deps: Pick<RpcDeps, 'call'>) {
   return async (id: string, timeoutMs: number) => {
     const until = Date.now() + Math.max(0, timeoutMs);
     for (;;) {
-      const { data } = await deps.call(`/api/jobs/${id}`);
+      const { status, data } = await deps.call(`/api/jobs/${id}`);
+      if (!data?.ok) throw new Error(errorText(data, status));
       const job = data?.job;
       if (job && ['done', 'failed', 'cancelled'].includes(job.status)) return job;
       if (Date.now() >= until) return job || null;
@@ -204,12 +238,17 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
     if (name === 'get') {
       const url = String(args?.url || '').trim();
       if (!url) return errText('bad_input: url 不能为空');
+      if ((args?.lyrics_only || args?.lyrics_translate) && platformOf(url) !== 'netease') {
+        return errText('bad_input: 歌词选项仅支持网易云');
+      }
       const body = {
         url,
         formatIds: [String(args?.format_id || '')],
         subs: args?.subs === true,
         danmaku: args?.danmaku === true,
         cover: args?.cover === true,
+        lyricsOnly: args?.lyrics_only === true,
+        lyricsTranslate: args?.lyrics_translate === true,
       };
       const { status, data } = await deps.call('/api/jobs', { method: 'POST', body });
       if (!data?.ok) return errText(errorText(data, status));
@@ -220,8 +259,9 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
       const waiter = deps.waitForJob || makeWaiter(deps);
       const done = await waiter(job.id, waitMs);
       const summary = summarizeJob(done);
+      if (done?.status === 'cancelled') return errText(`cancelled: 任务 ${job.id} 已取消`);
       if (done?.status === 'failed') {
-        return errText(`${done?.error?.code || 'failed'}: ${done?.error?.message || '下载失败'}`);
+        return errText(done.error ? errorText(done, 500) : `failed: 任务 ${job.id} 下载失败`);
       }
       if (done?.status !== 'done') {
         return okText({ ...summary, job_id: job.id, hint: `等满 ${waitMs}ms 仍未结束，用 jobs 继续查` });
@@ -232,7 +272,17 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
     if (name === 'album') {
       const url = String(args?.url || '').trim();
       if (!url) return errText('bad_input: url 不能为空');
-      const body = { url, offset: Math.max(0, Number(args?.offset) || 0) };
+      const offset = Number(args?.offset ?? 0);
+      if (!Number.isSafeInteger(offset) || offset < 0) return errText('bad_input: offset 必须是非负整数');
+      if (platformOf(url) === 'bilibili') {
+        const page = Math.floor(offset / COLLECTION_PAGE_SIZE) + 1;
+        const { status, data } = await deps.call('/api/collection', {
+          method: 'POST', body: { url: firstUrl(url) || url, page },
+        });
+        if (!data?.ok) return errText(errorText(data, status));
+        return okText(summarizeCollection(data, offset));
+      }
+      const body = { url, offset };
       const { status, data } = await deps.call('/api/album', { method: 'POST', body });
       if (!data?.ok) return errText(errorText(data, status));
       return okText(summarizeAlbum(data));
@@ -244,7 +294,7 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
       if (!data?.ok) return errText(errorText(data, status));
       if (id) return okText(summarizeJob(data.job));
       const list = (data.jobs || []).slice(-20).map(summarizeJob);
-      return okText({ count: (data.jobs || []).length, recent: list });
+      return okText({ count: (data.jobs || []).length, recent: list, warnings: data.warnings || [] });
     }
 
     return errText(`unknown_tool: ${name}`);

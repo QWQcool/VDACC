@@ -29,23 +29,17 @@ const flag = (name: string, def: string | null = null) => {
 };
 const has = (name: string) => argv.includes(name);
 
-/**
- * 已知参数清单。**新增参数必须加到这里**，否则会被当成拼错告警——这正是目的：
- * 2026-11-17 实测 `analyze x --out dir`（正确写法是 `-o`）被静默忽略，产物跑去了默认目录，
- * 用户以为写对了，白等一场。
- */
+/** 参数拼错时给出提示，避免把下载文件写到用户没预期的默认目录。 */
 const KNOWN_FLAGS = new Set([
   '--json', '--limit', '--album', '--playlist', '--offset', '--dry-run', '--format', '--cover',
-  '--subs', '--danmaku', '--scenes-only', '--max-frames', '--threshold', '--describe',
-  '--max-describe', '--visuals', '--pair-frames', '--style-card', '--no-audio',
-  '--cutlist', '--cut-min-silence', '--lyrics', '--lyrics-translate', '--asr', '--asr-lang',
+  '--subs', '--danmaku', '--lyrics', '--lyrics-translate',
   '--status', '--offline', '--clear', '--renew', '--qr', '--timeout',
   '--help', '-h', '-o',
 ]);
 /** 常见手误 → 正确写法。只放**确定**的映射，不猜。 */
 const FLAG_TYPOS: Record<string, string> = {
   '--out': '-o', '--output': '-o', '--dir': '-o',
-  '--max-frame': '--max-frames', '--subtitle': '--subs', '--describe-shots': '--describe',
+  '--subtitle': '--subs',
   '--lyric': '--lyrics', '--lyrics-trans': '--lyrics-translate',
 };
 
@@ -220,100 +214,6 @@ if (cmd === 'auth') {
       process.exit(0);
     } catch (err) {
       console.error((err as Error).message);
-      process.exit(1);
-    }
-  }
-
-  // A1 分析：本地视频 → 分镜 + 帧 + 台词 + 客观指标（不接任何模型）
-  if (cmd === 'analyze') {
-    const input = positional[0];
-    if (!input) {
-      console.error('用法: bun src/cli.ts analyze <本地视频> [--json] [--scenes-only]'
-        + ' [--max-frames N] [--threshold N] [--describe [--max-describe N]]'
-        + ' [--visuals 描述.json] [--pair-frames] [--style-card]'
-        + ' [--cutlist [--cut-min-silence MS]] [-o 输出目录]');
-      process.exit(2);
-    }
-    const { analyzeFile } = await import('./analyze');
-    try {
-      const result = await analyzeFile(input, {
-        outDir: flag('-o') || undefined,
-        maxFrames: flag('--max-frames') ? Number(flag('--max-frames')) : undefined,
-        threshold: flag('--threshold') ? Number(flag('--threshold')) : undefined,
-        scenesOnly: has('--scenes-only'),
-        describe: has('--describe'),
-        maxDescribe: flag('--max-describe') ? Number(flag('--max-describe')) : undefined,
-        visuals: flag('--visuals') || undefined,
-        pairFrames: has('--pair-frames'),
-        styleCard: has('--style-card'),
-        cutlist: has('--cutlist'),
-        cutMinSilenceMs: flag('--cut-min-silence') ? Number(flag('--cut-min-silence')) : undefined,
-        asr: has('--asr'),
-        asrLanguage: flag('--asr-lang') || undefined,
-        audio: !has('--no-audio'),
-      });
-      if (has('--json')) {
-        console.log(JSON.stringify(result, null, 2));
-        process.exit(0);
-      }
-      const m = result.metrics;
-      console.log(result.source.path);
-      console.log(`  ${m.width}×${m.height} ${m.fps}fps ${m.vcodec}/${m.acodec || '无音轨'} `
-        + `${(m.duration_ms / 1000).toFixed(1)}s ${(m.bytes / 1048576).toFixed(2)} MB`);
-      console.log(`  分镜 ${result.scenes.length} 段，帧 ${result.frames.length} 张 → ${result.outDir}`);
-      console.log(`  台词：${result.transcript.source === 'none'
-        ? '无同名字幕（未做语音识别）'
-        : `${result.transcript.cues} 条（${result.transcript.source}）`}`);
-      if (result.audio) {
-        const a = result.audio;
-        console.log(a.hasTrack
-          ? `  声音：${a.integratedLufs ?? '—'} LUFS · LRA ${a.loudnessRange ?? '—'} · 真峰 ${a.truePeakDb ?? '—'} dBFS`
-            + ` · 静音 ${(a.silentRatio * 100).toFixed(1)}%（阈值 ${a.silenceThreshold} LUFS）`
-          : '  声音：这个文件没有音轨');
-      }
-      if (result.describe) {
-        const d = result.describe;
-        const source = d.source === 'file' ? '（来自描述文件）'
-          : d.source === 'mixed' ? '（模型 + 文件）' : '';
-        console.log(`  语义描述：${d.shots} 镜${source}${d.failed ? `（${d.failed} 镜失败）` : ''}`
-          + `${d.model ? ` · ${d.model}` : ''}${d.tokens ? ` · ${d.tokens} tokens` : ''}`
-          + `${d.reason ? ` · 未完成：${d.reason}` : ''}`);
-      }
-      if (result.cutlist) {
-        const c = result.cutlist;
-        console.log(`  粗剪清单：${c.cuts} 个切点 / 删 ${(c.dropped_ms / 1000).toFixed(1)}s`
-          + `（${c.drops} 段静音）/ 保留 ${c.keeps} 段 · ${c.fps}fps`);
-        console.log(`    ${c.files.csv}`);
-        console.log(`    ${c.files.edl}`);
-        for (const warning of c.warnings) console.error(`提示：${warning}`);
-      }
-      for (const scene of result.scenes.slice(0, 20)) {
-        const span = `${(scene.start_ms / 1000).toFixed(1)}–${(scene.end_ms / 1000).toFixed(1)}s`;
-        const luma = scene.luma === null ? '' : ` 亮度 ${scene.luma}`;
-        const db = scene.db === undefined ? '' : ` 音量 ${scene.db}`;
-        const text = scene.text ? ` 「${scene.text.slice(0, 40)}」` : '';
-        console.log(`   ${String(scene.index).padStart(2)} ${span.padStart(15)}${luma}${db}${text}`);
-        if (scene.visual) {
-          const v = scene.visual;
-          console.log(`      ${v.shotSize || '—'} · ${v.subject || '—'} · ${v.action || '—'}`
-            + `${v.lighting ? ` · ${v.lighting}` : ''}${v.composition ? ` · ${v.composition}` : ''}`);
-        }
-      }
-      if (result.scenes.length > 20) {
-        console.log(`   …另有 ${result.scenes.length - 20} 段，见 result.json`);
-      }
-      for (const warning of result.warnings) console.error(`提示：${warning}`);
-      process.exit(0);
-    } catch (err) {
-      const e = err as VdlError;
-      if (has('--json')) {
-        console.log(JSON.stringify({
-          schema: 1, ok: false,
-          error: { code: e.code || 'error', message: e.message || String(err) },
-        }, null, 2));
-      } else {
-        console.error(e.message || String(err));
-      }
       process.exit(1);
     }
   }

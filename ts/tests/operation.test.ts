@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { operationState, runOperation } from '../src/core/operation';
 import { report } from '../src/core/progress';
 import { DownloadCancelled, isCancelled, throwIfCancelled } from '../src/core/cancel';
-import { getBilibiliApi, probeBilibiliApi } from '../src/engines/bilibili_api';
+import { getBilibiliApi, probeBilibiliApi, refetchSidecars } from '../src/engines/bilibili_api';
+import { saveConfig } from '../src/core/config';
 import { saveCover } from '../src/core/sidecar';
 
 const dir = mkdtempSync(join(tmpdir(), 'vdl-operation-'));
@@ -78,7 +79,7 @@ function mockBili(onSubtitle: () => Promise<void> = async () => {}, subtitleFail
       await onSubtitle();
       return reply({ subtitle: { subtitles: [{ lan: 'zh', subtitle_url: 'https://media.invalid/sub' }] } });
     }
-    if (url.pathname === '/x/v1/dm/list.so') return new Response('<i><d p="0">Alpha</d></i>');
+    if (url.pathname === '/x/v1/dm/list.so') return new Response('<i><d p="0,1,25,16777215">Alpha</d></i>');
     if (url.pathname === '/sub') return subtitleFails ? new Response('failed', { status: 500 })
       : Response.json({ body: [{ from: 0, to: 1, content: 'Alpha subtitle' }] });
     if (url.pathname === '/cover') return new Response(png);
@@ -104,6 +105,75 @@ test('真实 B站 get A 等字幕时 probe B，不串弹幕 cid；跳过已有�
   expect(readFileSync(out.srt!, 'utf8')).toContain('Alpha subtitle');
   expect(readFileSync(dest, 'utf8')).toBe('original video');
   expect(calls.filter((url) => url.includes('list.so'))).toEqual(['https://api.bilibili.com/x/v1/dm/list.so?oid=111']);
+});
+
+test('仅音频任务重取字幕时另存 SRT，原音频逐字节保留', async () => {
+  mockBili();
+  for (const ext of ['m4a', 'flac']) {
+    const stem = join(dir, `audio.${ext}.sample`);
+    const media = `${stem}.${ext}`;
+    const bytes = Buffer.from([0, 1, 255, 42]);
+    writeFileSync(media, bytes);
+    const result = await runOperation(() => refetchSidecars(A, media));
+    expect(result.srt).toBe(`${stem}.srt`);
+    expect(readFileSync(result.srt!, 'utf8')).toContain('Alpha subtitle');
+    expect(readFileSync(media)).toEqual(bytes);
+  }
+});
+
+test('任务保留真实产物，补取失败清掉旧路径和计数，恢复后清掉旧警告', async () => {
+  mockBili();
+  const priorStore = process.env.VDL_STORE;
+  const store = join(dir, 'jobs.json');
+  process.env.VDL_STORE = store;
+  saveConfig({ outDir: dir });
+  const stem = join(dir, `${A}_Alpha_1080P`);
+  writeFileSync(`${stem}.mp4`, 'original video');
+  const { startServer } = await import('../src/server');
+  const server = startServer({ port: 0, token: 'test-token' });
+  // 只在平台端打桩，客户端仍经过真实队列、重取接口和历史持久化。
+  const api = async (path: string, body?: object) => {
+    const response = await originalFetch(`http://127.0.0.1:${server.port}/api/jobs${path}`, {
+      headers: { 'X-VDL-Token': 'test-token' },
+      ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+    });
+    expect(response.ok).toBe(true);
+    return (await response.json() as any).job;
+  };
+  try {
+    let job = await api('', { url: A, formatId: 'bili-1920', cover: true, subs: true, danmaku: true });
+    const path = `/${job.id}`;
+    for (let i = 0; i < 50 && ['queued', 'running'].includes(job.status); i++) {
+      await Bun.sleep(10);
+      job = await api(path);
+    }
+    expect(job).toMatchObject({
+      status: 'done', skipped: true, cover: true, coverPath: `${stem}.png`,
+      srt: `${stem}.srt`, srtCount: 1, srtLang: 'zh', srtReason: null,
+      danmaku: true, danmakuXml: `${stem}.danmaku.xml`, danmakuAss: `${stem}.danmaku.ass`, danmakuCount: 1,
+    });
+    mockBili(undefined, true);
+    const failed = await api(`${path}/sidecar`, {});
+    expect(failed).toMatchObject({ srt: null, srtCount: 0, srtReason: '字幕正文 HTTP 500' });
+    expect(failed.warnings.join(' ')).toContain('HTTP 500');
+    expect(JSON.parse(readFileSync(store, 'utf8')).jobs[0]).toMatchObject({ srt: null, srtCount: 0 });
+    mockBili();
+    await api(`${path}/sidecar`, {});
+    expect(await api(path)).toMatchObject({ srt: `${stem}.srt`, srtCount: 1, srtReason: null, warnings: [] });
+  } finally {
+    await server.stop(true);
+    if (priorStore === undefined) delete process.env.VDL_STORE;
+    else process.env.VDL_STORE = priorStore;
+  }
+});
+
+test('字幕列表请求失败时给出重取提示，不能断言稿件没有字幕', async () => {
+  mockBili(async () => { throw new Error('offline'); });
+  writeFileSync(join(dir, `${A}_Alpha_1080P.mp4`), 'original video');
+  const out = await getBilibiliApi(A, 'bili-1920', dir, { subs: true });
+  expect(out.srtReason).toContain('请求失败');
+  expect(out.srt).toBeNull();
+  expect(out.bytes).toBe(14);
 });
 
 test('字幕下载失败不把轨道数当成已保存行数，不丢主文件', async () => {

@@ -113,8 +113,6 @@ vdl serve --lan --allow-origin http://localhost:5173 --allow-origin app://infos
 | 进度 | `GET /api/events?token=...`（SSE，`{"type":"job","job":{...}}`） |
 | 取文件 | `GET /api/files/<jobId>?token=...` |
 | 打开目录 | `POST /api/reveal` `{path}`（仅桌面，手机无效） |
-| 镜头分析（A1） | `POST /api/analyze` `{path}` → 分镜 / 帧 / 台词 / 指标 |
-| 能力位 | `GET /api/health` → `capabilities.analyze`（缺 ffmpeg 时为 false） |
 
 所有 `/api/*` 都要带 `X-VDL-Token` 头（SSE 用查询参数，因为 EventSource 不能设头）。
 

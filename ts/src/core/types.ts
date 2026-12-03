@@ -19,7 +19,21 @@ export interface DownloadOptions {
 }
 export interface CoverResult { cover: string | null; warnings: string[] }
 
-export interface Job extends DownloadOptions {
+/** 旧任务可能没有这些字段。已尝试但没有产物时保留 null 和 0，供调用方区分。 */
+export interface BiliSidecarStatus {
+  srt?: string | null;
+  srtCount?: number;
+  srtLang?: string | null;
+  srtReason?: string | null;
+  danmakuCount?: number;
+  danmakuSupported?: boolean | null;
+  /** 弹幕的 ASS 副本（能直接挂播放器看）；XML 原文始终是主产物。 */
+  danmakuAss?: string | null;
+  danmakuRendered?: number;
+  danmakuSkipped?: number;
+}
+
+export interface Job extends DownloadOptions, BiliSidecarStatus {
   id: string;
   url: string;
   /**
@@ -38,12 +52,11 @@ export interface Job extends DownloadOptions {
   createdAt: number;
   finishedAt?: number;
   cancelRequested?: boolean;
-  srtCount?: number;
-  danmakuCount?: number;
-  /** 弹幕的 ASS 副本（能直接挂播放器看）；XML 原文始终是主产物。 */
-  danmakuAss?: string;
-  danmakuRendered?: number;
-  danmakuSkipped?: number;
+  skipped?: boolean;
+  /** cover 和 danmaku 是请求开关，不能被同名的引擎产物路径覆盖。 */
+  coverPath?: string | null;
+  danmakuXml?: string | null;
+  lyricsFiles?: string[];
   warnings?: string[];
 }
 

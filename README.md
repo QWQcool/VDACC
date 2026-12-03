@@ -11,7 +11,7 @@
 > bun ts/src/cli.ts get "<url>" -o 下载
 > bun ts/src/cli.ts get "<url>" -o 下载 --limit 2M  # 可选限速（K/M 后缀）
 > bun ts/src/cli.ts get "<url>" --cover             # 抖音 / B站独立封面图片
-> bun ts/src/cli.ts get "<url>" --subs              # 顺带落同名 .srt（中文/AI 中文字幕优先）
+> bun ts/src/cli.ts get "<url>" --subs              # 顺带落同名 .srt（人工字幕优先，中文人工轨优先）
 > bun ts/src/cli.ts get "<url>" --danmaku           # 落同名 .danmaku.xml（B站 弹幕）
 > bun ts/src/cli.ts get "<album-url>" --album --dry-run   # 专辑曲目预览（上限 20）
 > bun ts/src/cli.ts get "<album-url>" --album             # 逐首下载（失败继续并汇总）
@@ -23,7 +23,7 @@
 >
 > 迁移状态：引擎 ✅（抖音 / 抖音商城(商品视频+图集) / 网易云 / QQ 音乐 / 酷我 / 酷狗 / B站 分P·番剧 / L2 直链·m3u8）、
 > 服务 ✅（probe / jobs / SSE / files / settings / cancel / retry / 持久化）、`auth` ✅（在线校验）、
-> **MCP（给 Agent 用）✅**、**TS 测试 425 个 ✅**、**yt-dlp 可选组件 ✅（SHA256 校验）**、**设置面板 ✅**、**限速 ✅**（`--limit 2M`）、**并发 1–4 ✅**、
+> **MCP（给 Agent 用）✅**、**yt-dlp 可选组件 ✅（SHA256 校验）**、**设置面板 ✅**、**限速 ✅**（`--limit 2M`）、**并发 1–4 ✅**、
 > **B站字幕 `--subs` / 弹幕 `--danmaku` ✅**（CLI 与 Web UI 都能开）、
 > **专辑 `--album` ✅**（CLI `--offset` + `--dry-run`；Web UI 分批加载，每批 20 首）、
 > **QQ 音乐 ✅**（`auth qq` 扫码；档位由账号会员权限决定）。
@@ -66,19 +66,13 @@ bun ts/src/cli.ts auth netease     # 网易云：黑胶无损
 bun ts/src/cli.ts auth qq          # QQ 音乐：会员档位
 ```
 
-## 当前修复与验收（3.7.1，2026-11-23）
+## 当前开发方向
 
-3.7.1 做的是「给 Agent 的入口」：新增 stdio MCP server（`ts/src/mcp.ts`，四个工具），
-同时**删掉 SKILL.md**——那份文档已把 QQ/酷我/酷狗 写成不支持，属于会主动误导外部 Agent 的过期材料；
-独立包只留 `vdl.exe` + `README.txt`。同批还有 Android release 签名（缺密钥即失败）与错误码集中表
-（`core/hints.ts`）。3.7.0 是「登录之后真实能拿到什么」（三站会员矩阵、B站合集分页、风格卡进界面）；
-3.6.0 是发布收口与环境可复现（`scripts/setup.ps1`）。
-上一轮（2026-10-26）修的是同源与文件访问边界、设置/历史假保存、Skill 未支持平台误路由、
-解析与下载串状态、封面开关和断线恢复。
-后续开发见 [Plan.md §2.6](Plan.md) 与 [交互详情图](docs/design/development-roadmap-2026-10-25.html)。
+开发分支专注媒体下载，内容解读交给外部 Agent。原 `analyze` 命令、分析面板和 `POST /api/analyze` 已移除。
+已有分析产物可继续从原目录读取。接入方式见下方「给 Agent 用（MCP）」，开发顺序见 [Plan.md §2.4](Plan.md)。
 
 ```bash
-bun test ts/tests                          # 310 项离线回归
+bun test ts/tests
 node tools/accept_regression_ui.cjs         # Edge + 临时用户目录 + 本地媒体
 python tools/build_skill_ts.py --zip        # 独立包编译与组装（exe + README.txt + manifest.json / SHA256SUMS）
 python tools/verify_skill_ts.py dist/video-acquire-ts   # 解压后核对每个文件的 SHA256
@@ -87,7 +81,6 @@ python tools/verify_skill_ts.py dist/video-acquire-ts   # 解压后核对每个�
 界面回归依赖 `cd ts && bun install` 和系统 Edge；不读取真实用户配置或凭据。
 可用 `node tools/accept_regression_ui.cjs --python-acceptance` 同时验证 Python 验收入口
 （默认使用仓库 venv，可通过 `VDL_TEST_PYTHON` 指定已装 Playwright 的 Python）。
-本轮未重新验收第三方站点在线下载、会员档位或 Android 真机。
 
 ## Python legacy（仍可用，不再演进）
 
@@ -114,7 +107,7 @@ bun ts/src/cli.ts get   "<链接>" --limit 2M
 
 > Python 版（tkinter 界面 / `dy_dl.py`）已归档到 `legacy/python/`，不再演进，仅作参考。
 
-## 抖音商城商品（主图视频 + 商品图）
+## 抖音商城商品（主图视频、商品图、详情长图）
 
 商城分享链接（`v.douyin.com/…` 跳到 `haohuo.jinritemai.com`）与普通短视频**共用短链域名**，
 程序会先跟一次重定向再决定走哪条路。支持的东西：
@@ -123,10 +116,11 @@ bun ts/src/cli.ts get   "<链接>" --limit 2M
 |---|---|
 | **商品主图视频** | 平台原格式（实测 HEVC/mp4），**不转码** |
 | **商品图** | 主图集（实测 4–5 张，1440 长边，webp） |
+| **详情长图** | `shop-detail`，保存在商品目录的 `detail/` 下 |
 
 ```bash
-bun ts/src/cli.ts probe "https://v.douyin.com/xxxx/"   # 显示「商品视频 / 商品图 N 张」
-bun ts/src/cli.ts get   "https://v.douyin.com/xxxx/"   # 视频 + 图集都下
+bun ts/src/cli.ts probe "https://v.douyin.com/xxxx/"   # 列出可用的视频、主图和详情图
+bun ts/src/cli.ts get   "https://v.douyin.com/xxxx/"   # 下载可用的视频和两组图片
 bun ts/src/cli.ts get   "<链接>" --format shop-images  # 只下图
 ```
 
@@ -138,9 +132,6 @@ bun ts/src/cli.ts get   "<链接>" --format shop-images  # 只下图
 
 > 独立包 `vdl.exe` **不含**这条链路：它没有 node/playwright/Edge 的环境，硬塞进去只会得到一个
 > 跑不起来的 exe。商城下载请用仓库里的 `bun ts/src/cli.ts`（或本地服务）。
-
-**不做**：详情页长图——实测 `product/detail` 接口回 `10002 用户未登录`，
-而扫码登录会触发风控，所以这条明确不支持。
 
 ## 为什么不用 yt-dlp / 那些 GUI
 
@@ -184,19 +175,6 @@ Playwright 起一个独立 Edge（独立 profile，不碰你正在用的）
 - 任务进度走 SSE 实时更新，完成后可直接预览；
 - 设置以右侧 Slide-over 打开；主题 / 语言即时切换；「账号」区显示登录是否有效并可重新登录；
 - 已完成的 B站 任务可「重取字幕/弹幕」，不重新下载视频；
-- 已完成的**视频**任务可「分析」：本地 ffmpeg 切分镜、每镜抽帧、逐镜亮度、同名 `.srt/.lrc` 台词与 ffprobe 指标，
-  点帧或分镜直接跳到成品的对应时刻（缺 ffmpeg 的机器不显示这个入口，端上同理）；
-- 分析面板里点「语义描述」可逐镜出景别/主体/动作/场景/光线/构图/运镜/画面文字（会先告知预估 token 再调模型）；
-  也可以用 `analyze --visuals <json>` 把 Agent 或人写好的描述并进同一份结果，不花额度；
-- 声音是默认测的客观量：整片 LUFS、响度范围、真峰值、静音占比与**每镜响度**（面板显示「音量 -20.2」）；
-  它不判断「对白还是音乐」——那需要频谱或语音识别，工具只把能测准的数字给你。
-- 没有字幕的视频可以加 `--asr`（或 API `asr:true`）走**本机** whisper.cpp 转写：
-  要先装好可执行文件与 ggml 模型，用 `VDACC_WHISPER_BIN` / `VDACC_WHISPER_MODEL` 指过去；
-  没装会如实提示「没有找到 whisper.cpp」，不会假装跑过。
-- 面板里点「生成粗剪清单」会产出两份能直接用的文件：`cutlist.csv`（切点 + 每段可删静音，
-  带理由与时间码）与 `cutlist.edl`（CMX3600，Premiere / 达芬奇导入后就是一条删掉长静音的粗剪时间线）。
-  只删「够长的静音」（默认 ≥1s，`--cut-min-silence` 可调）——黑场、口头语、闪白都需要模型判断，
-  猜错会删掉正片，所以不做。
 
 ![界面](docs/design/screenshots/vdl-web-v2.png)
 
@@ -269,9 +247,12 @@ vdl serve --allow-origin http://localhost:5173   # 允许 infOS 开发源调用
 | `album` | 专辑/歌单/收藏夹/合集的一批条目（含 `hasMore`） |
 | `jobs` | 查任务进度与产物 |
 
-它默认**自己拉起**本地后端（随机端口 + 随机 token，进程退出时一并关闭），所以配一行就能用；
-如果你已经开着 VDACC，设 `VDACC_BASE_URL` 与 `VDACC_TOKEN` 就会复用那个实例（两个进程同时写
-同一个输出目录虽然安全，但没必要）。
+单独使用时，MCP 默认启动内嵌后端。下载期间保持连接，进程退出时后端也会关闭。
+未设置输出目录时，文件保存在启动工作目录的 `下载/` 下。
+
+多个 Agent 或 Web 同时使用时，先启动一个常驻 VDACC 服务，在各宿主的 MCP 环境中设置相同的
+`VDACC_BASE_URL`（实际本机地址）和 `VDACC_TOKEN`（该实例的令牌）。这样各端查询同一队列，
+宿主断开后下载也能继续。独立启动多个后台会争用同一任务历史文件。
 
 Claude Desktop / Claude Code 的 `mcpServers` 配置（路径换成你的仓库位置）：
 
@@ -283,28 +264,23 @@ Claude Desktop / Claude Code 的 `mcpServers` 配置（路径换成你的仓库�
 }
 ```
 
-**DSH（DeepSeek Harness）**：官方发行版自带 MCP 客户端插件 `@deepseek-ai/dsh-mcp-client`，
-不需要任何第三方桥；但它**不默认启用**，要在当前 profile 的 `cordis.patch.yml` 里加一条：
+其它支持 stdio MCP 的宿主也可填写相同的命令和参数。安装后调用 `jobs {}`，应得到任务总数和最近记录。
 
-```yaml
-# $DSH_HOME/profiles/<profile>/cordis.patch.yml
-- id: vdacc
-  plugin: '@deepseek-ai/dsh-mcp-client'
-  config:
-    transport: stdio
-    command: bun
-    args: ['C:/path/to/VDACC/ts/src/mcp.ts']
-```
+需要抖音商城时，使用源码入口或复用已从源码启动的服务，抓取还依赖 Node、Playwright、Edge 和仓库内脚本。
 
-模型看到的工具名是 `mcp__vdacc__probe` 这种形式。
+**调用示例**
 
-> 装这个插件时有个坑：`dsh plugin add @deepseek-ai/dsh-mcp-client` 默认会拿到旧版
-> `0.0.1-rc.1`（dist-tag `latest` 停在旧版），要么用 `@next`，要么装成与宿主 `dsh` 同版本。
+1. `probe {"url":"<视频链接>"}`。多 P 取目标 `parts[].url`。按 `available`、实际标签、格式、码率及警告选档，`id` 用于传参。
+2. `get {"url":"<分P链接>","format_id":"<档位ID>","subs":true,"wait_ms":30000}`。收到 `job_id` 时，用 `jobs {"id":"<job_id>"}` 续查。
+3. 主任务完成后读 `path`。另存的字幕看 `srt`、`srtLang`、`srtCount`，缺失时看 `srtReason` 和 `warnings`。
+   封面与弹幕看 `coverPath`、`danmakuXml`、`danmakuAss`。旧任务未记录的字段可能为 `null`。
+4. 网易云只取歌词时可直接调用 `get {"url":"<歌曲链接>","lyrics_only":true,"lyrics_translate":true}`，完成后从 `lyricsFiles` 取本次保存的歌词。
+5. 浏览歌单或 B 站收藏夹、合集时，先用 `album`。当 `hasMore` 为真时，将 `nextOffset` 原样作为下一次的 `offset`，按需对所选条目调用 `get`。
 
 也可以编成单文件，省掉 bun（3.8.0 起可用：MCP 在**本进程内**起后端，不再 spawn 自己）：
 
 ```bash
-bun build --compile --minify --outfile dist/vdacc-mcp.exe ts/src/mcp.ts
+bun run build:mcp   # 生成 dist/vdacc-mcp.exe；宿主 command 填此文件的完整路径，args 留空
 ```
 
 > 2026-11-23 起**不再维护 SKILL.md**：那种「给 Agent 看的说明文档」会随发版腐化
@@ -320,7 +296,7 @@ VDACC\
 │  ├─ src\            主线：cli / server / auth / skill_cli
 │  │  ├─ core\        契约层：types / platform / config / http / progress / cancel / rate
 │  │  └─ engines\     douyin / netease / qq / kuwo / kugou / bilibili(_api) / generic(yt-dlp)
-│  ├─ tests\          bun test（425 个）
+│  ├─ tests\          bun test
 │  └─ src\mcp.ts      MCP server（stdio，四个工具）
 ├─ web\               Vue 3 界面（默认入口 /）
 ├─ legacy\python\     Python 归档：vdl / skill / tests / tools / dy_* / VDACC.bat（冻结）

@@ -237,7 +237,7 @@
                     <span class="mono">{{ result.engine }}</span>
                   </div>
                   <div class="src" v-if="result.media.source_url">{{ result.media.source_url }}</div>
-                  <div class="analyze-actions">
+                  <div class="probe-actions">
                     <a class="btn ghost sm" v-if="result.media.source_url" :href="result.media.source_url"
                        target="_blank" rel="noreferrer noopener">{{ t('openOnSite') }}</a>
                     <button class="btn ghost sm" :disabled="busy" @click="probe">{{ t('reprobe') }}</button>
@@ -435,9 +435,6 @@
                   <button class="btn ghost sm" v-if="isBiliJob(j)" @click="refetchJobSidecars(j)">
                     {{ t('refetchSidecars') }}
                   </button>
-                  <button class="btn ghost sm" v-if="analyzable(j)" :disabled="analysisBusy" @click="analyzeJob(j)">
-                    {{ analysisBusy ? t('analyzing') : t('analyze') }}
-                  </button>
                   <button class="btn ghost sm" v-if="j.path" @click="revealJob(j)">{{ t('reveal') }}</button>
                   <button class="btn ghost sm" @click="previewJob(j)">▶ {{ t('preview') }}</button>
                   <button class="btn ghost sm" @click="removeJob(j)">{{ t('remove') }}</button>
@@ -619,7 +616,7 @@
           <button class="icon-btn" :aria-label="t('close')" @click="closePreview">✕</button>
         </div>
         <!-- B站 是 DASH 双轨：视频轨在这里，音轨用一个隐藏 <audio> 跟着它同步播 -->
-        <video ref="videoEl" :src="previewUrl" controls autoplay @loadedmetadata="applySeek"
+        <video ref="videoEl" :src="previewUrl" controls autoplay
                @play="syncPreviewAudio" @pause="syncPreviewAudio" @seeked="syncPreviewAudio"
                @timeupdate="syncPreviewAudio" @ratechange="syncPreviewAudio"></video>
         <audio v-if="previewAudioUrl" ref="audioEl" :src="previewAudioUrl" preload="auto"></audio>
@@ -646,116 +643,13 @@
       </div>
     </div>
 
-    <!-- 剪贴板命中：右下角卡片，点「立即分析」才真的解析（绝不自动跳转） -->
+    <!-- 剪贴板命中：右下角卡片，用户确认后再解析链接 -->
     <div v-if="clipHit" class="clip-card" role="status">
       <div class="clip-head">{{ t('clipFound') }}</div>
       <div class="clip-link mono" :title="clipHit.link">{{ clipHit.link }}</div>
       <div class="clip-actions">
-        <button class="btn primary sm" @click="acceptClip">{{ t('clipAnalyze') }}</button>
+        <button class="btn primary sm" @click="acceptClip">{{ t('clipProbe') }}</button>
         <button class="btn ghost sm" @click="dismissClip">{{ t('clipIgnore') }}</button>
-      </div>
-    </div>
-
-    <!-- 镜头分析（A1）：分镜 + 帧 + 台词 + 客观指标；全部来自本地 ffmpeg，不调模型 -->
-    <div v-if="analysis" class="analysis-scrim" @click.self="closeAnalysis">
-      <div class="analysis-box" role="dialog" aria-modal="true" :aria-label="t('analysis')">
-        <div class="phead">
-          <span>{{ t('analysis') }} · {{ analysisName }}</span>
-          <button class="icon-btn" :aria-label="t('close')" @click="closeAnalysis">✕</button>
-        </div>
-        <div class="an-body">
-          <div class="an-metrics">
-            <span>{{ analysis.metrics.width }}×{{ analysis.metrics.height }}</span>
-            <span>{{ analysis.metrics.fps }} fps</span>
-            <span>{{ (analysis.metrics.duration_ms / 1000).toFixed(1) }}s</span>
-            <span>{{ size(analysis.metrics.bytes) }}</span>
-            <span>{{ analysis.metrics.vcodec }} / {{ analysis.metrics.acodec || '—' }}</span>
-            <span>{{ analysis.scenes.length }} {{ t('scenesUnit') }} · {{ analysis.frames.length }} {{ t('framesUnit') }}</span>
-            <span v-if="analysis.audio && analysis.audio.hasTrack">
-              {{ analysis.audio.integratedLufs }} LUFS · 静音 {{ (analysis.audio.silentRatio * 100).toFixed(1) }}%
-            </span>
-          </div>
-          <p class="an-hint">
-            <span>{{ analysis.transcript.source === 'none' ? t('noTranscript')
-              : analysis.transcript.source.toUpperCase() + ' · ' + analysis.transcript.cues }}</span>
-            <span v-if="analysis.frames.length"> · {{ t('seekHint') }}</span>
-          </p>
-          <div class="an-actions" v-if="analysis.frames.length">
-            <!-- 风格卡是纯本地汇总：不花额度，所以不需要二次确认 -->
-            <button class="btn ghost sm" :disabled="analysisBusy" @click="makeStyleCard">
-              {{ t('styleCard') }}
-            </button>
-            <!-- 粗剪清单也是纯本地计算：产出 cutlist.csv / cutlist.edl -->
-            <button class="btn ghost sm" :disabled="analysisBusy" @click="makeCutlist">
-              {{ t('cutlist') }}
-            </button>
-            <span class="an-cost" v-if="analysis.cutlist">
-              {{ t('cutlistDropped') }} {{ (analysis.cutlist.dropped_ms / 1000).toFixed(1) }}s
-              · {{ analysis.cutlist.cuts }} {{ t('cutlistCuts') }}
-              <button class="btn ghost sm" @click="revealPath(analysis.cutlist.files.edl)">
-                {{ t('cutlistReveal') }}
-              </button>
-            </span>
-            <button class="btn ghost sm" v-if="!descConfirm" :disabled="analysisBusy" @click="descConfirm = true">
-              {{ t('describeShots') }}
-            </button>
-            <template v-else>
-              <span class="an-cost">{{ t('describeCost') }} {{ analysis.frames.length }} × ~2.2k tokens</span>
-              <!-- 运镜是**模型字段**（单帧看不出推拉摇移），所以只能跟着描述一起要，
-                   勾上会多抽一张首尾帧对比图，额度略增。 -->
-              <label class="an-check">
-                <input type="checkbox" v-model="descPairFrames" />
-                {{ t('describePair') }}
-              </label>
-              <button class="btn ghost sm" :disabled="analysisBusy" @click="describeShots">{{ t('confirm') }}</button>
-              <button class="btn ghost sm" @click="descConfirm = false">{{ t('cancel') }}</button>
-            </template>
-            <span class="an-cost" v-if="analysis.describe">
-              {{ analysis.describe.shots }} 镜已描述<template v-if="analysis.describe.source === 'file'">（来自文件）</template>
-              <template v-if="analysis.describe.failed"> · {{ analysis.describe.failed }} 镜失败</template>
-              <template v-if="analysis.describe.tokens"> · {{ analysis.describe.tokens }} tokens</template>
-            </span>
-          </div>
-          <!-- A3 风格卡：只展示量得出来的东西，不做「风格命名」 -->
-          <div class="an-card" v-if="analysis.styleCard">
-            <span>{{ analysis.styleCard.pacing.shots }} 镜 · 平均 {{ (analysis.styleCard.pacing.mean_ms / 1000).toFixed(1) }}s
-              · 每分钟 {{ analysis.styleCard.pacing.cuts_per_minute }} 次剪切</span>
-            <span>景别：{{ pairText(analysis.styleCard.shotSizes) }}</span>
-            <span>运镜：{{ pairText(analysis.styleCard.cameras) }}</span>
-            <span v-if="analysis.styleCard.audio.integrated_lufs !== null">响度：{{ analysis.styleCard.audio.integrated_lufs }} LUFS</span>
-            <span>覆盖：{{ analysis.styleCard.coverage.with_visual }}/{{ analysis.styleCard.coverage.scenes }} 镜有描述
-              · {{ analysis.styleCard.coverage.with_camera }} 镜有运镜</span>
-            <span class="mono">文件：{{ analysis.outDir }}\style-card.md</span>
-          </div>
-          <div class="an-frames" v-if="analysis.frames.length">
-            <figure v-for="f in analysis.frames" :key="f.path">
-              <img v-if="f.url" :src="f.url" :alt="t('framesUnit') + ' ' + f.scene" loading="lazy" @click="seekToFrame(f)" />
-              <figcaption>{{ (f.t_ms / 1000).toFixed(1) }}s</figcaption>
-            </figure>
-          </div>
-          <ol class="an-scenes">
-            <li v-for="s in analysis.scenes" :key="s.index">
-              <button class="an-jump" @click="seekToScene(s)">
-                <span class="an-idx">{{ s.index }}</span>
-                <span class="an-span">{{ (s.start_ms / 1000).toFixed(1) }}–{{ (s.end_ms / 1000).toFixed(1) }}s</span>
-              </button>
-              <span class="an-luma" v-if="s.luma !== null">{{ t('lumaLabel') }} {{ s.luma }}</span>
-              <span class="an-luma" v-if="s.db !== undefined">音量 {{ s.db }}</span>
-              <span class="an-text" v-if="s.text">{{ s.text }}</span>
-              <span class="an-visual" v-if="s.visual">
-                <span class="an-v-tag">{{ s.visual.shotSize || '—' }}</span>
-                <span>{{ s.visual.subject }}</span>
-                <span v-if="s.visual.action"> · {{ s.visual.action }}</span>
-                <span v-if="s.visual.setting"> · {{ s.visual.setting }}</span>
-                <span v-if="s.visual.lighting"> · {{ s.visual.lighting }}</span>
-                <span v-if="s.visual.composition"> · {{ s.visual.composition }}</span>
-                <span v-if="s.visual.camera" class="an-v-cam"> · 运镜 {{ s.visual.camera }}</span>
-                <span v-if="s.visual.onScreenText" class="an-v-text">「{{ s.visual.onScreenText }}」</span>
-              </span>
-            </li>
-          </ol>
-          <p class="an-warn" v-if="(analysis.warnings || []).length">{{ analysis.warnings.join('；') }}</p>
-        </div>
       </div>
     </div>
   </div>

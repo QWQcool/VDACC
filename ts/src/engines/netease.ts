@@ -335,7 +335,8 @@ export async function playlistTracks(input: string, deps: PlaylistDeps = {}): Pr
   };
 }
 
-async function probeNeteaseImpl(url: string): Promise<ProbeResult> {
+/** 歌词与音频分别由平台返回。只取歌词时只需曲目信息，不应先要求存在可播放的音轨。 */
+async function songDetail(url: string, cookie: string) {
   // App 分享的 163cn.tv 短链要先跟一次跳转（其它输入原样返回，不发请求）
   const resolved = await expandShortLink(url);
   const sid = extractId(resolved);
@@ -351,14 +352,20 @@ async function probeNeteaseImpl(url: string): Promise<ProbeResult> {
       batch ? `走批量入口：bun ts/src/cli.ts get "<链接>" ${batch.flag} --dry-run` : '',
     );
   }
-  const cookie = cookieHeader();
-  formatUrls().clear();
-  songState().lastSong = null;
-
   const detail = await getJson(`/api/song/detail/?id=${sid}&ids=%5B${sid}%5D`, cookie);
   const song = (detail.songs || [])[0];
   // 详情里没有这首歌 = 查不到；跟「有歌但没权益」是两回事，码不能混用
   if (!song) throw new VdlError('not_found', `查不到这首歌（id=${sid}）`);
+  const title = song.name || `netease_${sid}`;
+  const author = (song.artists || []).map((a: any) => a.name || '').filter(Boolean).join(' / ');
+  return { sid, song, title, author };
+}
+
+async function probeNeteaseImpl(url: string): Promise<ProbeResult> {
+  const cookie = cookieHeader();
+  formatUrls().clear();
+  songState().lastSong = null;
+  const { sid, song, title, author } = await songDetail(url, cookie);
   songState().lastSong = song;
 
   // 两个档位**全部**进 formats：放行的 available=true，没放行的 available=false + reason。
@@ -455,13 +462,11 @@ async function probeNeteaseImpl(url: string): Promise<ProbeResult> {
   if (denied.length) warnings.push(`本次未放行：${denied.join('、')}`);
 
   const album = song.album || {};
-  const artists = (song.artists || []).map((a: any) => a.name || '').filter(Boolean);
   return {
     schema: 2, ok: true, platform: 'netease', engine: 'netease-api',
     media: {
       id: String(sid),
-      title: song.name || `netease_${sid}`,
-      author: artists.join(' / '),
+      title, author,
       duration_ms: Number(song.duration || 0) || null,
       thumbnail: album.picUrl || '',
       source_url: `${API}/song?id=${sid}`,
@@ -557,21 +562,24 @@ export async function writeLyrics(
 
 async function getNeteaseImpl(input: string, formatId: string | null, outDir: string,
                               opts: NeteaseGetOptions = {}) {
-  const probe = await probeNetease(input);
-
   // --lyrics：只取歌词。文件名用「歌手 - 歌名」，不必为了歌词下整首音频
   if (opts.lyricsOnly) {
+    const detail = await songDetail(input, cookieHeader());
     mkdirSync(outDir, { recursive: true });
-    const title = safeName(String(probe.media?.title || '').trim() || '歌词');
-    const author = safeName(String(probe.media?.author || '').trim());
+    const title = safeName(detail.title);
+    const author = safeName(detail.author);
     const base = join(outDir, author ? `${author} - ${title}` : title);
-    const ly = await writeLyrics(base, String(probe.media?.id || ''), opts);
+    const ly = await writeLyrics(base, detail.sid, opts);
     if (!ly.files.length) {
       throw new VdlError('no_lyrics', ly.warnings.join('；') || '没有拿到歌词',
         '这首可能没有时间轴歌词；换一首或稍后重试');
     }
-    return { path: ly.files[0], bytes: statSync(ly.files[0]).size, skipped: false, warnings: ly.warnings };
+    return {
+      path: ly.files[0], bytes: statSync(ly.files[0]).size, skipped: false,
+      lyricsFiles: ly.files, warnings: ly.warnings,
+    };
   }
+  const probe = await probeNetease(input);
   // 显式点名了档位就不能换：静默降级会让用户以为拿到的是无损，实际是 320K
   const wanted = (formatId || '').trim();
   let fmt: Format | undefined;
@@ -611,7 +619,8 @@ async function getNeteaseImpl(input: string, formatId: string | null, outDir: st
     // 音频已存在时**补写缺失的歌词**：老版本只在下音频时顺带写，
     // 用户重跑一次不该因为「音频已在」而永远拿不到 .lrc
     const ly = await writeLyrics(dest, probe.media!.id, opts);
-    return { path: dest, bytes: statSync(dest).size, skipped: true, warnings: ly.warnings };
+    // 只回传本次成功写入的歌词，避免把上一次残留的同名译文算作本次产物。
+    return { path: dest, bytes: statSync(dest).size, skipped: true, lyricsFiles: ly.files, warnings: ly.warnings };
   }
 
   const part = dest + '.part';
@@ -630,9 +639,7 @@ async function getNeteaseImpl(input: string, formatId: string | null, outDir: st
   }
 
   // 歌词单独落 .lrc（ID3 的 USLT 各播放器支持不一）；失败只记 warning
-  const lyricWarnings = (await writeLyrics(dest, probe.media!.id, opts)).warnings;
-
-  const warnings: string[] = [...lyricWarnings];
+  const { files: lyricsFiles, warnings } = await writeLyrics(dest, probe.media!.id, opts);
   // 临时封面必须跟着目标文件走：固定名在并发下载时会互相覆盖
   const rawCover = dest + '.cover.img';
   const smallCover = dest + '.cover.jpg';
@@ -690,7 +697,7 @@ async function getNeteaseImpl(input: string, formatId: string | null, outDir: st
     warnings.push('写入标签失败，已保留音频');
   }
 
-  return { path: dest, bytes: statSync(dest).size, skipped: false, warnings };
+  return { path: dest, bytes: statSync(dest).size, skipped: false, lyricsFiles, warnings };
   } finally {
     releaseDest(dest);
   }

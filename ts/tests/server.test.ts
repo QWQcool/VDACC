@@ -3,8 +3,6 @@ import { mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, rmdirSync, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { FFMPEG_PATH, HAS_FFMPEG } from './env';
-
 const PORT = 18000 + Math.floor(Math.random() * 2000);
 const TOKEN = 'test-token';
 const TMP = mkdtempSync(join(tmpdir(), 'vdl-ts-test-'));
@@ -40,7 +38,10 @@ beforeAll(async () => {
     '-o', join(TMP, 'out'),
   ], {
     cwd: join(import.meta.dir, '..'),
-    env: { ...process.env, LOCALAPPDATA: join(TMP, 'user'), VDL_STORE: join(TMP, 'jobs.json'), VDL_ALLOW_ORIGIN: '' },
+    env: {
+      ...process.env, LOCALAPPDATA: join(TMP, 'user'), VDL_AUTH_DIR: join(TMP, 'auth'),
+      VDL_STORE: join(TMP, 'jobs.json'), VDL_ALLOW_ORIGIN: '',
+    },
     stdout: 'ignore', stderr: 'ignore',
   });
   await waitUp();
@@ -187,6 +188,49 @@ describe('队列持久化与事件重连', () => {
     } finally { rmdirSync(file); renameSync(file + '.backup', file); }
   });
 
+  test('单条及批量重试保留原选项；同批有互斥任务时整批拒绝', async () => {
+    // 用不支持的链接稳定地产生失败任务，不依赖外站、账号或下载速度。
+    const submit = (body: unknown) => authed('/api/jobs', { method: 'POST', body: JSON.stringify(body) });
+    const retryAll = () => authed('/api/jobs/retry-failed', { method: 'POST' });
+    const list = async () => (await (await authed('/api/jobs')).json() as any).jobs;
+    const waitFailed = async (id: string) => {
+      for (let i = 0; i < 100; i++) {
+        const { job } = await (await authed('/api/jobs/' + id)).json() as any;
+        if (job.status === 'failed') return;
+        await Bun.sleep(10);
+      }
+      throw new Error('测试任务未如期失败');
+    };
+    const request = {
+      url: 'https://example.invalid/retry', formatId: 'test', name: '歌词',
+      lyricsOnly: true, lyricsTranslate: true, cover: true, subs: true, danmaku: true,
+    };
+    const original = (await (await submit(request)).json() as any).job;
+    await waitFailed(original.id);
+    const single = await authed('/api/jobs/' + original.id + '/retry', { method: 'POST' });
+    expect(single.status).toBe(202);
+    const next = (await single.json() as any).job;
+    expect(next.id).not.toBe(original.id);
+    expect(next).toMatchObject(request);
+    await waitFailed(next.id);
+
+    const batch = await retryAll();
+    expect(batch.status).toBe(200);
+    expect((await batch.json() as any).created).toBe(1);
+    const retried = (await list()).at(-1);
+    expect(retried).toMatchObject(request);
+    await waitFailed(retried.id);
+
+    const other = (await (await submit({ ...request, lyricsOnly: false })).json() as any).job;
+    await waitFailed(other.id);
+    const before = await list();
+    const conflict = await retryAll();
+    expect(conflict.status).toBe(409);
+    expect((await conflict.json() as any).error.code).toBe('job_conflict');
+    expect(await list()).toEqual(before);
+    expect(JSON.parse(readFileSync(join(TMP, 'jobs.json'), 'utf8')).jobs).toEqual(before);
+  });
+
   test('无效批量请求不创建任务；失败任务写盘且 SSE 新连接得到终态', async () => {
     const invalid = await authed('/api/jobs', { method: 'POST', body: JSON.stringify({
       url: 'https://example.invalid/unsupported', formatIds: Array.from({ length: 21 }, (_, i) => String(i)),
@@ -277,85 +321,5 @@ describe('队列持久化与事件重连', () => {
     expect(list.length).toBe(0);
     const stored = JSON.parse(readFileSync(join(TMP, 'jobs.json'), 'utf8')).jobs;
     expect(stored.length).toBe(0);
-  });
-});
-
-describe('A1 分析接口', () => {
-  test.skipIf(!HAS_FFMPEG)('成品能出分镜与帧，帧图片能直接显示', async () => {
-    const clip = join(TMP, 'out', 'clip.mp4');
-    const made = Bun.spawn([
-      FFMPEG_PATH as string, '-hide_banner', '-loglevel', 'error', '-y',
-      '-f', 'lavfi', '-i', 'testsrc=duration=2:size=160x120:rate=10',
-      '-pix_fmt', 'yuv420p', clip,
-    ], { stdout: 'ignore', stderr: 'ignore', windowsHide: true });
-    expect(await made.exited).toBe(0);
-
-    const res = await authed('/api/analyze', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: clip, maxFrames: 5 }),
-    });
-    expect(res.status).toBe(200);
-    const data = await res.json() as any;
-    expect(data.ok).toBe(true);
-    expect(data.metrics.width).toBe(160);
-    expect(data.scenes.length).toBeGreaterThan(0);
-    expect(data.frames.length).toBeGreaterThan(0);
-    expect(data.frames.length).toBeLessThanOrEqual(5);
-
-    // 产物必须落在配置的输出目录内，否则 /api/preview 的 jail 会拒掉（图全裂）
-    expect(data.frames[0].path.startsWith(join(TMP, 'out'))).toBe(true);
-
-    // 界面就是用这个地址显示帧的，必须真的能取到字节
-    const img = await fetch(`${BASE}/api/preview?token=${TOKEN}&path=${encodeURIComponent(data.frames[0].path)}`);
-    expect(img.status).toBe(200);
-    expect(String(img.headers.get('content-type'))).toStartWith('image/');
-    expect((await img.arrayBuffer()).byteLength).toBeGreaterThan(0);
-  });
-
-  test.skipIf(!HAS_FFMPEG)('传 cutlist:true 时回粗剪汇总并落盘两份清单', async () => {
-    const clip = join(TMP, 'out', 'cut-clip.mp4');
-    const made = Bun.spawn([
-      FFMPEG_PATH as string, '-hide_banner', '-loglevel', 'error', '-y',
-      '-f', 'lavfi', '-i', 'testsrc=duration=2:size=160x120:rate=10',
-      '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2',
-      '-shortest', '-pix_fmt', 'yuv420p', clip,
-    ], { stdout: 'ignore', stderr: 'ignore', windowsHide: true });
-    expect(await made.exited).toBe(0);
-
-    const res = await authed('/api/analyze', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: clip, maxFrames: 2, cutlist: true }),
-    });
-    expect(res.status).toBe(200);
-    const data = await res.json() as any;
-    expect(data.ok).toBe(true);
-    expect(data.cutlist.files.csv).toContain('cutlist.csv');
-    expect(data.cutlist.files.edl).toContain('cutlist.edl');
-    // 没给 cutlist 时不该凭空出现这个键
-    expect(data.styleCard).toBeUndefined();
-  });
-
-  test('越界路径 400，非视频文件如实报错', async () => {
-    const outside = join(TMP, 'out-neighbor', 'outside.txt');
-    const bad = await authed('/api/analyze', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: outside }),
-    });
-    expect(bad.status).toBe(400);
-
-    if (!HAS_FFMPEG) return;
-    const notVideo = await authed('/api/analyze', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: join(TMP, 'out', 'inside.txt') }),
-    });
-    const data = await notVideo.json() as any;
-    expect(data.ok).toBe(false);
-    // 文本文件不是「没有视频轨」，是 ffprobe 根本读不了——如实这么报，不伪装成坏输入
-    expect(String(data.error.code)).toBe('ffprobe_failed');
-    expect(String(data.error.message)).toContain('ffprobe');
   });
 });

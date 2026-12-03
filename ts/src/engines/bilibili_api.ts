@@ -1,12 +1,12 @@
 import { operationState, scopedOperation } from '../core/operation';
 import { saveCover } from '../core/sidecar';
-import type { DownloadOptions } from '../core/types';
+import type { BiliSidecarStatus, DownloadOptions } from '../core/types';
 import { releaseDest, reserveDest } from '../core/dest';
 import { runFfmpeg } from '../core/ffmpeg';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
 
 import { throwIfCancelled } from '../core/cancel';
 import { VdlError } from '../core/errors';
@@ -779,35 +779,35 @@ async function signedQuery(params: Record<string, string | number>): Promise<str
   return `${query}&w_rid=${wRid}`;
 }
 
-/**
- * 拉字幕列表（含 AI 字幕）。失败返回空数组——
- * 字幕是附属产物，不能因为它把已经下好的视频判成失败。
- */
-async function fetchSubtitleList(): Promise<SubEntry[]> {
+/** Agent 需要区分平台明确返回空列表和请求失败，才能决定是否值得重试。 */
+async function fetchSubtitleList(): Promise<{ list: SubEntry[]; reason?: string }> {
   const subCtx = subtitleState().value;
-  if (!subCtx) return [];
+  if (!subCtx) return { list: [], reason: '缺少稿件或分集信息，无法查询字幕' };
   const params: Record<string, string | number> = subCtx.aid
     ? { aid: subCtx.aid, cid: subCtx.cid || 0 }
     : { ep_id: subCtx.epId || '' };
-  // 空列表有两种可能：真的没有字幕，或风控抖动。抖一次就重试一次，别把「暂时没拿到」当成「没有字幕」
+  let reason = '本次没有取得可下载的字幕轨';
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const query = await signedQuery(params);
       const data = await apiJson(`/x/player/wbi/v2?${query}`, 'https://www.bilibili.com/');
-      const list = (data?.subtitle?.subtitles || [])
+      const tracks = data?.subtitle?.subtitles;
+      const list = (Array.isArray(tracks) ? tracks : [])
         .map((s: any) => ({
           lan: String(s.lan || ''),
           name: String(s.lan_doc || s.lan || ''),
           url: String(s.subtitle_url || ''),
         }))
         .filter((s: SubEntry) => s.url);
-      if (list.length) return list;
+      if (list.length) return { list };
+      if (!Array.isArray(tracks)) reason = '平台未返回字幕列表，无法确认是否有字幕';
+      else reason = tracks.length ? '字幕轨缺少可下载地址' : '平台返回的字幕列表为空';
     } catch {
-      // 重试
+      reason = '字幕列表请求失败，稍后可重取';
     }
     if (attempt === 0) await new Promise((r) => setTimeout(r, 400));
   }
-  return [];
+  return { list: [], reason };
 }
 
 /**
@@ -865,10 +865,9 @@ export function toSrt(body: Array<{ from: number; to: number; content: string }>
 async function saveSubtitle(videoPath: string): Promise<{
   srt: string | null; count: number; lang?: string; reason?: string;
 }> {
-  const list = await fetchSubtitleList();
-  if (!list.length) return { srt: null, count: 0, reason: '平台没有给出任何字幕轨' };
+  const { list, reason } = await fetchSubtitleList();
   const pick = pickSubtitle(list);
-  if (!pick) return { srt: null, count: 0 };
+  if (!pick) return { srt: null, count: 0, reason };
   const url = pick.url.startsWith('//') ? `https:${pick.url}` : pick.url;
   try {
     const res = await fetch(url, { headers: { 'User-Agent': UA, Referer: 'https://www.bilibili.com/' } });
@@ -885,7 +884,10 @@ async function saveSubtitle(videoPath: string): Promise<{
     }
     const text = toSrt(lines);
     if (!text.trim()) return { srt: null, count: 0, lang: pick.lan, reason: '字幕正文是空的' };
-    const target = videoPath.replace(/\.(mp4|mkv|flv|webm|mov|m4v|ts)$/i, '.srt');
+    // 重取附属也可从仅音频任务进入。按实际扩展名取文件干，保证写入目标始终与主文件不同。
+    const ext = extname(videoPath);
+    const stem = ext && ext.toLowerCase() !== '.srt' ? videoPath.slice(0, -ext.length) : videoPath;
+    const target = `${stem}.srt`;
     writeFileSync(target, text, 'utf8');
     // count 是字幕行数（跟弹幕条数同量纲），不是字幕轨数
     return { srt: target, count: lines.length, lang: pick.lan };
@@ -902,14 +904,33 @@ export async function refetchSidecars(
   input: string, videoPath: string, opts: { subs?: boolean; danmaku?: boolean } = {},
 ) {
   await probeBilibiliApi(input);
-  const sub = opts.subs === false ? { srt: null, count: 0 } : await saveSubtitle(videoPath);
-  const dm = opts.danmaku ? await saveDanmaku(videoPath) : null;
+  return saveSidecars(videoPath, opts.subs !== false, !!opts.danmaku);
+}
+
+/** 首次下载和补取共用相同的结果，失败也要覆盖旧路径和计数。 */
+async function saveSidecars(mediaPath: string, subs: boolean, danmaku: boolean) {
+  const sub = subs ? await saveSubtitle(mediaPath) : { srt: null, count: 0 };
+  const dm = danmaku ? await saveDanmaku(mediaPath) : null;
   return {
     srt: sub.srt, srtCount: sub.count, srtLang: sub.lang || null, srtReason: sub.reason || null,
     danmaku: dm?.xml || null, danmakuCount: dm?.count || 0,
     danmakuAss: dm?.ass || null, danmakuRendered: dm?.rendered || 0, danmakuSkipped: dm?.skipped || 0,
     danmakuSupported: dm ? dm.supported : null,
   };
+}
+
+/** 补取时可按旧状态精确替换字幕和弹幕提示，保留封面、音轨等独立警告。 */
+export function sidecarWarnings(result: BiliSidecarStatus): string[] {
+  const warnings: string[] = [];
+  if (result.srtReason) warnings.push(`没有可用字幕：${result.srtReason}（主文件已保留）`);
+  if (result.srt && /^ai-/i.test(result.srtLang || '')) {
+    warnings.push(`字幕来自平台 AI 自动生成（${result.srtLang}），可能与音频不完全一致`);
+  }
+  if (result.danmakuSupported != null && !result.danmakuCount) {
+    warnings.push(result.danmakuSupported
+      ? '没有可用弹幕或弹幕获取失败，主文件已保留' : '番剧弹幕暂不支持，主文件已保留');
+  }
+  return warnings;
 }
 
 /**
@@ -986,18 +1007,10 @@ async function getBilibiliApiImpl(
   }
   const completed = async (skipped: boolean) => {
     // 视频已存在也要让 --subs / --danmaku 生效：附属产物不能因为跳过视频就一起跳过
-    const sub = opts.subs ? await saveSubtitle(dest) : { srt: null, count: 0 };
-    const dm = opts.danmaku ? await saveDanmaku(dest) : null;
+    const sidecars = await saveSidecars(dest, !!opts.subs, !!opts.danmaku);
     const cover = opts.cover ? await saveCover(dest, probe.media!.thumbnail, probe.media!.source_url)
       : { cover: null, warnings: [] };
-    const warnings = [...cover.warnings];
-    // 字幕失败要说清原因：是「平台没有」还是「平台给的是别人的字幕，已丢弃」
-    if (opts.subs && !sub.srt) warnings.push(`没有可用字幕：${sub.reason || '未知原因'}（主文件已保留）`);
-    if (sub.srt && /^ai-/i.test(sub.lang || '')) {
-      warnings.push(`字幕来自平台 AI 自动生成（${sub.lang}），可能与音频不完全一致`);
-    }
-    if (opts.danmaku && !dm?.xml) warnings.push(dm?.supported
-      ? '没有可用弹幕或弹幕获取失败，主文件已保留' : '番剧弹幕暂不支持，主文件已保留');
+    const warnings = [...cover.warnings, ...sidecarWarnings(sidecars)];
     // 音轨不是 AAC 时体积与播放器要求都变了，必须在结果里说清楚，不能悄悄给个 mkv
     if (fmt.acodec === 'flac') {
       warnings.push('已合入 Hi-Res FLAC 无损音轨；容器为 mkv（Windows 自带播放器可能不放），建议用 VLC / PotPlayer');
@@ -1006,11 +1019,7 @@ async function getBilibiliApiImpl(
     }
     return {
       path: dest, bytes: statSync(dest).size, skipped, cover: cover.cover, warnings,
-      srt: sub.srt, srtCount: sub.count, srtLang: sub.lang || null, srtReason: sub.reason || null,
-      danmaku: dm?.xml || null, danmakuCount: dm?.count || 0,
-      danmakuAss: dm?.ass || null, danmakuRendered: dm?.rendered || 0,
-      danmakuSkipped: dm?.skipped || 0,
-      danmakuSupported: dm ? dm.supported : null,
+      ...sidecars,
     };
   };
   if (existsSync(dest)) return completed(true);

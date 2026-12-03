@@ -51,7 +51,5 @@ token 每次重启 VDACC 都会变，换过就更新这个文件。也可以临�
 
 ## 已知未做
 
-- **没有镜头分析工具**：`POST /api/analyze` 已存在，但一次分析要跑 ffmpeg（2 分钟片子约 14 秒）
-  且默认写入输出目录，是否适合作为 Agent 工具还没定，先不暴露。
 - **没有 web-ui 贡献**：thin page（`../MediaDownloader.vue`）仍是参考实现，未打包。
 - 兼容性按 Manifest V2 写，`packageId` 固定 `vdacc.media-acquire`；升级时要重新审核（infOS 的规则）。
