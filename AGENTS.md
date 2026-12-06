@@ -5,7 +5,7 @@
 定位是「桌面可编程下载内核 + 可选 Web GUI + MCP（给 Agent 用）」。
 > 2026-11-23 起**没有 Skill 了**：SKILL.md 那种「给 Agent 看的说明」会随发版腐化
 > （删之前它把 QQ / 酷我 / 酷狗 都写成不支持），Agent 入口统一走 `ts/src/mcp.ts`（stdio MCP，
-> 八个工具 search / probe / get / album / jobs / batch / read / presets），支持 stdio MCP 的宿主共用同一入口。
+> 九个工具 search / probe / get / album / jobs / batch / read / presets / library），支持 stdio MCP 的宿主共用同一入口。
 动手前先读 `Plan.md`（近期开工计划）。本文只写**不能违反的红线**和**已验证的事实**。
 
 > **2026-12-03 决策**：移除内置内容分析，下载器负责解析、保存媒体、结构化元数据与平台附属文件，内容解读交给外部 Agent。

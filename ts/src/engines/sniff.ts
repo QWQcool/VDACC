@@ -17,6 +17,7 @@ import { httpHint } from '../core/hints';
 import { UA, request } from '../core/http';
 import { releaseDest, reserveDest } from '../core/dest';
 import { safeName } from '../core/naming';
+import { buildMediaMetadata, mediaItemMeta, saveMetadataArtifact } from '../core/metadata';
 import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import { report } from '../core/progress';
 import { mediaSource, format, type Format, type ProbeResult } from '../core/types';
@@ -256,7 +257,7 @@ async function hlsDownload(url: string, dest: string, durationMs: number): Promi
 
 async function getSniffImpl(
   input: string, formatId: string | null, outDir: string,
-  opts: { dirTemplate?: string; fileTemplate?: string } = {},
+  opts: { dirTemplate?: string; fileTemplate?: string; metadata?: boolean; force?: boolean } = {},
 ) {
   const probe = await probeSniff(input);
   const fmt = probe.formats.find((f) => f.id === formatId) ||
@@ -272,9 +273,24 @@ async function getSniffImpl(
     opts.fileTemplate, vars, `${safeName(probe.media!.id, 40)}_${safeName(fmt.label, 16, fmt.id)}`,
   );
   const dest = reserveDest(targetDir, `${stem}.${ext}`);
+  const saveMeta = () => (opts.metadata ? saveMetadataArtifact(
+    dest.replace(/\.\w+$/, ''),
+    buildMediaMetadata({
+      platform: 'sniff', sourceId: probe.media!.id, url: probe.media!.source_url,
+      title: probe.media!.title, author: probe.media!.author,
+      durationMs: probe.media!.duration_ms, actualFormat: fmt,
+    }) as unknown as Record<string, unknown>,
+    { archive: { outDir, platform: 'sniff', sourceId: probe.media!.id, force: opts.force } },
+  ).path : null);
+  const itemMeta = mediaItemMeta(probe.media);
   try {
   if (existsSync(dest)) {
-    return { source, path: dest, bytes: statSync(dest).size, skipped: true, warnings: [] };
+    const metadataFile = saveMeta();
+    return {
+      source, path: dest, bytes: statSync(dest).size, skipped: true, warnings: [],
+      ...(metadataFile ? { metadataFile } : {}),
+      itemMeta,
+    };
   }
 
   if (cached.hls) {
@@ -287,7 +303,12 @@ async function getSniffImpl(
       throw new VdlError('bad_payload', 'HLS 合成产物过小，可能没有真实分片');
     }
     renameSync(tmp, dest);
-    return { source, path: dest, bytes: statSync(dest).size, skipped: false, warnings: [] };
+    const metadataFile = saveMeta();
+    return {
+      source, path: dest, bytes: statSync(dest).size, skipped: false, warnings: [],
+      ...(metadataFile ? { metadataFile } : {}),
+      itemMeta,
+    };
   }
 
   const part = dest + '.part';
@@ -297,7 +318,12 @@ async function getSniffImpl(
     throw new VdlError('bad_payload', '文件过小，可能不是完整媒体');
   }
   renameSync(part, dest);
-  return { source, path: dest, bytes: statSync(dest).size, skipped: false, warnings: [] };
+  const metadataFile = saveMeta();
+  return {
+    source, path: dest, bytes: statSync(dest).size, skipped: false, warnings: [],
+    ...(metadataFile ? { metadataFile } : {}),
+    itemMeta,
+  };
   } finally {
     releaseDest(dest);
   }

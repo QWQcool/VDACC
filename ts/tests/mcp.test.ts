@@ -31,7 +31,7 @@ describe('MCP 协议帧', () => {
   test('tools/list 给出工具清单与必填入参', () => {
     return handleRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { call: okCall({}) }).then((res) => {
       const names = res.result.tools.map((t: any) => t.name);
-      expect(names).toEqual(['search', 'probe', 'get', 'album', 'jobs', 'batch', 'read', 'presets']);
+      expect(names).toEqual(['search', 'probe', 'get', 'album', 'jobs', 'batch', 'read', 'presets', 'library']);
       for (const tool of res.result.tools) {
         expect(tool.description.length).toBeGreaterThan(10);
         expect(tool.inputSchema.type).toBe('object');

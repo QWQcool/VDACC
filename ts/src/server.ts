@@ -49,6 +49,7 @@ import { componentPath, genericInstalled, getGeneric, probeGeneric } from './eng
 import { MUSIC_SITES, shopImageFields, type Batch, type BatchRetryMode, type DownloadOptions, type Job, type ProbeResult } from './core/types';
 import { buildArtifacts, refreshArtifacts } from './core/artifacts';
 import { listArchivedArtifacts, recordArtifacts } from './core/archive';
+import { reindexLibrary, searchLibrary } from './core/library';
 import { createBatchManager, sliceBatch, summarizeBatch } from './core/batches';
 import { normalizeBatchOptions, normalizeBatchWindow, resolveBatchSource } from './core/batch_plan';
 import { AmbiguousArtifactError, readRegisteredTextArtifact, selectReadableArtifact } from './core/text_read';
@@ -194,13 +195,16 @@ async function downloadUrl(url: string, formatId: string,
     throw new VdlError('bad_input', '选图只支持图集或商城商品');
   }
   url = resolved.target;
-  const tplOpts = { dirTemplate: opts.dirTemplate, fileTemplate: opts.fileTemplate };
+  const tplOpts = {
+    dirTemplate: opts.dirTemplate, fileTemplate: opts.fileTemplate,
+    metadata: opts.metadata, force: opts.force,
+  };
   switch (resolved.platform) {
     case 'douyin': return getDouyin(url, formatId, OUT, opts);
     case 'douyin-shop': return getShop(url, formatId, OUT, opts);
     case 'xiaohongshu': return getXiaohongshu(url, formatId, OUT, opts);
     case 'netease': return getNetease(url, formatId, OUT, {
-      lyricsOnly: opts.lyricsOnly, translateLyrics: opts.lyricsTranslate, force: opts.force, ...tplOpts,
+      lyricsOnly: opts.lyricsOnly, translateLyrics: opts.lyricsTranslate, ...tplOpts,
     });
     case 'qq': return getQQ(url, formatId, OUT, tplOpts);
     case 'kuwo': return getKuwo(url, formatId, OUT, tplOpts);
@@ -239,6 +243,7 @@ function createJob(opts: JobRequest): Job {
     // 歌词开关：false 不落字段，任务 JSON 里不出现无意义的 `lyricsOnly:false`
     ...(opts.lyricsOnly ? { lyricsOnly: true } : {}),
     ...(opts.lyricsTranslate ? { lyricsTranslate: true } : {}),
+    ...(opts.metadata ? { metadata: true } : {}),
     ...(opts.force ? { force: true } : {}),
     ...(opts.preset ? { preset: opts.preset } : {}),
     ...(opts.dirTemplate ? { dirTemplate: opts.dirTemplate } : {}),
@@ -405,7 +410,7 @@ async function runJob(job: Job): Promise<void> {
       const out = await runOperation(() => downloadUrl(job.url, job.formatId, {
         cover: job.cover, subs: job.subs, danmaku: job.danmaku,
         subLang: job.subLang, subLangs: job.subLangs, subFormats: job.subFormats, chapters: job.chapters,
-        lyricsOnly: job.lyricsOnly, lyricsTranslate: job.lyricsTranslate, force: job.force,
+        lyricsOnly: job.lyricsOnly, lyricsTranslate: job.lyricsTranslate, metadata: job.metadata, force: job.force,
         preset: job.preset, dirTemplate: job.dirTemplate, fileTemplate: job.fileTemplate,
         imageIndices: job.imageIndices, detailIndices: job.detailIndices, imageKeys: job.imageKeys,
       }), {
@@ -437,6 +442,7 @@ async function runJob(job: Job): Promise<void> {
       recordArtifacts(job.artifacts!, OUT, {
         subtitles: job.subtitles,
         chaptersEmbedded: job.chapterStatus === 'embedded',
+        item: (out as any).itemMeta,
       });
     } catch (err) {
       if (err instanceof DownloadCancelled) {
@@ -1086,6 +1092,7 @@ export function startServer(opts: ServeOptions = {}) {
         ...(body.danmaku === true ? { danmaku: true } : body.danmaku === false ? { danmaku: false } : {}),
         ...(body.lyricsOnly === true ? { lyricsOnly: true } : body.lyricsOnly === false ? { lyricsOnly: false } : {}),
         ...(body.lyricsTranslate === true ? { lyricsTranslate: true } : body.lyricsTranslate === false ? { lyricsTranslate: false } : {}),
+        ...(body.metadata === true ? { metadata: true } : body.metadata === false ? { metadata: false } : {}),
         ...(body.force === true ? { force: true } : {}),
         ...(typeof body.preset === 'string' && body.preset.trim() ? { preset: body.preset.trim() } : {}),
         ...(body.dirTemplate !== undefined ? { dirTemplate: body.dirTemplate } : {}),
@@ -1365,6 +1372,30 @@ export function startServer(opts: ServeOptions = {}) {
         }
         throw err;
       }
+    }
+
+    if (path === '/api/library' && (req.method === 'GET' || req.method === 'POST')) {
+      const raw = req.method === 'POST'
+        ? ((await req.json().catch(() => null)) || {})
+        : Object.fromEntries(url.searchParams.entries());
+      const res = searchLibrary({
+        q: raw.q !== undefined ? String(raw.q) : undefined,
+        platform: raw.platform !== undefined ? String(raw.platform) : undefined,
+        author: raw.author !== undefined ? String(raw.author) : undefined,
+        kind: raw.kind !== undefined ? String(raw.kind) : undefined,
+        since: raw.since !== undefined ? raw.since : undefined,
+        until: raw.until !== undefined ? raw.until : undefined,
+        limit: raw.limit !== undefined && raw.limit !== '' ? Number(raw.limit) : undefined,
+        offset: raw.offset !== undefined && raw.offset !== '' ? Number(raw.offset) : undefined,
+        reindex: raw.reindex === true || raw.reindex === 'true' || raw.reindex === '1',
+        // 安全边界：HTTP / MCP 检索严格限定在当前服务授权的 OUT 目录内
+        outDir: OUT,
+      });
+      return json(res);
+    }
+
+    if (path === '/api/library/reindex' && req.method === 'POST') {
+      return json({ ok: true, ...reindexLibrary(OUT) });
     }
 
     const fileMatch = /^\/api\/files\/([0-9a-f]+)$/.exec(path);

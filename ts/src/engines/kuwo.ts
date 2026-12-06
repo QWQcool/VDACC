@@ -15,6 +15,7 @@ import { VdlError } from '../core/errors';
 import { httpHint } from '../core/hints';
 import { UA, request } from '../core/http';
 import { safeName } from '../core/naming';
+import { buildMediaMetadata, saveMetadataArtifact } from '../core/metadata';
 import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import { readId3v2 } from '../core/tags';
 import { mediaSource, type LyricOutputs, audioFormat, format, type Format, type Media, type ProbeResult } from '../core/types';
@@ -334,7 +335,7 @@ async function probeKuwoImpl(input: string): Promise<ProbeResult> {
 
 async function getKuwoImpl(
   input: string, formatId: string | null, outDir: string,
-  opts: { dirTemplate?: string; fileTemplate?: string } = {},
+  opts: { dirTemplate?: string; fileTemplate?: string; metadata?: boolean; force?: boolean } = {},
 ) {
   const probe = await probeKuwo(input);
   // 显式点名了档位就不能换：静默换档会让用户以为拿到的是自己选的那个
@@ -368,13 +369,26 @@ async function getKuwoImpl(
   );
   let dest = reserveDest(targetDir, `${stem}.${cached.ext}`);
   const warnings: string[] = [];
+  const saveMeta = (targetPath: string) => (opts.metadata ? saveMetadataArtifact(
+    targetPath.replace(/\.\w+$/, ''),
+    buildMediaMetadata({
+      platform: 'kuwo', sourceId: probe.media!.id, url: probe.media!.source_url,
+      title: info.title || probe.media!.title, author: info.artist || probe.media!.author,
+      album: info.album || null, durationMs: probe.media!.duration_ms,
+      thumbnail: info.cover || probe.media!.thumbnail, actualFormat: audioFormat(fmt),
+    }) as unknown as Record<string, unknown>,
+    { archive: { outDir, platform: 'kuwo', sourceId: probe.media!.id, force: opts.force } },
+  ).path : null);
   try {
   if (existsSync(dest)) {
     await verifyFlacFile(dest, fmt.ext);
+    const metadataFile = saveMeta(dest);
     return {
       source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size,
       skipped: true, actualFormat: audioFormat(fmt), warnings: [], lyricsFiles: [],
       lyrics: { reason: '已复用音频，本次未取歌词' },
+      ...(metadataFile ? { metadataFile } : {}),
+      itemMeta: { title: info.title || probe.media!.title, author: info.artist || probe.media!.author, sourceUrl: probe.media!.source_url },
     };
   }
 
@@ -438,10 +452,13 @@ async function getKuwoImpl(
     dest, title: info.title, artist: info.artist, album: info.album,
     coverUrl: info.cover, referer: REFERER,
   }));
+  const metadataFile = saveMeta(dest);
   return {
     source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size,
     skipped: false, actualFormat: audioFormat(fmt), warnings, lyrics,
     lyricsFiles: lyrics.original ? [lyrics.original] : [],
+    ...(metadataFile ? { metadataFile } : {}),
+    itemMeta: { title: info.title || probe.media!.title, author: info.artist || probe.media!.author, sourceUrl: probe.media!.source_url },
   };
   } finally {
     releaseDest(dest);

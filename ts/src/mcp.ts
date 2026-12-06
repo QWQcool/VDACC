@@ -95,6 +95,7 @@ export const TOOLS: ToolDef[] = [
         cover: { type: 'boolean', description: '抖音/B站：同时下载封面' },
         lyrics_only: { type: 'boolean', description: '网易云：直接取歌词，无需先探测音频档位；完成后读 lyricsFiles' },
         lyrics_translate: { type: 'boolean', description: '网易云：有翻译时同时保存翻译歌词' },
+        metadata: { type: 'boolean', description: '同时落盘统一标准 metadata.json（简介/分P/章节/标签/发布时间），可供 read 读取并索引进 library' },
         image_indices: { type: 'array', minItems: 1, items: { type: 'integer', minimum: 1 },
           description: '图集或商城主图序号，从 1 开始。选图只取所选项；商城同时取视频可指定 format_id=shop-video，抖音图文同时取配乐可指定 format_id=audio' },
         detail_indices: { type: 'array', minItems: 1, items: { type: 'integer', minimum: 1 }, description: '商城详情图序号，从 1 开始' },
@@ -169,6 +170,7 @@ export const TOOLS: ToolDef[] = [
         cover: { type: 'boolean' },
         lyrics_only: { type: 'boolean' },
         lyrics_translate: { type: 'boolean' },
+        metadata: { type: 'boolean', description: '同时落盘统一标准 metadata.json' },
         preset: { type: 'string', description: '下载预设 ID（内置或自定义）' },
         dir_template: { type: 'string', description: '可选子目录命名模板，如 {platform}/{author}' },
         file_template: { type: 'string', description: '可选文件名模板（不含扩展名与斜杠）' },
@@ -226,8 +228,31 @@ export const TOOLS: ToolDef[] = [
         danmaku: { type: 'boolean' },
         lyrics_only: { type: 'boolean' },
         lyrics_translate: { type: 'boolean' },
+        metadata: { type: 'boolean' },
         dir_template: { type: 'string', description: '相对子目录模板，如 {platform}/{author}' },
         file_template: { type: 'string', description: '文件名模板（不含扩展名与斜杠）' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'library',
+    description:
+      '本地持久素材库全文检索（基于 ts-archive.sqlite + SQLite FTS5，纯本地零模型）。'
+      + '支持按中文/英文关键词、平台、作者、产物类型与时间窗口检索已落盘的字幕、歌词、笔记正文、元数据与媒体，'
+      + '每条命中返回摘要 snippet 与可直接传给 read 工具的 readRef。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        q: { type: 'string', description: '全文搜索关键词（空格分隔多词同时命中，省略则按时间列出近期素材）' },
+        platform: { type: 'string', description: '按平台过滤，如 bilibili、douyin、xiaohongshu、netease' },
+        author: { type: 'string', description: '按作者名子串过滤' },
+        kind: { type: 'string', description: '按产物类型过滤，如 subtitle、note、metadata、lyrics、video、audio' },
+        since: { type: 'string', description: '起始时间（ISO 日期如 2026-12-01 或时间戳）' },
+        until: { type: 'string', description: '截止时间（ISO 日期如 2026-12-31 或时间戳）' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: '返回条数（默认 20，上限 100）' },
+        offset: { type: 'integer', minimum: 0, description: '分页偏移（默认 0）' },
+        reindex: { type: 'boolean', description: 'true 时先扫描授权输出目录重建 FTS5 索引再检索' },
       },
       additionalProperties: false,
     },
@@ -504,6 +529,7 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
         ...(args?.cover !== undefined ? { cover: args.cover === true } : {}),
         ...(args?.lyrics_only !== undefined ? { lyricsOnly: args.lyrics_only === true } : {}),
         ...(args?.lyrics_translate !== undefined ? { lyricsTranslate: args.lyrics_translate === true } : {}),
+        ...(args?.metadata !== undefined ? { metadata: args.metadata === true } : {}),
         ...(typeof args?.preset === 'string' && args.preset.trim() ? { preset: args.preset.trim() } : {}),
         ...(args?.dir_template !== undefined ? { dirTemplate: args.dir_template } : {}),
         ...(args?.file_template !== undefined ? { fileTemplate: args.file_template } : {}),
@@ -632,6 +658,7 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
           ...(args?.cover !== undefined ? { cover: args.cover === true } : {}),
           ...(args?.lyrics_only !== undefined ? { lyricsOnly: args.lyrics_only === true } : {}),
           ...(args?.lyrics_translate !== undefined ? { lyricsTranslate: args.lyrics_translate === true } : {}),
+          ...(args?.metadata !== undefined ? { metadata: args.metadata === true } : {}),
           ...(typeof args?.preset === 'string' && args.preset.trim() ? { preset: args.preset.trim() } : {}),
           ...(args?.dir_template !== undefined ? { dirTemplate: args.dir_template } : {}),
           ...(args?.file_template !== undefined ? { fileTemplate: args.file_template } : {}),
@@ -787,6 +814,7 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
           danmaku: args?.danmaku === true,
           lyricsOnly: args?.lyrics_only === true,
           lyricsTranslate: args?.lyrics_translate === true,
+          metadata: args?.metadata === true,
           dirTemplate: args?.dir_template,
           fileTemplate: args?.file_template,
         };
@@ -801,13 +829,23 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
       return okText({ id, removed: true, count: (data.presets || []).length });
     }
 
+    if (name === 'library') {
+      const body: Record<string, unknown> = {};
+      for (const k of ['q', 'platform', 'author', 'kind', 'since', 'until', 'limit', 'offset', 'reindex']) {
+        if (args?.[k] !== undefined) body[k] = args[k];
+      }
+      const { status, data } = await deps.call('/api/library', { method: 'POST', body });
+      checkJobResponse(status, data);
+      return okText(data);
+    }
+
     return errText(`unknown_tool: ${name}`);
   } catch (err) {
     if (name === 'jobs' || name === 'get') {
       const { error } = failBody('ts', 'mcp', err);
       return { ...okText({ id: jobId, job_id: jobId, error }), isError: true };
     }
-    if (name === 'batch' || name === 'read' || name === 'presets') {
+    if (name === 'batch' || name === 'read' || name === 'presets' || name === 'library') {
       const { error } = failBody('ts', 'mcp', err);
       return { ...okText({ ...(batchId ? { id: batchId, batch_id: batchId } : {}), error }), isError: true };
     }

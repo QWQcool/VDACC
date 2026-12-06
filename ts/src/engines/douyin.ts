@@ -15,6 +15,7 @@ import {
 } from '../core/gallery';
 import { UA } from '../core/http';
 import { safeName } from '../core/naming';
+import { buildMediaMetadata, mediaItemMeta, saveMetadataArtifact } from '../core/metadata';
 import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import { scopedOperation } from '../core/operation';
 import { report } from '../core/progress';
@@ -119,16 +120,33 @@ async function getDouyinGallery(
       ? reserveDest(dirname(archived.path), basename(archived.path))
       : reserveDest(targetDir, `${stem}.${audioFmt.ext}`);
     try {
+      const saveMeta = (base: string) => (opts.metadata ? saveMetadataArtifact(
+        base.replace(/\.(mp3|m4a|mp4|wav|aac)$/i, ''),
+        buildMediaMetadata({
+          platform: 'douyin', sourceId: probe.media!.id, url: probe.media!.source_url,
+          title: probe.media!.title, author: probe.media!.author, desc: probe.media!.desc,
+          tags: probe.media!.tags, publishedAt: probe.media!.publishedAt,
+          durationMs: probe.media!.duration_ms, thumbnail: probe.media!.thumbnail,
+          actualFormat: audioFmt, extra: { imageCount: items.length },
+        }) as unknown as Record<string, unknown>,
+        { archive: { outDir, platform: 'douyin', sourceId: probe.media!.id, force: opts.force } },
+      ).path : null);
       if (archived || (!opts.force && existsSync(dest))) {
+        const metadataFile = saveMeta(dest);
         return {
           source: mediaSource(probe, audioFmt, 'audio'),
           path: dest, bytes: statSync(dest).size, skipped: true, warnings: [],
+          ...(metadataFile ? { metadataFile } : {}),
+          itemMeta: mediaItemMeta(probe.media),
         };
       }
       const bytes = await downloadStreamCandidates(audioUrls, dest, probe.media!.source_url);
+      const metadataFile = saveMeta(dest);
       return {
         source: mediaSource(probe, audioFmt, 'audio'),
         path: dest, bytes, skipped: false, warnings: [],
+        ...(metadataFile ? { metadataFile } : {}),
+        itemMeta: mediaItemMeta(probe.media),
       };
     } finally {
       releaseDest(dest);
@@ -185,6 +203,18 @@ async function getDouyinGallery(
     const { pictures, imageFiles, detailImageFiles, imageBytes, failures } = await saveGalleryPictures(
       db, dir, plan, { force: opts.force },
     );
+    const metaOut = opts.metadata ? saveMetadataArtifact(
+      dir,
+      buildMediaMetadata({
+        platform: 'douyin', sourceId: mediaId, url: probe.media!.source_url,
+        title: probe.media!.title, author: probe.media!.author, desc: probe.media!.desc,
+        tags: probe.media!.tags, publishedAt: probe.media!.publishedAt,
+        durationMs: probe.media!.duration_ms, thumbnail: probe.media!.thumbnail,
+        actualFormat: wantAudio && audioFmt ? audioFmt : { id: 'images', label: '图集' },
+        extra: { imageCount: items.length, hasAudio: !!audioFmt },
+      }) as unknown as Record<string, unknown>,
+      { inDirectory: true, archive: { outDir, platform: 'douyin', sourceId: mediaId, force: opts.force } },
+    ) : null;
     if (imageFiles.length) warnings.push('图文图片 ' + imageFiles.length + ' 张：' + join(dir, 'images'));
     const path = wantAudio && audioPath ? audioPath : join(dir, 'images');
     const result: GalleryGetResult = {
@@ -196,12 +226,14 @@ async function getDouyinGallery(
       },
       path,
       bytes: wantAudio ? audioBytes : imageBytes,
-      skipped: audioSkipped && pictures.every((file) => file.skipped),
+      skipped: audioSkipped && (!metaOut || metaOut.skipped) && pictures.every((file) => file.skipped),
       warnings,
       pictures,
       imageFiles,
       detailImageFiles,
       imageBytes,
+      ...(metaOut ? { metadataFile: metaOut.path } : {}),
+      itemMeta: mediaItemMeta(probe.media),
     };
     if (failures.length) throw new GalleryImageError(result, failures);
     return result;
@@ -244,10 +276,23 @@ async function getDouyinImpl(input: string, formatId: string | null, outDir: str
       ? (archivedCover ? { cover: archivedCover.path, warnings: [] }
         : await saveCover(dest, probe.media!.thumbnail, probe.media!.source_url))
       : { warnings: [] };
+    const metadataFile = opts.metadata ? saveMetadataArtifact(
+      dest.replace(/\.mp4$/i, ''),
+      buildMediaMetadata({
+        platform: 'douyin', sourceId: probe.media!.id, url: probe.media!.source_url,
+        title: probe.media!.title, author: probe.media!.author, desc: probe.media!.desc,
+        tags: probe.media!.tags, publishedAt: probe.media!.publishedAt,
+        durationMs: probe.media!.duration_ms, thumbnail: probe.media!.thumbnail,
+        actualFormat: fmt,
+      }) as unknown as Record<string, unknown>,
+      { archive: { outDir, platform: 'douyin', sourceId: probe.media!.id, force: opts.force } },
+    ).path : null;
     return {
       source: mediaSource(probe, fmt, 'video'),
       path: dest, bytes: statSync(dest).size, skipped,
       ...cover,
+      ...(metadataFile ? { metadataFile } : {}),
+      itemMeta: mediaItemMeta(probe.media),
     };
   };
   if (archived || (!opts.force && existsSync(dest))) return completed(true);

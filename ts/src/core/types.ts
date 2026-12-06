@@ -27,6 +27,8 @@ export interface DownloadPreset {
   danmaku?: boolean;
   lyricsOnly?: boolean;
   lyricsTranslate?: boolean;
+  /** 同时落盘标准化 `metadata.json` 元数据产物。 */
+  metadata?: boolean;
   dirTemplate?: string;
   fileTemplate?: string;
 }
@@ -65,6 +67,8 @@ export interface DownloadOptions extends ShopSelection {
   lyricsOnly?: boolean;
   /** 网易云：同时保存翻译歌词（`.zh.lrc`） */
   lyricsTranslate?: boolean;
+  /** 同时落盘统一标准 `metadata.json` 元数据产物，供外部 Agent 与本地素材库消费。 */
+  metadata?: boolean;
   /** 跳过持久档案与历史复用，强制重新拉取与校验。 */
   force?: boolean;
   /** 可选下载预设 ID（内置或自定义）。 */
@@ -75,6 +79,15 @@ export interface DownloadOptions extends ShopSelection {
   fileTemplate?: string;
 }
 export interface CoverResult { cover: string | null; coverReason?: string; warnings: string[] }
+
+export interface ArchiveItemMeta {
+  title?: string;
+  author?: string;
+  desc?: string;
+  tags?: string[];
+  sourceUrl?: string;
+  publishedAt?: number | string | null;
+}
 
 /** 档位来自引擎实际选择。图集、纯歌词没有单独的主媒体文件。 */
 export interface ArtifactSource {
@@ -237,6 +250,12 @@ export interface Media {
   chapterReason?: string;
   /** 简介/描述。只用于界面展示，不参与命名，也不保证所有平台都有。 */
   desc?: string;
+  /** 平台官方发布时间（毫秒时间戳或 ISO 串），未知时省略。 */
+  publishedAt?: number | string | null;
+  /** 平台官方话题/标签列表。 */
+  tags?: string[];
+  /** 音乐专辑名等集合归属信息。 */
+  album?: string | null;
   /**
    * 抖音商城的商品主图与详情长图 CDN 地址，只给界面预览用（缩略图/点开看原图），
    * 不参与落盘命名。其它平台没有这两组，缺省即空数组——别让壳层自己拼这个字段。
@@ -374,7 +393,7 @@ export type BatchRetryMode = 'incomplete' | 'failed' | 'missing' | 'all';
 
 export interface BatchDownloadOptions extends Pick<
   DownloadOptions,
-  'cover' | 'subs' | 'subLang' | 'subLangs' | 'subFormats' | 'chapters' | 'danmaku' | 'lyricsOnly' | 'lyricsTranslate' | 'force' | 'preset' | 'dirTemplate' | 'fileTemplate'
+  'cover' | 'subs' | 'subLang' | 'subLangs' | 'subFormats' | 'chapters' | 'danmaku' | 'lyricsOnly' | 'lyricsTranslate' | 'metadata' | 'force' | 'preset' | 'dirTemplate' | 'fileTemplate'
 > {
   formatId: string;
 }

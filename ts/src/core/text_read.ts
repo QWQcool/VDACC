@@ -304,6 +304,11 @@ export function readRegisteredTextArtifact(
   }
   const next = cursor + lines.length;
   const hasMore = next < total;
+  // 标准元数据产物在首页未截断且未显式要求 raw 时附带解析后的结构化 JSON，方便 Agent 零解析消费，同时保留 lines/text 兼容旧调用方
+  let parsedMeta: unknown = undefined;
+  if (opts.raw !== true && artifact.kind === 'metadata' && ext === 'json' && cursor === 0 && !hasMore && !truncated) {
+    try { parsedMeta = JSON.parse(rawText); } catch { /* 保持文本模式 */ }
+  }
   return {
     ok: true,
     artifact: artifactMeta,
@@ -316,5 +321,6 @@ export function readRegisteredTextArtifact(
     truncated,
     lines,
     text: lines.join('\n'),
+    ...(parsedMeta !== undefined ? { data: parsedMeta } : {}),
   };
 }

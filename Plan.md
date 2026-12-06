@@ -40,13 +40,13 @@
 
 目标：让外部 Agent 不仅能「可靠下载」，还能「一条链接读全一手上下文」和「直接检索复用历史素材」。
 
-1. **4.4.1 结构化元数据标准产物（`metadata.json`）**
-   - 统一各平台的官方元数据落盘（视频简介、分 P 目录、章节时间轴、发布时间、商品标题/规格、小红书笔记正文与标签等），作为正式 `artifact` 登记进档案。
-   - 扩展 MCP `read` 与 `text_read.ts`，支持按 `job_id` / `batch_id` / `source_id` 分页读取 `metadata` 与 `note` 文本。
+1. **4.4.1 结构化元数据标准产物（`metadata.json`）**（已完成）
+   - [core/metadata.ts](ts/src/core/metadata.ts) 统一全平台官方元数据落盘格式（`schema: 1`，含简介、分 P 目录、章节时间轴、字幕轨、发布时间、标签、商品概览、小红书笔记信息等），跨 CLI `--metadata` / HTTP / MCP / 预设生效并兼容模板切换归档复用。
+   - 扩展 MCP `read` 与 [core/text_read.ts](ts/src/core/text_read.ts)，支持按 `job_id` / `batch_id` / `source_id` 读取 `metadata` 与 `note` 文本，首页未截断的 `metadata.json` 附带解析后的结构化 `data`。
 
-2. **4.4.2 本地素材库检索（SQLite FTS5 + MCP `library`）**
-   - 基于 `ts-archive.sqlite` 为已落盘资产与可读文本（字幕、歌词、笔记正文、元数据）建立本地 FTS5 全文索引（纯 SQLite，零模型依赖、写入时增量更新）。
-   - 在 CLI / HTTP / MCP 新增 `library` 查询入口：支持按平台、作者、产物类型、时间与文本关键词检索历史资产，返回可直接喂给 `read` 的定位标识。
+2. **4.4.2 本地素材库检索（SQLite FTS5 + MCP `library`）**（已完成）
+   - 基于 `ts-archive.sqlite` 新增 `asset_meta`、`text_docs` 与 `library_fts`（[core/library_text.ts](ts/src/core/library_text.ts) + [core/library.ts](ts/src/core/library.ts)，CJK 字符级分词 + `unicode61`，纯 SQLite 零模型依赖、写入时增量更新、旧库自动回填）。
+   - 在 CLI（`library`）、HTTP（`GET/POST /api/library`、`POST /api/library/reindex`）与 MCP 新增 `library` 查询入口：支持按关键词、平台、作者、产物类型与时间窗口分页检索，返回干净摘要与可直接喂给 `read` 的 `readRef`。
 
 3. **4.4.3 无字幕视频的可选外置转写钩子**
    - 针对无 CC 字幕的 B 站/抖音/小红书音视频，提供可选的外部 CLI 转写挂钩（如本机 `whisper.cpp` / `faster-whisper`，默认关闭、不内置模型）。

@@ -40,6 +40,7 @@ export const BUILTIN_PRESETS: readonly DownloadPreset[] = Object.freeze([
     cover: true,
     subs: true,
     chapters: true,
+    metadata: true,
     dirTemplate: '{platform}/{author}',
   },
   {
@@ -56,6 +57,7 @@ export const BUILTIN_PRESETS: readonly DownloadPreset[] = Object.freeze([
     name: '图文 / 笔记归档',
     description: '按平台与作者归档图集、小红书笔记正文与结构化元数据',
     builtin: true,
+    metadata: true,
     dirTemplate: '{platform}/{author}',
   },
   {
@@ -64,6 +66,7 @@ export const BUILTIN_PRESETS: readonly DownloadPreset[] = Object.freeze([
     description: '零图片/视频流量，只保存小红书 note.txt 与 metadata.json 供 Agent 读取',
     builtin: true,
     formatId: 'note',
+    metadata: true,
     dirTemplate: '{platform}/{author}',
   },
 ]);
@@ -112,6 +115,7 @@ function validatePreset(raw: unknown): DownloadPreset {
   if (input.danmaku === true) clean.danmaku = true;
   if (input.lyricsOnly === true) clean.lyricsOnly = true;
   if (input.lyricsTranslate === true) clean.lyricsTranslate = true;
+  if (input.metadata === true) clean.metadata = true;
   if (dirTemplate) clean.dirTemplate = dirTemplate;
   if (fileTemplate) clean.fileTemplate = fileTemplate;
   return clean;
@@ -228,6 +232,7 @@ export function applyPresetOptions(
     danmaku: opts.danmaku === true || (opts.danmaku === undefined && preset?.danmaku === true),
     lyricsOnly: opts.lyricsOnly === true || (opts.lyricsOnly === undefined && preset?.lyricsOnly === true),
     lyricsTranslate: opts.lyricsTranslate === true || (opts.lyricsTranslate === undefined && preset?.lyricsTranslate === true),
+    metadata: opts.metadata === true || (opts.metadata === undefined && preset?.metadata === true),
     ...(dirTemplate ? { dirTemplate } : { dirTemplate: undefined }),
     ...(fileTemplate ? { fileTemplate } : { fileTemplate: undefined }),
   };

@@ -116,9 +116,11 @@ export async function loadBiliMedia(input: string, api: PlayerApi, mobile = fals
     const view = await api('/x/web-interface/view?' + query, 'https://www.bilibili.com/');
     const { bvid, cid, fallbackMs, parts, sourceUrl } = selectPage(view, target);
     const desc = String(view.desc || '').trim();
+    const pubSec = Number(view.pubdate || 0);
     media = {
       id: bvid, cid, title: view.title || 'B站视频', author: view.owner?.name || '',
       duration_ms: fallbackMs || null, thumbnail: view.pic || '', ...(desc ? { desc } : {}),
+      ...(pubSec > 0 ? { publishedAt: pubSec * 1000 } : {}),
       source_url: sourceUrl, platform: 'bilibili', parts,
     };
     sub = { bvid, cid, aid: Number(view.aid || 0), durationMs: fallbackMs };
@@ -140,9 +142,11 @@ export async function loadBiliMedia(input: string, api: PlayerApi, mobile = fals
       selected: i === index, cid: Number(e.cid) || undefined,
     }));
     sub = { epId: String(ep.id), cid: Number(ep.cid) || undefined, durationMs: Number(ep.duration || 0) };
+    const seasonDesc = String(season.evaluate || '').trim();
     media = {
       id: 'ep' + ep.id, cid: sub.cid, title: season.season_title || 'B站番剧', author: '',
       duration_ms: sub.durationMs || null, thumbnail: season.cover || ep.cover || '',
+      ...(seasonDesc ? { desc: seasonDesc } : {}),
       source_url: base + 'ep' + ep.id, platform: 'bilibili', parts,
     };
     playPath = `/pgc/player/web/v2/playurl?ep_id=${ep.id}&fnval=12240&fourk=1`;

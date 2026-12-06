@@ -26,6 +26,7 @@ import { VdlError } from '../core/errors';
 import { httpHint, platformCodeHint } from '../core/hints';
 import { UA, request } from '../core/http';
 import { safeName } from '../core/naming';
+import { buildMediaMetadata, mediaItemMeta, saveMetadataArtifact } from '../core/metadata';
 import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import { report } from '../core/progress';
 import { throttle } from '../core/rate';
@@ -400,7 +401,7 @@ async function fetchLyric(mid: string): Promise<string> {
  */
 async function getQQImpl(
   input: string, formatId: string | null, outDir: string,
-  opts: { dirTemplate?: string; fileTemplate?: string } = {},
+  opts: { dirTemplate?: string; fileTemplate?: string; metadata?: boolean; force?: boolean } = {},
 ) {
   const probe = await probeQQ(input);
   // 显式点名了档位就不能换：静默降级会让用户以为拿到的是 320K，实际是 128K。
@@ -433,13 +434,28 @@ async function getQQImpl(
     `${probe.media!.id}_${safeName(probe.media!.title)}_${safeName(fmt.label, 16, fmt.id)}`,
   );
   const dest = reserveDest(targetDir, `${stem}.${cached.ext}`);
+  const saveMeta = () => (opts.metadata ? saveMetadataArtifact(
+    dest.replace(/\.\w+$/, ''),
+    buildMediaMetadata({
+      platform: 'qq', sourceId: probe.media!.id, url: probe.media!.source_url,
+      title: probe.media!.title, author: probe.media!.author,
+      album: detailState().lastDetail?.albumName || null,
+      durationMs: probe.media!.duration_ms, thumbnail: probe.media!.thumbnail,
+      actualFormat: audioFormat(fmt),
+    }) as unknown as Record<string, unknown>,
+    { archive: { outDir, platform: 'qq', sourceId: probe.media!.id, force: opts.force } },
+  ).path : null);
+  const itemMeta = mediaItemMeta(probe.media);
   try {
   if (existsSync(dest)) {
     await verifyFlacFile(dest, fmt.ext);
+    const metadataFile = saveMeta();
     return {
       source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size,
       skipped: true, actualFormat: audioFormat(fmt), warnings: [], lyricsFiles: [],
       lyrics: { reason: '已复用音频，本次未取歌词' },
+      ...(metadataFile ? { metadataFile } : {}),
+      itemMeta,
     };
   }
 
@@ -522,10 +538,13 @@ async function getQQImpl(
     warnings.push('写入标签失败，已保留音频');
   }
 
+  const metadataFile = saveMeta();
   return {
     source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size,
     skipped: false, actualFormat: audioFormat(fmt), warnings, lyrics,
     lyricsFiles: lyrics.original ? [lyrics.original] : [],
+    ...(metadataFile ? { metadataFile } : {}),
+    itemMeta,
   };
   } finally {
     releaseDest(dest);

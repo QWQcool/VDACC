@@ -22,6 +22,7 @@ import { loadConfig } from './core/config';
 import { applyPresetOptions, deletePreset, getPreset, listPresets, savePreset } from './core/presets';
 import { recordArtifacts } from './core/archive';
 import { buildArtifacts } from './core/artifacts';
+import { searchLibrary } from './core/library';
 import { exitCodeFor, runDoctor } from './core/doctor';
 import { VdlError, fail } from './core/errors';
 import { platformOf } from './core/platform';
@@ -45,10 +46,11 @@ const formatId = flag('--format');
 
 /** 参数拼错时给出提示，避免把下载文件写到用户没预期的默认目录。 */
 const KNOWN_FLAGS = new Set([
-  '--inspect-only', '--sub-lang', '--sub-format', '--chapters', '--force',
+  '--inspect-only', '--sub-lang', '--sub-format', '--chapters', '--force', '--metadata',
   '--parts', '--preview', '--max',
   '--images', '--detail-images',
   '--preset', '--dir-template', '--file-template', '--name', '--desc',
+  '--author', '--kind', '--since', '--until', '--reindex',
   '--json', '--limit', '--album', '--playlist', '--offset', '--dry-run', '--format', '--cover',
   '--subs', '--danmaku', '--lyrics', '--lyrics-translate',
   '--status', '--offline', '--clear', '--renew', '--qr', '--timeout',
@@ -195,6 +197,7 @@ async function main() {
           danmaku: base.danmaku,
           lyricsOnly: base.lyricsOnly,
           lyricsTranslate: base.lyricsTranslate,
+          metadata: base.metadata,
           dirTemplate: base.dirTemplate,
           fileTemplate: base.fileTemplate,
         });
@@ -210,6 +213,48 @@ async function main() {
         process.exit(removed ? 0 : 1);
       }
       throw new VdlError('bad_input', 'presets 子命令支持 list / show <id> / save <id> / delete <id>');
+    } catch (err) {
+      const body = fail('cli', 'ts', err);
+      if (has('--json')) console.log(JSON.stringify(body, null, 2));
+      else console.error(body.error?.message || String(err));
+      process.exit(1);
+    }
+  }
+  if (cmd === 'library') {
+    try {
+      const res = searchLibrary({
+        q: positional.join(' ') || undefined,
+        platform: has('--platform') ? flag('--platform') || undefined : undefined,
+        author: has('--author') ? flag('--author') || undefined : undefined,
+        kind: has('--kind') ? flag('--kind') || undefined : undefined,
+        since: has('--since') ? flag('--since') || undefined : undefined,
+        until: has('--until') ? flag('--until') || undefined : undefined,
+        limit: has('--limit') ? Number(flag('--limit')) : undefined,
+        offset: has('--offset') ? Number(flag('--offset')) : undefined,
+        outDir: has('-o') ? outDir : undefined,
+        reindex: has('--reindex'),
+      });
+      if (has('--json')) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        if (res.reindexed) {
+          console.log(`已重建本地索引：${res.reindexed.indexedAssets} 条素材 / ${res.reindexed.indexedDocs} 篇文档`);
+        }
+        console.log(`共命中 ${res.total} 条（本页 ${res.items.length} 条${res.hasMore ? `，下一页 --offset ${res.nextOffset}` : ''}）`);
+        for (const item of res.items) {
+          const head = [
+            `[${item.platform}]`,
+            item.title || item.sourceId,
+            item.author ? `by ${item.author}` : '',
+            `id=${item.sourceId}${item.cid ? `#${item.cid}` : ''}`,
+          ].filter(Boolean).join(' ');
+          console.log(head);
+          if (item.snippet) console.log(`  摘要：${item.snippet}`);
+          const kinds = item.artifacts.map((a) => `${a.kind}${a.language ? `(${a.language})` : ''}${a.ext ? `.${a.ext}` : ''}`).join(', ');
+          console.log(`  产物：${kinds}`);
+        }
+      }
+      process.exit(0);
     } catch (err) {
       const body = fail('cli', 'ts', err);
       if (has('--json')) console.log(JSON.stringify(body, null, 2));
@@ -336,11 +381,12 @@ if (cmd === 'auth') {
 
   const url = positional[0];
   if (!url || !['probe', 'get', 'batch'].includes(cmd)) {
-    console.error('用法: bun src/cli.ts probe|get <url> [--format id] [--preset id] [--dir-template tpl] [--file-template tpl] [-o dir] [--limit 2M] [--json]'
+    console.error('用法: bun src/cli.ts probe|get <url> [--format id] [--preset id] [--dir-template tpl] [--file-template tpl] [--metadata] [-o dir] [--limit 2M] [--json]'
     + ' [--album|--playlist [--offset N]] [--inspect-only] [--subs] [--sub-lang 语言码[,语言码]] [--sub-format srt,txt,json] [--format subtitle] [--chapters] [--danmaku] [--force]'
     + ' [--lyrics [--lyrics-translate]] [--images 1,3] [--detail-images 2]'
-    + '\n      bun src/cli.ts batch <url...|urls> [--parts 1-10,15] [--offset N] [--max N] [--preview] [--preset id] [--dir-template tpl] [--file-template tpl] [--format id] [-o dir] [--json]'
+    + '\n      bun src/cli.ts batch <url...|urls> [--parts 1-10,15] [--offset N] [--max N] [--preview] [--preset id] [--dir-template tpl] [--file-template tpl] [--metadata] [--format id] [-o dir] [--json]'
     + '\n      bun src/cli.ts presets [list|show <id>|save <id> --name <名称> ...|delete <id>] [--json]'
+    + '\n      bun src/cli.ts library [关键词] [--platform p] [--author a] [--kind k] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--limit N] [--offset N] [--reindex] [-o dir] [--json]'
     + '\n      bun src/cli.ts search "<关键词>" [--platform all|netease|qq|kuwo|kugou] [--page N] [--page-size N] [--json]');
     process.exit(2);
   }
@@ -394,9 +440,12 @@ if (cmd === 'auth') {
       if (selecting && !['douyin-shop', 'douyin', 'xiaohongshu'].includes(platform)) throw new VdlError('bad_input', '选图只支持图集或商城商品');
       const dlLyrics = {
         lyricsOnly: activeOpts.lyricsOnly, translateLyrics: activeOpts.lyricsTranslate, force: activeOpts.force,
-        dirTemplate: activeOpts.dirTemplate, fileTemplate: activeOpts.fileTemplate,
+        dirTemplate: activeOpts.dirTemplate, fileTemplate: activeOpts.fileTemplate, metadata: activeOpts.metadata,
       };
-      const tplOpts = { dirTemplate: activeOpts.dirTemplate, fileTemplate: activeOpts.fileTemplate };
+      const tplOpts = {
+        dirTemplate: activeOpts.dirTemplate, fileTemplate: activeOpts.fileTemplate,
+        metadata: activeOpts.metadata, force: activeOpts.force,
+      };
       if (['douyin', 'douyin-shop', 'xiaohongshu', 'bilibili', 'netease', 'qq', 'kuwo', 'kugou'].includes(platform)) {
         if (warnSidecarScope && (activeOpts.subs || activeOpts.danmaku) && platform !== 'bilibili') {
           console.error(`--subs / --danmaku 目前只支持 B站，${platform} 会忽略这些参数`);
@@ -407,7 +456,7 @@ if (cmd === 'auth') {
         const out = platform === 'douyin'
           ? await getDouyin(target, activeFormat, outDir, { ...activeOpts, ...selection })
           : platform === 'douyin-shop'
-            ? await getShop(target, activeFormat, outDir, { ...selection, dirTemplate: activeOpts.dirTemplate })
+            ? await getShop(target, activeFormat, outDir, { ...selection, dirTemplate: activeOpts.dirTemplate, metadata: activeOpts.metadata, force: activeOpts.force })
             : platform === 'xiaohongshu'
               ? await getXiaohongshu(target, activeFormat, outDir, { ...activeOpts, ...selection })
               : platform === 'netease'
@@ -423,6 +472,7 @@ if (cmd === 'auth') {
         recordArtifacts(payload.artifacts, outDir, {
           subtitles: (out as any).subtitles,
           chaptersEmbedded: (out as any).chapterStatus === 'embedded',
+          item: (out as any).itemMeta,
         });
         return { platform, out, payload, activeFormat, activeOpts };
       }
@@ -432,13 +482,13 @@ if (cmd === 'auth') {
         }
         const out = await getSniff(targetUrl, activeFormat, outDir, tplOpts);
         const payload = downloadJson(out, activeFormat, activeOpts);
-        recordArtifacts(payload.artifacts, outDir);
+        recordArtifacts(payload.artifacts, outDir, { item: (out as any).itemMeta });
         return { platform, out, payload, activeFormat, activeOpts };
       }
       if (platform === 'unsupported' && loadConfig().allowGeneric && genericInstalled()) {
         const out = await getGeneric(targetUrl, activeFormat, outDir, tplOpts);
         const payload = downloadJson(out, activeFormat, activeOpts);
-        recordArtifacts(payload.artifacts, outDir);
+        recordArtifacts(payload.artifacts, outDir, { item: (out as any).itemMeta });
         return { platform, out, payload, activeFormat, activeOpts };
       }
       throw new VdlError('engine_unavailable', `不支持的站点：${targetUrl}（可在设置里启用通用解析）`);
@@ -573,6 +623,7 @@ if (cmd === 'auth') {
         force: albumOpts.force,
         dirTemplate: albumOpts.dirTemplate,
         fileTemplate: albumOpts.fileTemplate,
+        metadata: albumOpts.metadata,
       };
       let ok = 0;
       const failed: string[] = [];
@@ -584,7 +635,7 @@ if (cmd === 'auth') {
           // 批量里的每条也走**各自平台**的引擎（表见 engines/downloaders.ts）。
           // 2026-11-16 这里曾经写死「不是网易云就是 QQ」，酷狗歌单 20 首全失败。
           const out = await downloader(track.url, albumFormat, outDir, albumLyrics);
-          recordArtifacts(buildArtifacts(out, albumFormat, albumOpts), outDir);
+          recordArtifacts(buildArtifacts(out, albumFormat, albumOpts), outDir, { item: (out as any).itemMeta });
           ok += 1;
           if (json) {
             tracks.push({ title: track.title, ...downloadJson(out, albumFormat, albumOpts) });

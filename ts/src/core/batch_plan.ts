@@ -128,6 +128,7 @@ export function normalizeBatchOptions(raw: Record<string, unknown>, items: Batch
       ...(raw.danmaku === true ? { danmaku: true } : raw.danmaku === false ? { danmaku: false } : {}),
       ...(raw.lyricsOnly === true ? { lyricsOnly: true } : raw.lyricsOnly === false ? { lyricsOnly: false } : {}),
       ...(raw.lyricsTranslate === true ? { lyricsTranslate: true } : raw.lyricsTranslate === false ? { lyricsTranslate: false } : {}),
+      ...(raw.metadata === true ? { metadata: true } : raw.metadata === false ? { metadata: false } : {}),
       ...(raw.force === true ? { force: true } : {}),
     },
   );
@@ -156,6 +157,7 @@ export function normalizeBatchOptions(raw: Record<string, unknown>, items: Batch
     ...(merged.danmaku ? { danmaku: true } : {}),
     ...(merged.lyricsOnly ? { lyricsOnly: true } : {}),
     ...(merged.lyricsTranslate ? { lyricsTranslate: true } : {}),
+    ...(merged.metadata ? { metadata: true } : {}),
     ...(merged.force ? { force: true } : {}),
     ...(merged.preset ? { preset: merged.preset } : {}),
     ...(merged.dirTemplate ? { dirTemplate: merged.dirTemplate } : {}),

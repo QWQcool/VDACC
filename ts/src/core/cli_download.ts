@@ -8,7 +8,8 @@ import {
 export function positionalArgs(argv: string[]): string[] {
   const valued = new Set(['-o', '--format', '--limit', '--offset', '--parts', '--max', '--timeout', '--sub-lang', '--sub-format',
     '--platform', '--page', '--page-size', '--images', '--detail-images',
-    '--preset', '--dir-template', '--file-template', '--name', '--desc']);
+    '--preset', '--dir-template', '--file-template', '--name', '--desc',
+    '--author', '--kind', '--since', '--until']);
   const args: string[] = [];
   for (let i = 1; i < argv.length; i++) {
     if (valued.has(argv[i])) i++;
@@ -59,6 +60,7 @@ export function cliOptions(argv: string[]): DownloadOptions {
   const hasExplicitChapters = argv.includes('--chapters');
   const hasExplicitLyrics = argv.includes('--lyrics');
   const hasExplicitLyricsTrans = argv.includes('--lyrics-translate');
+  const hasExplicitMetadata = argv.includes('--metadata');
   return {
     ...(hasExplicitCover ? { cover: true } : {}),
     ...(wantsSubtitles({ subs: hasExplicitSubs, ...subOpts }) ? { subs: true } : {}),
@@ -67,6 +69,7 @@ export function cliOptions(argv: string[]): DownloadOptions {
     ...(hasExplicitChapters ? { chapters: true } : {}),
     ...(hasExplicitLyrics ? { lyricsOnly: true } : {}),
     ...(hasExplicitLyricsTrans ? { lyricsTranslate: true } : {}),
+    ...(hasExplicitMetadata ? { metadata: true } : {}),
     ...(argv.includes('--force') ? { force: true } : {}),
     ...(preset !== undefined ? { preset } : {}),
     ...(dirTemplate !== undefined ? { dirTemplate } : {}),

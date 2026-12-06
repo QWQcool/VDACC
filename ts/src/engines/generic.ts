@@ -17,6 +17,7 @@ import { basename, extname, join } from 'node:path';
 
 import { VdlError } from '../core/errors';
 import { safeName } from '../core/naming';
+import { buildMediaMetadata, mediaItemMeta, saveMetadataArtifact } from '../core/metadata';
 import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import { mediaSource, format, type Format, type ProbeResult } from '../core/types';
 
@@ -205,7 +206,7 @@ export function outputTemplate(outDir: string, mediaId: string, title: string, l
 }
 
 export async function getGeneric(url: string, formatId: string | null, outDir: string,
-                          provided: Partial<GenericDeps> & { dirTemplate?: string; fileTemplate?: string } = {}) {
+                          provided: Partial<GenericDeps> & { dirTemplate?: string; fileTemplate?: string; metadata?: boolean; force?: boolean } = {}) {
   const run = provided.run || defaultDeps.run;
   const probe = await probeGeneric(url, { run });
   throwIfCancelled();
@@ -238,7 +239,20 @@ export async function getGeneric(url: string, formatId: string | null, outDir: s
       path = join(outDir, candidates[0].name);
     }
     const source = mediaSource(probe, fmt, fmt.vcodec ? 'video' : fmt.acodec ? 'audio' : 'media');
-    return { source, path, bytes: statSync(path).size, skipped: false, warnings: [] };
+    const metadataFile = provided.metadata ? saveMetadataArtifact(
+      path.replace(/\.\w+$/, ''),
+      buildMediaMetadata({
+        platform: probe.platform || 'generic', sourceId: probe.media!.id, url: probe.media!.source_url || url,
+        title: probe.media!.title, author: probe.media!.author,
+        durationMs: probe.media!.duration_ms, thumbnail: probe.media!.thumbnail, actualFormat: fmt,
+      }) as unknown as Record<string, unknown>,
+      { archive: { outDir, platform: probe.platform || 'generic', sourceId: probe.media!.id, force: provided.force } },
+    ).path : null;
+    return {
+      source, path, bytes: statSync(path).size, skipped: false, warnings: [],
+      ...(metadataFile ? { metadataFile } : {}),
+      itemMeta: mediaItemMeta(probe.media),
+    };
   } finally {
     releaseDest(template);
   }

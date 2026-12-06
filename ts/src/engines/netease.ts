@@ -12,6 +12,7 @@ import { VdlError } from '../core/errors';
 import { runFfmpeg } from '../core/ffmpeg';
 import { UA } from '../core/http';
 import { safeName } from '../core/naming';
+import { buildMediaMetadata, mediaItemMeta, saveMetadataArtifact } from '../core/metadata';
 import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import { report } from '../core/progress';
 import { throttle } from '../core/rate';
@@ -440,6 +441,8 @@ export interface NeteaseGetOptions {
   /** 可选子目录模板与文件名模板。 */
   dirTemplate?: string;
   fileTemplate?: string;
+  /** 同时落盘标准化 `metadata.json` 元数据产物。 */
+  metadata?: boolean;
 }
 
 /** 与音频同名的歌词路径（`.lrc` / `.zh.lrc`）；只下歌词时 base 是「歌手 - 歌名」。 */
@@ -548,10 +551,28 @@ async function getNeteaseImpl(input: string, formatId: string | null, outDir: st
       throw new VdlError('no_lyrics', ly.warnings.join('；') || '没有拿到歌词',
         '这首可能没有时间轴歌词；换一首或稍后重试');
     }
+    const albumName = detail.song?.album?.name || detail.song?.al?.name || '';
+    const pub = Number(detail.song?.publishTime || 0) || null;
+    const itemMeta = {
+      title: detail.title, author: detail.author, sourceUrl: `${API}/song?id=${detail.sid}`, publishedAt: pub,
+    };
+    const metadataFile = opts.metadata ? saveMetadataArtifact(
+      base,
+      buildMediaMetadata({
+        platform: 'netease', sourceId: detail.sid, url: `${API}/song?id=${detail.sid}`,
+        title: detail.title, author: detail.author, album: albumName || null,
+        publishedAt: pub, durationMs: Number(detail.song?.duration || detail.song?.dt || 0) || null,
+        thumbnail: detail.song?.album?.picUrl || detail.song?.al?.picUrl || null,
+        extra: { lyricsOnly: true, hasTranslation: !!ly.lyrics.translation },
+      }) as unknown as Record<string, unknown>,
+      { archive: { outDir, platform: 'netease', sourceId: detail.sid, force: opts.force } },
+    ).path : null;
     return {
       path: ly.files[0], bytes: statSync(ly.files[0]).size, skipped: !!ly.allSkipped,
       source: { platform: 'netease', sourceId: detail.sid, primary: null, actualFormat: null },
       lyricsFiles: ly.files, warnings: ly.warnings, lyrics: ly.lyrics,
+      ...(metadataFile ? { metadataFile } : {}),
+      itemMeta,
     };
   }
   const probe = await probeNetease(input);
@@ -574,16 +595,35 @@ async function getNeteaseImpl(input: string, formatId: string | null, outDir: st
   const dest = archived
     ? reserveDest(dirname(archived.path), basename(archived.path))
     : reserveDest(targetDir, `${stem}.${fmt.ext}`);
+  const saveSongMeta = (audioPath: string, hasTrans: boolean) => (opts.metadata ? saveMetadataArtifact(
+    audioPath.replace(/\.\w+$/, ''),
+    buildMediaMetadata({
+      platform: 'netease', sourceId: probe.media!.id, url: probe.media!.source_url,
+      title: probe.media!.title, author: probe.media!.author,
+      album: song.album?.name || song.al?.name || null,
+      publishedAt: Number(song.publishTime || 0) || null,
+      durationMs: probe.media!.duration_ms, thumbnail: probe.media!.thumbnail,
+      actualFormat, extra: { hasTranslation: hasTrans },
+    }) as unknown as Record<string, unknown>,
+    { archive: { outDir, platform: 'netease', sourceId: probe.media!.id, force: opts.force } },
+  ).path : null);
+  const itemMeta = {
+    ...mediaItemMeta(probe.media),
+    publishedAt: Number(song.publishTime || 0) || null,
+  };
   try {
   if (archived || (!opts.force && existsSync(dest))) {
     await verifyFlacFile(dest, fmt.ext);
     // 音频已存在时**补写缺失的歌词**：老版本只在下音频时顺带写，
     // 用户重跑一次不该因为「音频已在」而永远拿不到 .lrc
     const ly = await writeLyrics(dest, probe.media!.id, opts, fetch, { outDir, actualFormat: fmt.id });
+    const metadataFile = saveSongMeta(dest, !!ly.lyrics.translation);
     // 只回传本次成功写入的歌词，避免把上一次残留的同名译文算作本次产物。
     return {
       source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size, skipped: true,
       actualFormat, lyricsFiles: ly.files, warnings: ly.warnings, lyrics: ly.lyrics,
+      ...(metadataFile ? { metadataFile } : {}),
+      itemMeta,
     };
   }
 
@@ -664,9 +704,12 @@ async function getNeteaseImpl(input: string, formatId: string | null, outDir: st
     warnings.push('写入标签失败，已保留音频');
   }
 
+  const metadataFile = saveSongMeta(dest, !!lyrics.translation);
   return {
     source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size, skipped: false,
     actualFormat, lyricsFiles, warnings, lyrics,
+    ...(metadataFile ? { metadataFile } : {}),
+    itemMeta,
   };
   } finally {
     releaseDest(dest);

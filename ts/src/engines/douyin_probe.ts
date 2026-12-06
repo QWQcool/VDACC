@@ -173,6 +173,10 @@ export function buildDouyinImageProbe(vid: string, aweme: any): ProbeResult {
   }
 
   const desc = String(aweme?.desc || '').trim();
+  const tags = (Array.isArray(aweme?.text_extra) ? aweme.text_extra : [])
+    .map((x: any) => String(x?.hashtag_name || '').trim())
+    .filter(Boolean);
+  const createSec = Number(aweme?.create_time || 0);
   const imageKeys = Object.fromEntries(items.map((item) => ['image:' + item.index, item.imageKey]));
   return {
     schema: 2, ok: true, platform: 'douyin', engine: 'douyin-http',
@@ -181,6 +185,8 @@ export function buildDouyinImageProbe(vid: string, aweme: any): ProbeResult {
       title: desc || `douyin_${id}`,
       author: aweme?.author?.nickname || '',
       ...(desc ? { desc } : {}),
+      ...(tags.length ? { tags: [...new Set(tags)] } : {}),
+      ...(createSec > 0 ? { publishedAt: createSec * 1000 } : {}),
       duration_ms: music?.durationMs ?? null,
       thumbnail: items[0].urls[0] || (aweme?.video?.cover?.url_list || [''])[0],
       source_url: `${HOST}/note/${id}`,
@@ -458,12 +464,20 @@ async function probeDouyinImpl(input: string): Promise<ProbeResult> {
   const formats = buildFormats(candidates(video));
   if (!formats.length) throw new VdlError('no_stream', '没有解析到任何可下载档位');
 
+  const desc = String(aweme.desc || '').trim();
+  const tags = (Array.isArray(aweme?.text_extra) ? aweme.text_extra : [])
+    .map((x: any) => String(x?.hashtag_name || '').trim())
+    .filter(Boolean);
+  const createSec = Number(aweme?.create_time || 0);
   return {
     schema: 2, ok: true, platform: 'douyin', engine: 'douyin-http',
     media: {
       id: String(vid),
-      title: String(aweme.desc || '').trim() || `douyin_${vid}`,
+      title: desc || `douyin_${vid}`,
       author: aweme.author?.nickname || '',
+      ...(desc ? { desc } : {}),
+      ...(tags.length ? { tags: [...new Set(tags)] } : {}),
+      ...(createSec > 0 ? { publishedAt: createSec * 1000 } : {}),
       duration_ms: Number(video.duration || 0) || null,
       thumbnail: (video.cover?.url_list || [''])[0],
       source_url: `${HOST}/video/${vid}`,

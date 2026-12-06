@@ -7,10 +7,11 @@
 import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
 import { jobStorePath } from './backend';
+import { docKeyOf, extractArtifactIndexText, tokenizeForFts } from './library_text';
 import { jailedPath } from './security';
-import type { BiliSubtitleFile, DownloadArtifact } from './types';
+import type { ArchiveItemMeta, BiliSubtitleFile, DownloadArtifact } from './types';
 
 const HASH_MAX_BYTES = 4 * 1024 * 1024;
 
@@ -66,7 +67,7 @@ export interface ArchiveQuery {
   requireChapters?: boolean;
 }
 
-const SCHEMA = `
+export const ARCHIVE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS artifacts (
   platform          TEXT NOT NULL,
   source_id         TEXT NOT NULL,
@@ -91,7 +92,53 @@ CREATE TABLE IF NOT EXISTS artifacts (
 );
 CREATE INDEX IF NOT EXISTS idx_archive_lookup ON artifacts (platform, source_id, cid, out_dir);
 CREATE INDEX IF NOT EXISTS idx_archive_path ON artifacts (path_norm);
+CREATE TABLE IF NOT EXISTS asset_meta (
+  platform     TEXT NOT NULL,
+  source_id    TEXT NOT NULL,
+  cid          INTEGER NOT NULL DEFAULT 0,
+  out_dir      TEXT NOT NULL,
+  title        TEXT NOT NULL DEFAULT '',
+  author       TEXT NOT NULL DEFAULT '',
+  desc         TEXT NOT NULL DEFAULT '',
+  tags         TEXT NOT NULL DEFAULT '',
+  source_url   TEXT NOT NULL DEFAULT '',
+  published_at TEXT NOT NULL DEFAULT '',
+  updated_at   INTEGER NOT NULL,
+  PRIMARY KEY (platform, source_id, cid, out_dir)
+);
+CREATE TABLE IF NOT EXISTS text_docs (
+  doc_key      TEXT PRIMARY KEY,
+  platform     TEXT NOT NULL,
+  source_id    TEXT NOT NULL,
+  cid          INTEGER NOT NULL DEFAULT 0,
+  kind         TEXT NOT NULL,
+  language     TEXT NOT NULL DEFAULT '',
+  ext          TEXT NOT NULL DEFAULT '',
+  out_dir      TEXT NOT NULL,
+  path         TEXT NOT NULL DEFAULT '',
+  title        TEXT NOT NULL DEFAULT '',
+  author       TEXT NOT NULL DEFAULT '',
+  tags         TEXT NOT NULL DEFAULT '',
+  body         TEXT NOT NULL DEFAULT '',
+  recorded_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_text_docs_lookup ON text_docs (platform, source_id, cid, out_dir);
+CREATE VIRTUAL TABLE IF NOT EXISTS library_fts USING fts5(
+  doc_key UNINDEXED,
+  platform UNINDEXED,
+  source_id UNINDEXED,
+  cid UNINDEXED,
+  kind UNINDEXED,
+  out_dir UNINDEXED,
+  title_idx,
+  author_idx,
+  tags_idx,
+  body_idx,
+  tokenize = 'unicode61'
+);
 `;
+
+const SCHEMA = ARCHIVE_SCHEMA;
 
 function withDb<T>(create: boolean, fallback: T, fn: (db: Database) => T): T {
   const file = archivePath();
@@ -152,14 +199,15 @@ export function verifyArchivedFile(record: ArchiveRecord, outDir: string): boole
   }
 }
 
-/** 将本次已验证落盘的产物写入持久档案；商城沿用商品目录内清单，B站缺有效 CID 不登记。 */
+/** 将本次已验证落盘的产物写入持久档案并增量更新 FTS5 索引；商城图集仍沿用目录清单，B站缺有效 CID 不登记。 */
 export function recordArtifacts(
   artifacts: DownloadArtifact[],
   outDir: string,
-  meta?: { subtitles?: BiliSubtitleFile[]; chaptersEmbedded?: boolean },
+  meta?: { subtitles?: BiliSubtitleFile[]; chaptersEmbedded?: boolean; item?: ArchiveItemMeta },
 ): number {
   const candidates = (artifacts || []).filter((a) => {
-    if (a.status !== 'saved' || !a.path || !a.sourceId || a.platform === 'douyin-shop' || a.kind === 'image' || a.kind === 'detail_image') return false;
+    if (a.status !== 'saved' || !a.path || !a.sourceId || a.kind === 'image' || a.kind === 'detail_image') return false;
+    if (a.platform === 'douyin-shop' && a.kind !== 'metadata') return false;
     if (a.platform === 'bilibili' && !(Number(a.cid) > 0)) return false;
     return true;
   });
@@ -168,6 +216,11 @@ export function recordArtifacts(
   const outKey = normalizePathKey(outDir);
   const subs = meta?.subtitles || [];
   const rows: Array<Record<string, string | number | null>> = [];
+  const extractedByKey = new Map<string, { body: string }>();
+  const metaFromJson = new Map<string, {
+    title: string; author: string; desc: string; tags: string[]; sourceUrl: string; publishedAt: string;
+  }>();
+  const now = Date.now();
 
   for (const a of candidates) {
     const filePath = resolve(a.path!);
@@ -205,10 +258,30 @@ export function recordArtifacts(
       $subtitle_label: subMeta?.label ?? null,
       $requested_lang: subMeta ? (subMeta.requestedLang || '') : (a.kind === 'subtitle' ? (a.language || '') : ''),
       $chapters_embedded: (a.kind === 'video' && meta?.chaptersEmbedded) ? 1 : 0,
-      $recorded_at: Date.now(),
+      $recorded_at: now,
     });
+
+    const extracted = extractArtifactIndexText(a.kind, ext, filePath);
+    if (extracted) {
+      const dKey = docKeyOf({
+        platform: a.platform, sourceId: a.sourceId!, cid, kind: a.kind,
+        language: a.language || '', ext, outDirNorm: outKey,
+      });
+      extractedByKey.set(dKey, { body: extracted.body });
+      if (extracted.metadata) {
+        const assetKey = `${a.platform}\0${a.sourceId!}\0${cid}`;
+        metaFromJson.set(assetKey, extracted.metadata);
+      }
+    }
   }
   if (!rows.length) return 0;
+
+  const formatPub = (v: number | string | null | undefined): string => {
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+      return new Date(v < 1e12 ? v * 1000 : v).toISOString();
+    }
+    return typeof v === 'string' ? v.trim() : '';
+  };
 
   return withDb(true, 0, (db) => {
     const stmt = db.query(`
@@ -222,9 +295,94 @@ export function recordArtifacts(
         $subtitle_label, $requested_lang, $chapters_embedded, $recorded_at
       )
     `);
+    const getAssetMeta = db.query(
+      'SELECT * FROM asset_meta WHERE platform = ? AND source_id = ? AND cid = ? AND out_dir = ?',
+    );
+    const putAssetMeta = db.query(`
+      INSERT OR REPLACE INTO asset_meta (
+        platform, source_id, cid, out_dir, title, author, desc, tags, source_url, published_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const putDoc = db.query(`
+      INSERT OR REPLACE INTO text_docs (
+        doc_key, platform, source_id, cid, kind, language, ext, out_dir,
+        path, title, author, tags, body, recorded_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const delFts = db.query('DELETE FROM library_fts WHERE doc_key = ?');
+    const putFts = db.query(`
+      INSERT INTO library_fts (
+        doc_key, platform, source_id, cid, kind, out_dir,
+        title_idx, author_idx, tags_idx, body_idx
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    const upsertIndexDoc = (
+      docKey: string, platform: string, sourceId: string, cid: number,
+      kind: string, language: string, ext: string, path: string,
+      title: string, author: string, tags: string, body: string, recordedAt: number,
+    ) => {
+      putDoc.run(docKey, platform, sourceId, cid, kind, language, ext, outKey, path, title, author, tags, body, recordedAt);
+      delFts.run(docKey);
+      putFts.run(
+        docKey, platform, sourceId, cid, kind, outKey,
+        tokenizeForFts(title), tokenizeForFts(author), tokenizeForFts(tags), tokenizeForFts(body),
+      );
+    };
+
     db.exec('BEGIN IMMEDIATE');
     try {
-      for (const row of rows) stmt.run(row);
+      const assets = new Map<string, { platform: string; sourceId: string; cid: number; samplePath: string }>();
+      for (const row of rows) {
+        stmt.run(row);
+        const p = String(row.$platform);
+        const s = String(row.$source_id);
+        const c = Number(row.$cid || 0);
+        const aKey = `${p}\0${s}\0${c}`;
+        if (!assets.has(aKey)) assets.set(aKey, { platform: p, sourceId: s, cid: c, samplePath: String(row.$path) });
+      }
+
+      const resolvedMeta = new Map<string, { title: string; author: string; desc: string; tags: string }>();
+      for (const [aKey, info] of assets) {
+        const prev = getAssetMeta.get(info.platform, info.sourceId, info.cid, outKey) as any;
+        const fromJson = metaFromJson.get(aKey);
+        const fromCall = meta?.item;
+        const title = String(fromJson?.title || fromCall?.title || prev?.title || '').trim();
+        const author = String(fromJson?.author || fromCall?.author || prev?.author || '').trim();
+        const desc = String(fromJson?.desc || fromCall?.desc || prev?.desc || '').trim();
+        const tagsList = fromJson?.tags?.length ? fromJson.tags : (fromCall?.tags?.length ? fromCall.tags : []);
+        const tags = tagsList.length ? [...new Set(tagsList)].join(' ') : String(prev?.tags || '').trim();
+        const sourceUrl = String(fromJson?.sourceUrl || fromCall?.sourceUrl || prev?.source_url || '').trim();
+        const publishedAt = fromJson?.publishedAt || formatPub(fromCall?.publishedAt) || String(prev?.published_at || '').trim();
+
+        putAssetMeta.run(info.platform, info.sourceId, info.cid, outKey, title, author, desc, tags, sourceUrl, publishedAt, now);
+        const displayTitle = title || basename(info.samplePath).replace(/\.[^.]+$/, '');
+        resolvedMeta.set(aKey, { title: displayTitle, author, desc, tags });
+
+        const assetDocKey = docKeyOf({
+          platform: info.platform, sourceId: info.sourceId, cid: info.cid,
+          kind: 'asset', language: '', ext: '', outDirNorm: outKey,
+        });
+        upsertIndexDoc(
+          assetDocKey, info.platform, info.sourceId, info.cid, 'asset', '', '', info.samplePath,
+          displayTitle, author, tags, [desc, info.sourceId].filter(Boolean).join('\n'), now,
+        );
+      }
+
+      for (const row of rows) {
+        const p = String(row.$platform);
+        const s = String(row.$source_id);
+        const c = Number(row.$cid || 0);
+        const k = String(row.$kind);
+        const lang = String(row.$language || '');
+        const ext = String(row.$ext || '');
+        const dKey = docKeyOf({ platform: p, sourceId: s, cid: c, kind: k, language: lang, ext, outDirNorm: outKey });
+        const hit = extractedByKey.get(dKey);
+        if (!hit) continue;
+        const am = resolvedMeta.get(`${p}\0${s}\0${c}`) || { title: '', author: '', desc: '', tags: '' };
+        upsertIndexDoc(dKey, p, s, c, k, lang, ext, String(row.$path), am.title, am.author, am.tags, hit.body, now);
+      }
+
       db.exec('COMMIT');
       return rows.length;
     } catch (err) {

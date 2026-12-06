@@ -17,6 +17,7 @@ import { VdlError } from '../core/errors';
 import { httpHint } from '../core/hints';
 import { UA, request } from '../core/http';
 import { safeName } from '../core/naming';
+import { buildMediaMetadata, saveMetadataArtifact } from '../core/metadata';
 import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import type { AlbumInfo, AlbumTrack } from '../core/album';
 import { bareNumericId, emptyCollection } from '../core/collection';
@@ -434,7 +435,7 @@ async function probeKugouImpl(input: string): Promise<ProbeResult> {
 
 async function getKugouImpl(
   input: string, formatId: string | null, outDir: string,
-  opts: { dirTemplate?: string; fileTemplate?: string } = {},
+  opts: { dirTemplate?: string; fileTemplate?: string; metadata?: boolean; force?: boolean } = {},
 ) {
   const probe = await probeKugou(input);
   // 显式点名了档位就不能换：静默换档会让用户以为拿到的是 320K/无损
@@ -471,10 +472,27 @@ async function getKugouImpl(
     `${safeName(nameBase)}_${safeName(qualityTag, 16, fmt.id)}`,
   );
   const dest = reserveDest(targetDir, `${stem}.${cached.ext}`);
+  const saveMeta = () => (opts.metadata ? saveMetadataArtifact(
+    dest.replace(/\.\w+$/, ''),
+    buildMediaMetadata({
+      platform: 'kugou', sourceId: probe.media!.id, url: probe.media!.source_url,
+      title: info.title || probe.media!.title, author: info.artist || probe.media!.author,
+      album: info.album || null, durationMs: probe.media!.duration_ms,
+      thumbnail: info.cover || probe.media!.thumbnail, actualFormat: audioFormat(fmt),
+    }) as unknown as Record<string, unknown>,
+    { archive: { outDir, platform: 'kugou', sourceId: probe.media!.id, force: opts.force } },
+  ).path : null);
+  const itemMeta = { title: info.title || probe.media!.title, author: info.artist || probe.media!.author, sourceUrl: probe.media!.source_url };
   try {
   if (existsSync(dest)) {
     await verifyFlacFile(dest, fmt.ext);
-    return { source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size, skipped: true, actualFormat: audioFormat(fmt), warnings: [] };
+    const metadataFile = saveMeta();
+    return {
+      source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size, skipped: true,
+      actualFormat: audioFormat(fmt), warnings: [],
+      ...(metadataFile ? { metadataFile } : {}),
+      itemMeta,
+    };
   }
 
   const part = dest + '.part';
@@ -496,7 +514,13 @@ async function getKugouImpl(
     dest, title: info.title, artist: info.artist, album: info.album,
     coverUrl: info.cover, referer: REFERER,
   });
-  return { source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size, skipped: false, actualFormat: audioFormat(fmt), warnings };
+  const metadataFile = saveMeta();
+  return {
+    source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size, skipped: false,
+    actualFormat: audioFormat(fmt), warnings,
+    ...(metadataFile ? { metadataFile } : {}),
+    itemMeta,
+  };
   } finally {
     releaseDest(dest);
   }

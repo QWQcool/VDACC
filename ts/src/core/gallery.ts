@@ -14,7 +14,7 @@ import { VdlError } from './errors';
 import { UA } from './http';
 import { safeName } from './naming';
 import { report } from './progress';
-import type { ArtifactSource, ShopImageFiles, ShopImageKind, ShopPicture } from './types';
+import type { ArchiveItemMeta, ArtifactSource, ShopImageFiles, ShopImageKind, ShopPicture } from './types';
 
 export const digest = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex');
 
@@ -37,6 +37,7 @@ export interface GalleryGetResult extends ShopImageFiles {
   warnings: string[];
   noteFile?: string | null;
   metadataFile?: string | null;
+  itemMeta?: ArchiveItemMeta;
 }
 
 /** 部分失败仍保持原有失败语义，同时把可交付文件与可重试序号带回各入口。 */

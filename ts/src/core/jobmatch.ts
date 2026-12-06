@@ -6,7 +6,7 @@ import { jailedPath } from './security';
 
 export type JobRequest = Pick<Job, 'url' | 'name'> & { formatId?: string } & DownloadOptions;
 
-const switches = ['cover', 'danmaku', 'lyricsOnly', 'lyricsTranslate', 'chapters'] as const;
+const switches = ['cover', 'danmaku', 'lyricsOnly', 'lyricsTranslate', 'chapters', 'metadata'] as const;
 
 function sameOptions(a: JobRequest, b: JobRequest): boolean {
   const aSubs = wantsSubtitles(a, a.formatId);
@@ -71,6 +71,7 @@ export function reusableHistory(job: Job, request: JobRequest, outDir: string): 
   const has = (kind: string) => artifacts.some(a => a.kind === kind);
   if ((request.chapters && job.chapterStatus !== 'embedded')
     || (request.cover && !has('cover'))
+    || (request.metadata && !has('metadata'))
     || (request.danmaku && (!has('danmaku_xml') || !has('danmaku_ass')))
     || (request.lyricsOnly && !has('lyrics')) || (request.lyricsTranslate && !has('lyrics_translation'))) return false;
   if (wantsSubtitles(request, request.formatId)) {

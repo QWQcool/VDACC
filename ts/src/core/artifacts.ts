@@ -2,7 +2,7 @@ import { statSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
 import { wantsSubtitles } from './bili_options';
 import type {
-  ArtifactKind, ArtifactSource, BiliSidecarStatus, DownloadArtifact, DownloadOptions, Job, LyricOutputs, ShopImageFiles, ShopPicture,
+  ArchiveItemMeta, ArtifactKind, ArtifactSource, BiliSidecarStatus, DownloadArtifact, DownloadOptions, Job, LyricOutputs, ShopImageFiles, ShopPicture,
 } from './types';
 
 interface Sidecars extends BiliSidecarStatus {
@@ -19,6 +19,9 @@ export interface ArtifactInput extends Sidecars, Partial<ShopImageFiles> {
   lyrics?: LyricOutputs;
   noteFile?: string | null;
   metadataFile?: string | null;
+  metadataReason?: string | null;
+  /** 仅用于持久档案与本地素材库索引，不直接序列化到 `schema=2` 下载 JSON。 */
+  itemMeta?: ArchiveItemMeta;
 }
 
 /** 只核对引擎明确交付的文件。目录、空文件及先前遗留的同名附属都不能算本次成功。 */
@@ -93,7 +96,7 @@ export function buildArtifacts(out: ArtifactInput, requested: string | null, opt
   if (out.lyrics || opts.lyricsOnly) add('lyrics', out.lyrics?.original, out.lyrics?.reason);
   if (opts.lyricsTranslate) add('lyrics_translation', out.lyrics?.translation, out.lyrics?.translationReason);
   if (out.noteFile) add('note', out.noteFile, null, 'note');
-  if (out.metadataFile) add('metadata', out.metadataFile, null, 'metadata');
+  if (out.metadataFile || opts.metadata) add('metadata', out.metadataFile, out.metadataReason || '未生成元数据文件', 'metadata');
   return files;
 }
 

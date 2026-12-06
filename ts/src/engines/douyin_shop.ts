@@ -22,6 +22,7 @@ import {
   type GalleryGetResult, type GalleryPicturePlan,
 } from '../core/gallery';
 import { resolveTemplateDir } from '../core/output_path';
+import { buildMediaMetadata, saveMetadataArtifact } from '../core/metadata';
 import { scopedOperation } from '../core/operation';
 import { UA } from '../core/http';
 import { report } from '../core/progress';
@@ -413,7 +414,8 @@ export type ShopGetResult = GalleryGetResult;
 export { GalleryImageError as ShopImageError };
 
 export async function saveShopMedia(
-  info: ShopInfo, formatId: string | null, outDir: string, opts: ShopSelection & { dirTemplate?: string } = {},
+  info: ShopInfo, formatId: string | null, outDir: string,
+  opts: ShopSelection & { dirTemplate?: string; metadata?: boolean; force?: boolean } = {},
 ): Promise<ShopGetResult> {
   const plan = selectedPictures(info, formatId, shopSelection(opts));
   const identity = digest(info.productId || info.sourceUrl);
@@ -446,6 +448,25 @@ export async function saveShopMedia(
     }
 
     const { pictures, imageFiles, detailImageFiles, imageBytes, failures } = await saveGalleryPictures(db, dir, plan.pictures);
+    const metaOut = opts.metadata ? saveMetadataArtifact(
+      dir,
+      buildMediaMetadata({
+        platform: 'douyin-shop',
+        sourceId: info.productId || identity.slice(0, 16),
+        url: info.sourceUrl,
+        title: info.title,
+        author: info.shopName,
+        thumbnail: info.video?.cover || info.images[0] || info.detailImages[0] || null,
+        extra: {
+          productId: info.productId || null,
+          shopName: info.shopName || null,
+          hasVideo: !!info.video,
+          imageCount: info.images.length,
+          detailImageCount: info.detailImages.length,
+        },
+      }) as unknown as Record<string, unknown>,
+      { inDirectory: true },
+    ) : null;
     if (imageFiles.length) warnings.push('商品图 ' + imageFiles.length + ' 张：' + join(dir, 'images'));
     if (detailImageFiles.length) warnings.push('详情长图 ' + detailImageFiles.length + ' 张：' + join(dir, 'detail'));
     if (!plan.video && !!imageFiles.length !== !!detailImageFiles.length) path = join(dir, imageFiles.length ? 'images' : 'detail');
@@ -453,7 +474,14 @@ export async function saveShopMedia(
       source: { platform: 'douyin-shop', sourceId: info.productId || null,
         primary: plan.video ? 'video' : null, actualFormat: plan.video ? 'shop-video' : null },
       path, bytes: plan.video ? videoBytes : imageBytes, warnings, pictures,
-      skipped: skipped && pictures.every(file => file.skipped), imageFiles, detailImageFiles, imageBytes,
+      skipped: skipped && (!metaOut || metaOut.skipped) && pictures.every(file => file.skipped),
+      imageFiles, detailImageFiles, imageBytes,
+      ...(metaOut ? { metadataFile: metaOut.path } : {}),
+      itemMeta: {
+        title: info.title || undefined,
+        author: info.shopName || undefined,
+        sourceUrl: info.sourceUrl || undefined,
+      },
     };
     if (failures.length) throw new GalleryImageError(result, failures);
     return result;
@@ -463,7 +491,8 @@ export async function saveShopMedia(
 }
 
 export async function getShopImpl(
-  input: string, formatId: string | null, outDir: string, opts: ShopSelection & { dirTemplate?: string } = {},
+  input: string, formatId: string | null, outDir: string,
+  opts: ShopSelection & { dirTemplate?: string; metadata?: boolean; force?: boolean } = {},
 ): Promise<ShopGetResult> {
   return saveShopMedia(await fetchShopInfo(input), formatId, outDir, opts);
 }

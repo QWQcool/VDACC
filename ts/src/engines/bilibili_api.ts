@@ -16,6 +16,7 @@ import { VdlError } from '../core/errors';
 import { httpHint } from '../core/hints';
 import { UA } from '../core/http';
 import { safeName } from '../core/naming';
+import { buildMediaMetadata, mediaItemMeta, saveMetadataArtifact } from '../core/metadata';
 import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import { report } from '../core/progress';
 import { currentLimitBytesPerSec, throttle } from '../core/rate';
@@ -817,6 +818,38 @@ export function chooseFormat<T extends { id: string; recommended?: boolean }>(
   return best;
 }
 
+function saveBiliMetadataIfRequested(
+  basePath: string,
+  media: NonNullable<ProbeResult['media']>,
+  sub: SubtitleTarget,
+  outDir: string,
+  opts: DownloadOptions,
+  actualFormat?: { id: string; label?: string; ext?: string } | null,
+  player?: PlayerInfo,
+): string | null {
+  if (!opts.metadata) return null;
+  const stem = basePath.replace(/\.(mp4|mkv|m4a|flac|mp3)$/i, '');
+  const payload = buildMediaMetadata({
+    platform: 'bilibili',
+    sourceId: media.id,
+    url: media.source_url,
+    title: media.title,
+    author: media.author,
+    desc: media.desc,
+    publishedAt: media.publishedAt,
+    durationMs: media.duration_ms,
+    thumbnail: media.thumbnail,
+    cid: sub.cid ?? media.cid ?? null,
+    parts: media.parts,
+    chapters: player?.chapters?.length ? player.chapters : media.chapters,
+    subtitleTracks: player?.tracks?.length ? player.tracks : media.subtitleTracks,
+    actualFormat,
+  });
+  return saveMetadataArtifact(stem, payload as unknown as Record<string, unknown>, {
+    archive: { outDir, platform: 'bilibili', sourceId: media.id, cid: sub.cid ?? 0, force: opts.force },
+  }).path;
+}
+
 async function getBilibiliApiImpl(
   input: string, formatId: string | null, outDir: string,
   opts: DownloadOptions = {},
@@ -848,11 +881,17 @@ async function getBilibiliApiImpl(
     const uniquePaths = [...new Set(saved.map((item) => item.path!))];
     const bytes = uniquePaths.reduce((total, file) => total + statSync(file).size, 0);
     const allSkipped = saved.length === subtitle.subtitles.length && saved.every((item) => item.skipped === true);
+    const metadataFile = saveBiliMetadataIfRequested(
+      join(subTargetDir, subStem), probe.media!, sub, outDir, opts, { id: 'subtitle', label: '仅字幕' },
+    );
+    const itemMeta = mediaItemMeta(probe.media);
     const out = {
       source, path: subtitle.srt!, bytes, skipped: allSkipped, warnings,
       ...sidecarResult(subtitle, null), ...noChapters,
+      ...(metadataFile ? { metadataFile } : {}),
+      itemMeta,
     };
-    recordArtifacts(buildArtifacts(out, 'subtitle', opts), outDir, { subtitles: subtitle.subtitles });
+    recordArtifacts(buildArtifacts(out, 'subtitle', opts), outDir, { subtitles: subtitle.subtitles, item: itemMeta });
     return out;
   }
 
@@ -886,10 +925,14 @@ async function getBilibiliApiImpl(
           const sidecars = await saveSidecars(dest, loaded.sub, { ...opts, danmaku: false }, undefined, archive);
           if (opts.danmaku) sidecars.danmakuReason = '仅音频档下载时不取弹幕';
           const warnings = [...sidecarWarnings(sidecars)];
+          const metadataFile = saveBiliMetadataIfRequested(dest, loaded.probe.media!, loaded.sub, outDir, opts, { id: formatId });
+          const itemMeta = mediaItemMeta(loaded.probe.media);
           const out = {
             source, path: dest, bytes: statSync(dest).size, skipped: true, warnings, ...sidecars, ...noChapters,
+            ...(metadataFile ? { metadataFile } : {}),
+            itemMeta,
           };
-          recordArtifacts(buildArtifacts(out, formatId, opts), outDir, { subtitles: sidecars.subtitles });
+          recordArtifacts(buildArtifacts(out, formatId, opts), outDir, { subtitles: sidecars.subtitles, item: itemMeta });
           return out;
         }
         const sidecars = await saveSidecars(dest, loaded.sub, opts, undefined, archive);
@@ -904,12 +947,17 @@ async function getBilibiliApiImpl(
             : await saveCover(dest, loaded.probe.media!.thumbnail, loaded.probe.media!.source_url))
           : { cover: null, warnings: [] };
         const warnings = [...cover.warnings, ...sidecarWarnings(sidecars)];
+        const metadataFile = saveBiliMetadataIfRequested(dest, loaded.probe.media!, loaded.sub, outDir, opts, { id: formatId });
+        const itemMeta = mediaItemMeta(loaded.probe.media);
         const out = {
           source, path: dest, bytes: statSync(dest).size, skipped: true, ...cover, warnings, ...sidecars, ...noChapters,
+          ...(metadataFile ? { metadataFile } : {}),
+          itemMeta,
         };
         recordArtifacts(buildArtifacts(out, formatId, opts), outDir, {
           subtitles: sidecars.subtitles,
           chaptersEmbedded: fastHit.chaptersEmbedded,
+          item: itemMeta,
         });
         return out;
       } finally {
@@ -966,8 +1014,14 @@ async function getBilibiliApiImpl(
       if (opts.danmaku) sidecars.danmakuReason = '仅音频档下载时不取弹幕';
       if (noChapters.chapterReason) warnings.push(noChapters.chapterReason);
       warnings.push(...sidecarWarnings(sidecars));
-      const out = { source, path: dest, bytes: statSync(dest).size, skipped, warnings, ...sidecars, ...noChapters };
-      recordArtifacts(buildArtifacts(out, formatId, opts), outDir, { subtitles: sidecars.subtitles });
+      const metadataFile = saveBiliMetadataIfRequested(dest, probe.media!, sub, outDir, opts, fmt);
+      const itemMeta = mediaItemMeta(probe.media);
+      const out = {
+        source, path: dest, bytes: statSync(dest).size, skipped, warnings, ...sidecars, ...noChapters,
+        ...(metadataFile ? { metadataFile } : {}),
+        itemMeta,
+      };
+      recordArtifacts(buildArtifacts(out, formatId, opts), outDir, { subtitles: sidecars.subtitles, item: itemMeta });
       return out;
     };
     if (archivedMedia || (!opts.force && existsSync(dest))) return await finishAudio(true);
@@ -1028,13 +1082,18 @@ async function getBilibiliApiImpl(
     } else if (fmt.acodec === 'eac3') {
       warnings.push('已合入杜比全景声（ec-3）音轨；容器为 mkv，需要支持杜比解码的播放器');
     }
+    const metadataFile = saveBiliMetadataIfRequested(dest, probe.media!, sub, outDir, opts, fmt, player);
+    const itemMeta = mediaItemMeta(probe.media);
     const out = {
       source, path: dest, bytes: statSync(dest).size, skipped: !parts, ...cover, warnings,
       ...sidecars, ...chapters,
+      ...(metadataFile ? { metadataFile } : {}),
+      itemMeta,
     };
     recordArtifacts(buildArtifacts(out, formatId, opts), outDir, {
       subtitles: sidecars.subtitles,
       chaptersEmbedded: chapters.chapterStatus === 'embedded',
+      item: itemMeta,
     });
     return out;
   };

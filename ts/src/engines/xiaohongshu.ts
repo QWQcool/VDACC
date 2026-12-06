@@ -410,6 +410,17 @@ export function buildNoteMetadata(info: XhsNoteInfo) {
   };
 }
 
+function xhsItemMeta(info: XhsNoteInfo) {
+  return {
+    title: info.title || info.displayTitle || undefined,
+    author: info.author || undefined,
+    desc: info.desc || undefined,
+    tags: info.tags.length ? [...info.tags] : undefined,
+    sourceUrl: info.noteId ? `${HOST}/explore/${info.noteId}` : info.sourceUrl,
+    publishedAt: info.publishedAt ?? null,
+  };
+}
+
 function hostOf(raw: string): string {
   try { return new URL(raw).hostname.toLowerCase(); } catch { return ''; }
 }
@@ -653,6 +664,7 @@ async function saveNoteOnly(info: XhsNoteInfo, outDir: string, opts: DownloadOpt
     noteFile: notePath,
     metadataFile: metaPath,
     warnings: [] as string[],
+    itemMeta: xhsItemMeta(info),
   };
 }
 
@@ -730,6 +742,7 @@ async function getXiaohongshuImpl(
         noteFile: notePath,
         metadataFile: metaPath,
         ...cover,
+        itemMeta: xhsItemMeta(info),
       };
     } finally {
       releaseDest(dest);
@@ -793,6 +806,7 @@ async function getXiaohongshuImpl(
       imageBytes,
       noteFile: notePath,
       metadataFile: metaPath,
+      itemMeta: xhsItemMeta(info),
     };
     if (failures.length) throw new GalleryImageError(result, failures);
     return result;
