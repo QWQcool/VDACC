@@ -12,7 +12,7 @@
 | **长视频** | B 站视频 / 分 P / 番剧（最高 4K、Hi-Res FLAC / 杜比音轨、同 P 多轨多格式字幕 `srt/txt/json`、XML/ASS 弹幕、章节封装、收藏夹与合集列表） |
 | **音乐** | 网易云 / QQ 音乐 / 酷我 / 酷狗（跨平台关键词搜索、专辑与歌单分页、歌词与翻译歌词单独下载、严格音质核对） |
 | **直链与通用兜底** | L2 直链与 m3u8 嗅探；其余站点由可选组件 `yt-dlp` 兜底（默认关闭，安装时校验 SHA256） |
-| **交付与调度** | `artifacts` 统一交付清单、`ts-archive.sqlite` 持久档案按件补缺、统一批量预览/分段入队/中断恢复、断点续传、限速与 1–4 并发 |
+| **交付与调度** | `artifacts` 统一交付清单、`ts-archive.sqlite` 持久档案按件补缺、下载预设与安全子目录/文件名模板、统一批量预览/分段入队/中断恢复、断点续传、限速与 1–4 并发 |
 
 ## 快速开始
 
@@ -65,6 +65,11 @@ bun ts/src/cli.ts batch "https://www.bilibili.com/video/BV15E411p7Da/" --parts 1
 bun ts/src/cli.ts search "晴天 live" --page 1 --page-size 5 --json
 bun ts/src/cli.ts get "<网易云歌曲链接>" --lyrics --lyrics-translate
 
+# 下载预设与目录/文件名模板（与 Web / MCP 共用，不破坏档案去重）
+bun ts/src/cli.ts presets list --json
+bun ts/src/cli.ts presets save my-study --name "学习归档" --format subtitle --sub-lang zh-CN,en-US --dir-template "{platform}/{author}"
+bun ts/src/cli.ts get "<url>" --preset bili-subs --dir-template "{year}/{platform}/{author}" --file-template "{date}_{title}"
+
 # 抖音商城选图与环境自检
 bun ts/src/cli.ts get "<商城分享链>" --images 1,3 --detail-images 2
 bun ts/src/cli.ts doctor
@@ -72,17 +77,18 @@ bun ts/src/cli.ts doctor
 
 ## 给 Agent 用（stdio MCP）
 
-`ts/src/mcp.ts` 通过行分隔 JSON-RPC 提供 **7 个工具**：
+`ts/src/mcp.ts` 通过行分隔 JSON-RPC 提供 **8 个工具**：
 
 | 工具 | 作用 |
 |---|---|
 | `search` | 并行搜索网易云 / QQ / 酷我 / 酷狗，返回可解析链接 |
 | `probe` | 只读解析链接、分 P、画质/音质档位与字幕轨 |
-| `get` | 执行下载，`wait_ms` 内完成直接返回 `artifacts` 路径，否则返回 `job_id` |
+| `get` | 执行下载（支持 `preset` / `dir_template` / `file_template`），`wait_ms` 内完成直接返回 `artifacts` 路径，否则返回 `job_id` |
 | `album` | 分页列出专辑、歌单、B 站收藏夹与合集（含 `hasMore` / `nextOffset`） |
 | `jobs` | 查询最近任务或单项状态、取消任务、按原选项或单张失败图片重试 |
 | `batch` | 多链接、分 P 范围与列表的预览、分段入队、续查、取消及按缺件重试 |
 | `read` | 分页读取授权输出目录内已登记的字幕、歌词、弹幕、小红书笔记正文与元数据文本（禁止任意路径） |
+| `presets` | 列出、查看、保存或删除内置与自定义下载预设（与 CLI / Web 共用） |
 
 桌面 Web 与 MCP 默认自动共享同一份本地后台与任务历史：提交任务的 Agent 退出后，后台继续执行，其他客户端可凭 `job_id` / `batch_id` 接手；空闲约 10 分钟自动退出，也可运行 `bun ts/src/mcp.ts --stop` 立即停止。如需显式指定后台，设置 `VDACC_BASE_URL` 与 `VDACC_TOKEN`。
 

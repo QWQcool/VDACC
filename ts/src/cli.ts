@@ -19,6 +19,7 @@ import { albumTracks as kugouAlbum, playlistTracks as kugouPlaylist, getKugou, p
 import { downloaderFor, musicDownloadPlatforms } from './engines/downloaders';
 import { canHandle as canSniff, getSniff, probeSniff } from './engines/sniff';
 import { loadConfig } from './core/config';
+import { applyPresetOptions, deletePreset, getPreset, listPresets, savePreset } from './core/presets';
 import { recordArtifacts } from './core/archive';
 import { buildArtifacts } from './core/artifacts';
 import { exitCodeFor, runDoctor } from './core/doctor';
@@ -47,6 +48,7 @@ const KNOWN_FLAGS = new Set([
   '--inspect-only', '--sub-lang', '--sub-format', '--chapters', '--force',
   '--parts', '--preview', '--max',
   '--images', '--detail-images',
+  '--preset', '--dir-template', '--file-template', '--name', '--desc',
   '--json', '--limit', '--album', '--playlist', '--offset', '--dry-run', '--format', '--cover',
   '--subs', '--danmaku', '--lyrics', '--lyrics-translate',
   '--status', '--offline', '--clear', '--renew', '--qr', '--timeout',
@@ -152,6 +154,67 @@ async function main() {
       if (has('--json')) console.log(JSON.stringify({ schema: 2, ok: false, groups: [], error }));
       else console.error(error.message);
       process.exit(error.code === 'bad_input' ? 2 : 1);
+    }
+  }
+  if (cmd === 'presets') {
+    const action = positional[0] || 'list';
+    try {
+      if (action === 'list') {
+        const presets = listPresets();
+        if (has('--json')) console.log(JSON.stringify({ ok: true, presets }, null, 2));
+        else {
+          for (const p of presets) {
+            const tag = p.builtin ? '[内置]' : '[自定义]';
+            console.log(`${p.id}\t${tag} ${p.name}${p.dirTemplate ? `\t目录:${p.dirTemplate}` : ''}${p.formatId ? `\t档位:${p.formatId}` : ''}`);
+          }
+        }
+        process.exit(0);
+      }
+      if (action === 'show' || action === 'get') {
+        const id = positional[1] || '';
+        const preset = getPreset(id);
+        if (!preset) throw new VdlError('not_found', `未找到预设：${id}`);
+        if (has('--json')) console.log(JSON.stringify({ ok: true, preset }, null, 2));
+        else console.log(JSON.stringify(preset, null, 2));
+        process.exit(0);
+      }
+      if (action === 'save') {
+        const id = positional[1] || '';
+        const base = cliOptions(argv);
+        const saved = savePreset({
+          id,
+          name: flag('--name') || id,
+          description: flag('--desc') || undefined,
+          formatId: formatId || undefined,
+          cover: base.cover,
+          subs: base.subs,
+          subLang: base.subLang,
+          subLangs: base.subLangs,
+          subFormats: base.subFormats,
+          chapters: base.chapters,
+          danmaku: base.danmaku,
+          lyricsOnly: base.lyricsOnly,
+          lyricsTranslate: base.lyricsTranslate,
+          dirTemplate: base.dirTemplate,
+          fileTemplate: base.fileTemplate,
+        });
+        if (has('--json')) console.log(JSON.stringify({ ok: true, preset: saved }, null, 2));
+        else console.log(`已保存预设 ${saved.id}（${saved.name}）`);
+        process.exit(0);
+      }
+      if (action === 'delete') {
+        const id = positional[1] || '';
+        const removed = deletePreset(id);
+        if (has('--json')) console.log(JSON.stringify({ ok: true, id, removed }, null, 2));
+        else console.log(removed ? `已删除预设 ${id}` : `未找到自定义预设 ${id}`);
+        process.exit(removed ? 0 : 1);
+      }
+      throw new VdlError('bad_input', 'presets 子命令支持 list / show <id> / save <id> / delete <id>');
+    } catch (err) {
+      const body = fail('cli', 'ts', err);
+      if (has('--json')) console.log(JSON.stringify(body, null, 2));
+      else console.error(body.error?.message || String(err));
+      process.exit(1);
     }
   }
   if (cmd === 'doctor') {
@@ -273,10 +336,11 @@ if (cmd === 'auth') {
 
   const url = positional[0];
   if (!url || !['probe', 'get', 'batch'].includes(cmd)) {
-    console.error('用法: bun src/cli.ts probe|get <url> [--format id] [-o dir] [--limit 2M] [--json]'
+    console.error('用法: bun src/cli.ts probe|get <url> [--format id] [--preset id] [--dir-template tpl] [--file-template tpl] [-o dir] [--limit 2M] [--json]'
     + ' [--album|--playlist [--offset N]] [--inspect-only] [--subs] [--sub-lang 语言码[,语言码]] [--sub-format srt,txt,json] [--format subtitle] [--chapters] [--danmaku] [--force]'
     + ' [--lyrics [--lyrics-translate]] [--images 1,3] [--detail-images 2]'
-    + '\n      bun src/cli.ts batch <url...|urls> [--parts 1-10,15] [--offset N] [--max N] [--preview] [--format id] [-o dir] [--json]'
+    + '\n      bun src/cli.ts batch <url...|urls> [--parts 1-10,15] [--offset N] [--max N] [--preview] [--preset id] [--dir-template tpl] [--file-template tpl] [--format id] [-o dir] [--json]'
+    + '\n      bun src/cli.ts presets [list|show <id>|save <id> --name <名称> ...|delete <id>] [--json]'
     + '\n      bun src/cli.ts search "<关键词>" [--platform all|netease|qq|kuwo|kugou] [--page N] [--page-size N] [--json]');
     process.exit(2);
   }
@@ -301,7 +365,6 @@ if (cmd === 'auth') {
 
   try {
     const opts = cliOptions(argv);
-    const lyricOptions = { lyricsOnly: opts.lyricsOnly, translateLyrics: opts.lyricsTranslate, force: opts.force };
     if (has('--inspect-only') || formatId === 'subtitle' || opts.subLang || opts.subLangs?.length || opts.subFormats?.length || opts.chapters) requireBili(url);
     if (has('--inspect-only') && cmd !== 'probe') throw new VdlError('bad_input', '--inspect-only 只用于 probe，单取字幕请用 get --format subtitle');
     if (cmd === 'probe') {
@@ -318,55 +381,65 @@ if (cmd === 'auth') {
       selection: { imageIndices?: number[]; detailIndices?: number[] } = {},
       warnSidecarScope = true,
     ) {
+      const resolvedPreset = applyPresetOptions(reqFormat, dlOpts);
+      const activeFormat = resolvedPreset.formatId;
+      const activeOpts = resolvedPreset.options;
+      if (activeFormat === 'subtitle' || activeOpts.subLang || activeOpts.subLangs?.length || activeOpts.subFormats?.length || activeOpts.chapters) {
+        requireBili(targetUrl);
+      }
       const resolvedTarget = await resolveTarget(targetUrl);
       const platform = resolvedTarget.platform;
       const target = resolvedTarget.target;
       const selecting = !!(selection.imageIndices || selection.detailIndices);
       if (selecting && !['douyin-shop', 'douyin', 'xiaohongshu'].includes(platform)) throw new VdlError('bad_input', '选图只支持图集或商城商品');
-      const dlLyrics = { lyricsOnly: dlOpts.lyricsOnly, translateLyrics: dlOpts.lyricsTranslate, force: dlOpts.force };
+      const dlLyrics = {
+        lyricsOnly: activeOpts.lyricsOnly, translateLyrics: activeOpts.lyricsTranslate, force: activeOpts.force,
+        dirTemplate: activeOpts.dirTemplate, fileTemplate: activeOpts.fileTemplate,
+      };
+      const tplOpts = { dirTemplate: activeOpts.dirTemplate, fileTemplate: activeOpts.fileTemplate };
       if (['douyin', 'douyin-shop', 'xiaohongshu', 'bilibili', 'netease', 'qq', 'kuwo', 'kugou'].includes(platform)) {
-        if (warnSidecarScope && (dlOpts.subs || dlOpts.danmaku) && platform !== 'bilibili') {
+        if (warnSidecarScope && (activeOpts.subs || activeOpts.danmaku) && platform !== 'bilibili') {
           console.error(`--subs / --danmaku 目前只支持 B站，${platform} 会忽略这些参数`);
         }
-        if (warnSidecarScope && (dlOpts.lyricsOnly || dlOpts.lyricsTranslate) && platform !== 'netease') {
+        if (warnSidecarScope && (activeOpts.lyricsOnly || activeOpts.lyricsTranslate) && platform !== 'netease') {
           console.error(`--lyrics / --lyrics-translate 目前只支持网易云，${platform} 会忽略`);
         }
         const out = platform === 'douyin'
-          ? await getDouyin(target, reqFormat, outDir, { ...dlOpts, ...selection })
+          ? await getDouyin(target, activeFormat, outDir, { ...activeOpts, ...selection })
           : platform === 'douyin-shop'
-            ? await getShop(target, reqFormat, outDir, selection)
+            ? await getShop(target, activeFormat, outDir, { ...selection, dirTemplate: activeOpts.dirTemplate })
             : platform === 'xiaohongshu'
-              ? await getXiaohongshu(target, reqFormat, outDir, { ...dlOpts, ...selection })
+              ? await getXiaohongshu(target, activeFormat, outDir, { ...activeOpts, ...selection })
               : platform === 'netease'
-              ? await getNetease(targetUrl, reqFormat, outDir, dlLyrics)
+              ? await getNetease(targetUrl, activeFormat, outDir, dlLyrics)
               : platform === 'qq'
-                ? await getQQ(targetUrl, reqFormat, outDir)
+                ? await getQQ(targetUrl, activeFormat, outDir, tplOpts)
                 : platform === 'kuwo'
-                  ? await getKuwo(targetUrl, reqFormat, outDir)
+                  ? await getKuwo(targetUrl, activeFormat, outDir, tplOpts)
                   : platform === 'kugou'
-                    ? await getKugou(targetUrl, reqFormat, outDir)
-                    : await getBilibiliApi(targetUrl, reqFormat, outDir, dlOpts);
-        const payload = downloadJson(out, reqFormat, dlOpts);
+                    ? await getKugou(targetUrl, activeFormat, outDir, tplOpts)
+                    : await getBilibiliApi(targetUrl, activeFormat, outDir, activeOpts);
+        const payload = downloadJson(out, activeFormat, activeOpts);
         recordArtifacts(payload.artifacts, outDir, {
           subtitles: (out as any).subtitles,
           chaptersEmbedded: (out as any).chapterStatus === 'embedded',
         });
-        return { platform, out, payload };
+        return { platform, out, payload, activeFormat, activeOpts };
       }
       if (platform === 'unsupported' && canSniff(targetUrl)) {
-        if (warnSidecarScope && (dlOpts.subs || dlOpts.danmaku)) {
+        if (warnSidecarScope && (activeOpts.subs || activeOpts.danmaku)) {
           console.error('--subs / --danmaku 只支持 B站，嗅探会忽略这些参数');
         }
-        const out = await getSniff(targetUrl, reqFormat, outDir);
-        const payload = downloadJson(out, reqFormat, dlOpts);
+        const out = await getSniff(targetUrl, activeFormat, outDir, tplOpts);
+        const payload = downloadJson(out, activeFormat, activeOpts);
         recordArtifacts(payload.artifacts, outDir);
-        return { platform, out, payload };
+        return { platform, out, payload, activeFormat, activeOpts };
       }
       if (platform === 'unsupported' && loadConfig().allowGeneric && genericInstalled()) {
-        const out = await getGeneric(targetUrl, reqFormat, outDir);
-        const payload = downloadJson(out, reqFormat, dlOpts);
+        const out = await getGeneric(targetUrl, activeFormat, outDir, tplOpts);
+        const payload = downloadJson(out, activeFormat, activeOpts);
         recordArtifacts(payload.artifacts, outDir);
-        return { platform, out, payload };
+        return { platform, out, payload, activeFormat, activeOpts };
       }
       throw new VdlError('engine_unavailable', `不支持的站点：${targetUrl}（可在设置里启用通用解析）`);
     }
@@ -491,6 +564,16 @@ if (cmd === 'auth') {
         take.forEach((t, i) => console.log(`  ${plan.offset + i + 1}. ${t.title}${t.author ? ` — ${t.author}` : ''}`));
         process.exit(0);
       }
+      const resolvedAlbum = applyPresetOptions(formatId, opts);
+      const albumFormat = resolvedAlbum.formatId;
+      const albumOpts = resolvedAlbum.options;
+      const albumLyrics = {
+        lyricsOnly: albumOpts.lyricsOnly,
+        translateLyrics: albumOpts.lyricsTranslate,
+        force: albumOpts.force,
+        dirTemplate: albumOpts.dirTemplate,
+        fileTemplate: albumOpts.fileTemplate,
+      };
       let ok = 0;
       const failed: string[] = [];
       const tracks: Array<{ title: string; ok: boolean; artifacts: ReturnType<typeof downloadJson>['artifacts']; error?: unknown }> = [];
@@ -500,11 +583,11 @@ if (cmd === 'auth') {
         try {
           // 批量里的每条也走**各自平台**的引擎（表见 engines/downloaders.ts）。
           // 2026-11-16 这里曾经写死「不是网易云就是 QQ」，酷狗歌单 20 首全失败。
-          const out = await downloader(track.url, formatId, outDir, lyricOptions);
-          recordArtifacts(buildArtifacts(out, formatId, opts), outDir);
+          const out = await downloader(track.url, albumFormat, outDir, albumLyrics);
+          recordArtifacts(buildArtifacts(out, albumFormat, albumOpts), outDir);
           ok += 1;
           if (json) {
-            tracks.push({ title: track.title, ...downloadJson(out, formatId, opts) });
+            tracks.push({ title: track.title, ...downloadJson(out, albumFormat, albumOpts) });
             continue;
           }
           console.log(`  ${out.skipped ? '已存在' : '完成'} ${out.path} ` +
@@ -529,7 +612,7 @@ if (cmd === 'auth') {
     }
 
     try {
-      const { platform, out, payload } = await downloadSingleTarget(url, formatId, opts, selection, true);
+      const { platform, out, payload, activeFormat, activeOpts } = await downloadSingleTarget(url, formatId, opts, selection, true);
       if (['douyin', 'douyin-shop', 'xiaohongshu', 'bilibili', 'netease', 'qq', 'kuwo', 'kugou'].includes(platform)) {
         if (has('--json')) {
           console.log(JSON.stringify(payload, null, 2));
@@ -549,7 +632,7 @@ if (cmd === 'auth') {
           }
           if ('actualFormat' in out && out.actualFormat) console.log(`音质 ${out.actualFormat.label}（${out.actualFormat.ext}）`);
           if ('warnings' in out) for (const warning of out.warnings) console.error(`提示：${warning}`);
-          if (wantsSubtitles(opts, formatId) && 'srtStatus' in out && (out as any).srtStatus !== 'unsupported') {
+          if (wantsSubtitles(activeOpts, activeFormat) && 'srtStatus' in out && (out as any).srtStatus !== 'unsupported') {
             if ('subtitles' in out && Array.isArray((out as any).subtitles) && (out as any).subtitles.length > 1) {
               for (const sub of (out as any).subtitles) {
                 if (sub.status === 'saved') {
@@ -569,7 +652,7 @@ if (cmd === 'auth') {
               }
             }
           }
-          if (has('--danmaku') && 'danmakuSupported' in out && (out as any).danmakuSupported !== null) {
+          if (activeOpts.danmaku && 'danmakuSupported' in out && (out as any).danmakuSupported !== null) {
             const dm = out as any;
             if (dm.danmakuSupported === false) console.log('弹幕：番剧的弹幕暂不支持');
             else if (dm.danmaku) {

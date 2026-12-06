@@ -10,6 +10,7 @@ import { planAlbum } from './core/album';
 import { normalizeSubtitleOptions, requireBili, wantsSubtitles } from './core/bili_options';
 import { DownloadCancelled } from './core/cancel';
 import { loadConfig, saveConfig } from './core/config';
+import { applyPresetOptions, deletePreset, listPresets, savePreset } from './core/presets';
 import { fail, VdlError } from './core/errors';
 import { fetchMediaStream, jailedPath, originAllowed } from './core/security';
 import { writeJsonAtomic } from './core/storage';
@@ -193,21 +194,22 @@ async function downloadUrl(url: string, formatId: string,
     throw new VdlError('bad_input', '选图只支持图集或商城商品');
   }
   url = resolved.target;
+  const tplOpts = { dirTemplate: opts.dirTemplate, fileTemplate: opts.fileTemplate };
   switch (resolved.platform) {
     case 'douyin': return getDouyin(url, formatId, OUT, opts);
     case 'douyin-shop': return getShop(url, formatId, OUT, opts);
     case 'xiaohongshu': return getXiaohongshu(url, formatId, OUT, opts);
     case 'netease': return getNetease(url, formatId, OUT, {
-      lyricsOnly: opts.lyricsOnly, translateLyrics: opts.lyricsTranslate, force: opts.force,
+      lyricsOnly: opts.lyricsOnly, translateLyrics: opts.lyricsTranslate, force: opts.force, ...tplOpts,
     });
-    case 'qq': return getQQ(url, formatId, OUT);
-    case 'kuwo': return getKuwo(url, formatId, OUT);
-    case 'kugou': return getKugou(url, formatId, OUT);
+    case 'qq': return getQQ(url, formatId, OUT, tplOpts);
+    case 'kuwo': return getKuwo(url, formatId, OUT, tplOpts);
+    case 'kugou': return getKugou(url, formatId, OUT, tplOpts);
     case 'bilibili': return getBilibiliApi(url, formatId, OUT, opts);
     default: {
-      if (canSniff(url)) return getSniff(url, formatId, OUT);
+      if (canSniff(url)) return getSniff(url, formatId, OUT, tplOpts);
       if (loadConfig().allowGeneric && genericInstalled()) {
-        return getGeneric(url, formatId, OUT);
+        return getGeneric(url, formatId, OUT, tplOpts);
       }
       throw new VdlError('engine_unavailable', `暂不支持这个站点: ${url}`,
         '在设置里启用通用解析并下载组件');
@@ -238,6 +240,9 @@ function createJob(opts: JobRequest): Job {
     ...(opts.lyricsOnly ? { lyricsOnly: true } : {}),
     ...(opts.lyricsTranslate ? { lyricsTranslate: true } : {}),
     ...(opts.force ? { force: true } : {}),
+    ...(opts.preset ? { preset: opts.preset } : {}),
+    ...(opts.dirTemplate ? { dirTemplate: opts.dirTemplate } : {}),
+    ...(opts.fileTemplate ? { fileTemplate: opts.fileTemplate } : {}),
     ...shopSelection(opts),
   };
 }
@@ -401,6 +406,7 @@ async function runJob(job: Job): Promise<void> {
         cover: job.cover, subs: job.subs, danmaku: job.danmaku,
         subLang: job.subLang, subLangs: job.subLangs, subFormats: job.subFormats, chapters: job.chapters,
         lyricsOnly: job.lyricsOnly, lyricsTranslate: job.lyricsTranslate, force: job.force,
+        preset: job.preset, dirTemplate: job.dirTemplate, fileTemplate: job.fileTemplate,
         imageIndices: job.imageIndices, detailIndices: job.detailIndices, imageKeys: job.imageKeys,
       }), {
         cancelled: () => !!job.cancelRequested,
@@ -1039,6 +1045,23 @@ export function startServer(opts: ServeOptions = {}) {
       return json({ ok: false, error: { code: 'bad_input', message: '只支持 GET/PATCH' } }, 405);
     }
 
+    if (path === '/api/presets') {
+      if (req.method === 'GET') return json({ ok: true, presets: listPresets() });
+      if (req.method === 'POST') {
+        const body = await req.json().catch(() => null);
+        const preset = savePreset(body);
+        return json({ ok: true, preset, presets: listPresets() }, 201);
+      }
+      return json({ ok: false, error: { code: 'bad_input', message: '只支持 GET/POST' } }, 405);
+    }
+
+    const presetDelMatch = /^\/api\/presets\/([a-z0-9][a-z0-9_-]{0,47})$/.exec(path);
+    if (presetDelMatch && req.method === 'DELETE') {
+      const removed = deletePreset(presetDelMatch[1]);
+      if (!removed) return json({ ok: false, error: { code: 'not_found', message: '未找到自定义预设' } }, 404);
+      return json({ ok: true, removed: true, presets: listPresets() });
+    }
+
     if (path === '/api/jobs' && req.method === 'GET') {
       return json({ ok: true, jobs: order.map((id) => jobs.get(id)), warnings: persistenceWarning ? [persistenceWarning] : [] });
     }
@@ -1054,29 +1077,37 @@ export function startServer(opts: ServeOptions = {}) {
         throw new VdlError('bad_input', '每次提交 1–20 个有效档位');
       }
       const subOpts = normalizeSubtitleOptions(body.subLang, body.subLangs, body.subFormats);
-      if (subOpts.subLang || subOpts.subLangs?.length || subOpts.subFormats?.length
-        || body.chapters === true || ids.includes('subtitle')) {
-        requireBili(target);
-      }
-      // 附属产物开关：只认显式 true，避免字符串 "false" 之类被当成开启
-      const opts = {
-        cover: body.cover === true,
-        subs: wantsSubtitles({ subs: body.subs === true, ...subOpts }),
+      // 附属产物开关：未传时保持 undefined 以便回退预设，传显式布尔时覆盖预设
+      const rawOpts: DownloadOptions = {
+        ...(body.cover === true ? { cover: true } : body.cover === false ? { cover: false } : {}),
+        ...(body.subs === true ? { subs: true } : body.subs === false ? { subs: false } : {}),
         ...subOpts,
-        chapters: body.chapters === true,
-        danmaku: body.danmaku === true,
-        // 网易云歌词：`lyricsOnly` 让这个任务只产 .lrc（不下载音频）
-        lyricsOnly: body.lyricsOnly === true,
-        lyricsTranslate: body.lyricsTranslate === true,
+        ...(body.chapters === true ? { chapters: true } : body.chapters === false ? { chapters: false } : {}),
+        ...(body.danmaku === true ? { danmaku: true } : body.danmaku === false ? { danmaku: false } : {}),
+        ...(body.lyricsOnly === true ? { lyricsOnly: true } : body.lyricsOnly === false ? { lyricsOnly: false } : {}),
+        ...(body.lyricsTranslate === true ? { lyricsTranslate: true } : body.lyricsTranslate === false ? { lyricsTranslate: false } : {}),
         ...(body.force === true ? { force: true } : {}),
+        ...(typeof body.preset === 'string' && body.preset.trim() ? { preset: body.preset.trim() } : {}),
+        ...(body.dirTemplate !== undefined ? { dirTemplate: body.dirTemplate } : {}),
+        ...(body.fileTemplate !== undefined ? { fileTemplate: body.fileTemplate } : {}),
         ...shopSelection(body),
       };
+      const resolvedJobs = [...new Set(ids)].map((id) => applyPresetOptions(id || null, rawOpts));
+      for (const item of resolvedJobs) {
+        const o = item.options;
+        if (o.subLang || o.subLangs?.length || o.subFormats?.length || o.chapters === true || item.formatId === 'subtitle') {
+          requireBili(target);
+        }
+      }
       // 显示名：批量入口（专辑/歌单/收藏夹/分P）已经知道标题，带上它任务卡才不是一串 id
       const name = displayName(body.name);
-      if (ids.length > 1 && (opts.imageIndices || opts.detailIndices)) {
+      if (ids.length > 1 && (rawOpts.imageIndices || rawOpts.detailIndices)) {
         throw new VdlError('bad_input', '选图时只需一个任务，同时下载视频或配乐可指定对应档位');
       }
-      const created = submitJobs([...new Set(ids)].map((formatId) => ({ url: target, formatId, name, ...opts })), body.force === true);
+      const created = submitJobs(
+        resolvedJobs.map((item) => ({ url: target, formatId: item.formatId || '', name, ...item.options })),
+        body.force === true,
+      );
       return json({
         ok: true, jobs: created.created, reused: created.reused.map((j) => j.id),
         job: created.created[0] || created.reused[0],

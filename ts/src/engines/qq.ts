@@ -26,6 +26,7 @@ import { VdlError } from '../core/errors';
 import { httpHint, platformCodeHint } from '../core/hints';
 import { UA, request } from '../core/http';
 import { safeName } from '../core/naming';
+import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import { report } from '../core/progress';
 import { throttle } from '../core/rate';
 import { verifyFlacFile } from '../core/audio';
@@ -397,7 +398,10 @@ async function fetchLyric(mid: string): Promise<string> {
  * 下载单曲。流程与网易云一致：流式落盘（.part）→ 封面/标签同一次 ffmpeg 写入 →
  * 失败就把原始音频改名留着，不因为“标签写不进去”丢掉已经下好的内容。
  */
-async function getQQImpl(input: string, formatId: string | null, outDir: string) {
+async function getQQImpl(
+  input: string, formatId: string | null, outDir: string,
+  opts: { dirTemplate?: string; fileTemplate?: string } = {},
+) {
   const probe = await probeQQ(input);
   // 显式点名了档位就不能换：静默降级会让用户以为拿到的是 320K，实际是 128K。
   // 与 N02「缺档位改为显式 no_stream」保持一致。
@@ -418,9 +422,17 @@ async function getQQImpl(input: string, formatId: string | null, outDir: string)
   const cached = urlCache().get(fmt.id);
   if (!cached) throw new VdlError('no_stream', '该档位没有可用地址');
 
-  mkdirSync(outDir, { recursive: true });
-  const dest = reserveDest(outDir,
-    `${probe.media!.id}_${safeName(probe.media!.title)}_${safeName(fmt.label, 16, fmt.id)}.${cached.ext}`);
+  const songVars = {
+    platform: 'qq', author: probe.media!.author, title: probe.media!.title,
+    id: probe.media!.id, format: fmt.label,
+  };
+  const targetDir = resolveTemplateDir(outDir, opts.dirTemplate, songVars);
+  const stem = resolveTemplateStem(
+    opts.fileTemplate,
+    songVars,
+    `${probe.media!.id}_${safeName(probe.media!.title)}_${safeName(fmt.label, 16, fmt.id)}`,
+  );
+  const dest = reserveDest(targetDir, `${stem}.${cached.ext}`);
   try {
   if (existsSync(dest)) {
     await verifyFlacFile(dest, fmt.ext);

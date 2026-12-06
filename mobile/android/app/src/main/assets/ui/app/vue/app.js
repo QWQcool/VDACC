@@ -56,7 +56,18 @@ createApp({
       albumTracks.value.length > 0 && checkedTracks.value.length === albumTracks.value.length);
     const settingsOpen = ref(false);
     const sOutDir = ref('');
+    const sDirTemplate = ref('');
+    const sFileTemplate = ref('');
     const sTheme = ref('light');
+    // 下载预设：与 CLI / MCP 共用后端 `/api/presets`（端上无此端点时保持空数组）
+    const presets = ref([]);
+    const selectedPreset = ref('');
+    const pId = ref('');
+    const pName = ref('');
+    const pFormat = ref('');
+    const pDirTemplate = ref('');
+    const pFileTemplate = ref('');
+    const presetBusy = ref(false);
     // 限速用 MB/s 呈现（后端是字节/秒）；空串 = 不限速
     const sLimitRateMB = ref('');
     const sConcurrency = ref(1);
@@ -422,7 +433,10 @@ createApp({
             headers: { 'Content-Type': 'application/json' },
             // 档位留空 = 用引擎推荐档；资源开关沿用账号面板里的全局偏好
             // name：收藏夹/合集条目带标题，任务卡才显示「某视频」而不是内部 id
-            body: { url: item.url, formatIds: [''], name: item.title, ...enabledSidecars('bilibili') },
+            body: {
+              url: item.url, formatIds: [''], name: item.title, ...enabledSidecars('bilibili'),
+              ...(selectedPreset.value ? { preset: selectedPreset.value } : {}),
+            },
           });
           if (data.ok) {
             for (const job of data.jobs || []) upsert(job);
@@ -672,12 +686,14 @@ createApp({
             parts: parts.map((p) => p.index),
             formatId: formatIds[0],
             ...optionRows[0],
+            ...(selectedPreset.value ? { preset: selectedPreset.value } : {}),
             ...(forceCheck.value ? { force: true } : {}),
           });
         }
       }
       const requests = parts.map(part => ({
         url: part.url || media.source_url, name: part.title, formatIds, ...buildOpts(part),
+        ...(selectedPreset.value ? { preset: selectedPreset.value } : {}),
       }));
       return submitDownloads(requests);
     }
@@ -686,6 +702,7 @@ createApp({
       if (submitting.value || busy.value) return;
       const requests = [];
       const platform = result.value?.platform;
+      const presetOpt = selectedPreset.value ? { preset: selectedPreset.value } : {};
       const sidecars = {
         cover: withCover.value && ['douyin', 'bilibili', 'xiaohongshu'].includes(platform),
         subs: withSubs.value && platform === 'bilibili',
@@ -700,6 +717,7 @@ createApp({
             url: track.url,
             formatIds: [''],
             name: track.author ? `${track.author} - ${track.title}` : track.title,
+            ...presetOpt,
           });
         }
       } else if (result.value && selected.value.length) {
@@ -710,6 +728,7 @@ createApp({
             url: result.value.media.source_url || url.value,
             ...(hasGallery.value ? shopRequest() : { formatIds: [...selected.value] }),
             ...sidecars,
+            ...presetOpt,
           });
         }
       }
@@ -879,12 +898,111 @@ createApp({
         : t('notInstalled');
     }
 
+    async function loadPresets() {
+      const data = await api('/api/presets');
+      if (data.ok && Array.isArray(data.presets)) presets.value = data.presets;
+    }
+
+    // 切换预设时立即同步可见开关与档位，避免页面上勾着旧开关把预设静默覆盖掉
+    function onPresetChange() {
+      const p = presets.value.find((x) => x.id === selectedPreset.value);
+      if (!p) return;
+      if (p.cover !== undefined) {
+        withCover.value = !!p.cover;
+        applySidecarsToAll('cover');
+      }
+      if (p.subs !== undefined) {
+        withSubs.value = !!p.subs;
+        applySidecarsToAll('subs');
+      }
+      if (p.danmaku !== undefined) {
+        withDanmaku.value = !!p.danmaku;
+        applySidecarsToAll('danmaku');
+      }
+      if (p.chapters !== undefined) withChapters.value = !!p.chapters;
+      if (p.lyricsTranslate !== undefined) withLyricsTranslate.value = !!p.lyricsTranslate;
+      if (Array.isArray(p.subFormats) && p.subFormats.length) subFormats.value = [...p.subFormats];
+      const langs = Array.isArray(p.subLangs) && p.subLangs.length
+        ? [...p.subLangs]
+        : (p.subLang ? [p.subLang] : []);
+      if (langs.length) {
+        batchLanguages.value = langs;
+        for (const part of result.value?.media?.parts || []) {
+          const opts = optOf(part.index);
+          partOpts.value[part.index] = { ...opts, subLangs: [...langs], subs: true };
+        }
+      }
+      if (p.formatId && result.value) {
+        const hit = (result.value.formats || []).find((f) => f.id === p.formatId && f.available);
+        if (hit) {
+          if (hasGallery.value && p.formatId === 'note') {
+            shopPicks.value = {};
+            selected.value = ['note'];
+          } else {
+            selected.value = [hit.id];
+          }
+        }
+      }
+    }
+
+    async function createPreset() {
+      if (presetBusy.value) return;
+      presetBusy.value = true;
+      settingsError.value = '';
+      try {
+        const body = {
+          id: pId.value.trim(),
+          name: pName.value.trim(),
+          ...(pFormat.value.trim() ? { formatId: pFormat.value.trim() } : {}),
+          ...(pDirTemplate.value.trim() ? { dirTemplate: pDirTemplate.value.trim() } : {}),
+          ...(pFileTemplate.value.trim() ? { fileTemplate: pFileTemplate.value.trim() } : {}),
+          ...(withCover.value ? { cover: true } : {}),
+          ...(withSubs.value ? { subs: true } : {}),
+          ...(withDanmaku.value ? { danmaku: true } : {}),
+          ...(withChapters.value ? { chapters: true } : {}),
+          ...(withLyricsTranslate.value ? { lyricsTranslate: true } : {}),
+        };
+        const data = await api('/api/presets', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body,
+        });
+        if (!data.ok) { settingsError.value = errorText(data); return; }
+        if (Array.isArray(data.presets)) presets.value = data.presets;
+        pId.value = '';
+        pName.value = '';
+        pFormat.value = '';
+        pDirTemplate.value = '';
+        pFileTemplate.value = '';
+        message.value = t('presetSaved');
+      } finally {
+        presetBusy.value = false;
+      }
+    }
+
+    async function removePreset(id) {
+      if (presetBusy.value) return;
+      presetBusy.value = true;
+      settingsError.value = '';
+      try {
+        const data = await api(`/api/presets/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        if (!data.ok) { settingsError.value = errorText(data); return; }
+        if (Array.isArray(data.presets)) presets.value = data.presets;
+        if (selectedPreset.value === id) selectedPreset.value = '';
+        message.value = t('presetDeleted');
+      } finally {
+        presetBusy.value = false;
+      }
+    }
+
     async function openSettings() {
       const data = await api('/api/settings');
       if (!data.ok) { message.value = t('notSupported'); return; }
       settingsError.value = '';
       const s = data.settings || {};
       sOutDir.value = s.outDir || '';
+      sDirTemplate.value = s.dirTemplate || '';
+      sFileTemplate.value = s.fileTemplate || '';
       sTheme.value = s.theme || 'light';
       sLimitRateMB.value = s.limitRate
         ? String(Number((s.limitRate / 1048576).toFixed(2)))
@@ -894,6 +1012,7 @@ createApp({
       await refreshComponents();
       // 在线校验要打三个站点，别阻塞面板打开
       loadAuth();
+      loadPresets();
       settingsOpen.value = true;
 
     }
@@ -911,7 +1030,10 @@ createApp({
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: {
-          outDir: sOutDir.value.trim(), theme: sTheme.value,
+          outDir: sOutDir.value.trim(),
+          dirTemplate: sDirTemplate.value.trim(),
+          fileTemplate: sFileTemplate.value.trim(),
+          theme: sTheme.value,
           concurrency: sConcurrency.value, allowGeneric: sGeneric.value,
           limitRate: limitBytes,
         },
@@ -1306,6 +1428,7 @@ createApp({
       }
       // 右栏要显示组件状态，挂载时就查一次（不必等用户打开设置）
       refreshComponents();
+      loadPresets();
       // 剪贴板监听：只在用户上次明确打开过时才恢复
       initClipWatch();
       if (batchesSupported.value) {
@@ -1349,7 +1472,8 @@ createApp({
       musicSites, searchOpen, searchQuery, searchPlatform, searchBusy, searchError, searchResult, searchMusic, selectSong,
       withCover, withSubs, withDanmaku, withLyricsTranslate, size, statusLabel, dur,
       connected, outDir, limitRate, rateText, platformClass, jobName,
-      settingsOpen, sOutDir, sTheme, sLimitRateMB, sConcurrency, sGeneric,
+      settingsOpen, sOutDir, sDirTemplate, sFileTemplate, sTheme, sLimitRateMB, sConcurrency, sGeneric,
+      presets, selectedPreset, onPresetChange, pId, pName, pFormat, pDirTemplate, pFileTemplate, presetBusy, createPreset, removePreset,
       compStatus, compBusy, previewUrl, previewAudioUrl, videoEl, audioEl, syncPreviewAudio,
       authRows, authBusy, loadAuth, loginSite, authBadge, authText, renewInfo, loadRenew,
       qrOpen, qrSites, qrSite, qrImage, qrState, qrMessage,

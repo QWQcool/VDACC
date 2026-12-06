@@ -23,6 +23,7 @@ import {
 } from '../core/gallery';
 import { UA } from '../core/http';
 import { safeName } from '../core/naming';
+import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import { operationState, scopedOperation } from '../core/operation';
 import { firstUrl } from '../core/platform';
 import { report } from '../core/progress';
@@ -626,9 +627,13 @@ function writeTextIfChanged(path: string, text: string, force = false): boolean 
   return false;
 }
 
-async function saveNoteOnly(info: XhsNoteInfo, outDir: string, force = false) {
-  mkdirSync(outDir, { recursive: true });
-  const stem = `${info.noteId}_${safeName(info.displayTitle)}`;
+async function saveNoteOnly(info: XhsNoteInfo, outDir: string, opts: DownloadOptions = {}) {
+  const force = opts.force === true;
+  const vars = {
+    platform: 'xiaohongshu', author: info.author, title: info.displayTitle, id: info.noteId, format: 'note',
+  };
+  const targetDir = resolveTemplateDir(outDir, opts.dirTemplate, vars);
+  const stem = resolveTemplateStem(opts.fileTemplate, vars, `${info.noteId}_${safeName(info.displayTitle)}`);
   const archivedNote = !force
     ? findArchivedArtifact({ platform: 'xiaohongshu', sourceId: info.noteId, kind: 'note', actualFormat: 'note', outDir })
     : null;
@@ -636,8 +641,8 @@ async function saveNoteOnly(info: XhsNoteInfo, outDir: string, force = false) {
     ? findArchivedArtifact({ platform: 'xiaohongshu', sourceId: info.noteId, kind: 'metadata', actualFormat: 'metadata', outDir })
     : null;
 
-  const notePath = archivedNote ? archivedNote.path : join(outDir, `${stem}.note.txt`);
-  const metaPath = archivedMeta ? archivedMeta.path : join(outDir, `${stem}.metadata.json`);
+  const notePath = archivedNote ? archivedNote.path : join(targetDir, `${stem}.note.txt`);
+  const metaPath = archivedMeta ? archivedMeta.path : join(targetDir, `${stem}.metadata.json`);
   const noteSkipped = archivedNote ? true : writeTextIfChanged(notePath, formatNoteText(info), force);
   const metaSkipped = archivedMeta ? true : writeTextIfChanged(metaPath, JSON.stringify(buildNoteMetadata(info), null, 2) + '\n', force);
   return {
@@ -666,7 +671,7 @@ async function getXiaohongshuImpl(
 
   // 仅取笔记正文与元数据（零图片/视频流量）
   if (formatId === 'note' && !sel.imageIndices) {
-    return saveNoteOnly(info, outDir, opts.force === true);
+    return saveNoteOnly(info, outDir, opts);
   }
 
   // 视频笔记
@@ -684,15 +689,20 @@ async function getXiaohongshuImpl(
     const stream = info.videos.find((v) => v.id === fmt.id);
     if (!stream?.urls.length) throw new VdlError('no_stream', '该视频档位没有可用地址');
 
-    mkdirSync(outDir, { recursive: true });
-    const baseStem = `${info.noteId}_${safeName(info.displayTitle)}`;
-    const videoStem = `${baseStem}_${safeName(fmt.label, 16, fmt.id)}`;
+    const videoVars = {
+      platform: 'xiaohongshu', author: info.author, title: info.displayTitle, id: info.noteId, format: fmt.label,
+    };
+    const targetDir = resolveTemplateDir(outDir, opts.dirTemplate, videoVars);
+    const baseStem = resolveTemplateStem(opts.fileTemplate, videoVars, `${info.noteId}_${safeName(info.displayTitle)}`);
+    const videoStem = opts.fileTemplate
+      ? baseStem
+      : `${baseStem}_${safeName(fmt.label, 16, fmt.id)}`;
     const archived = !opts.force
       ? findArchivedArtifact({ platform: 'xiaohongshu', sourceId: info.noteId, kind: 'video', actualFormat: fmt.id, outDir })
       : null;
     const dest = archived
       ? reserveDest(dirname(archived.path), basename(archived.path))
-      : reserveDest(outDir, `${videoStem}.mp4`);
+      : reserveDest(targetDir, `${videoStem}.mp4`);
     try {
       let skipped = true;
       if (!archived && (opts.force || !existsSync(dest))) {
@@ -748,8 +758,11 @@ async function getXiaohongshuImpl(
     };
   });
 
+  const galleryRoot = resolveTemplateDir(outDir, opts.dirTemplate, {
+    platform: 'xiaohongshu', author: info.author, title: info.displayTitle, id: info.noteId, format: 'images',
+  });
   const { dir, db } = await openGalleryDir({
-    outDir,
+    outDir: galleryRoot,
     title: info.displayTitle,
     fallbackTitle: `xiaohongshu_${info.noteId}`,
     identity: digest('xiaohongshu:' + info.noteId),

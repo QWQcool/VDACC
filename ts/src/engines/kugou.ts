@@ -17,6 +17,7 @@ import { VdlError } from '../core/errors';
 import { httpHint } from '../core/hints';
 import { UA, request } from '../core/http';
 import { safeName } from '../core/naming';
+import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import type { AlbumInfo, AlbumTrack } from '../core/album';
 import { bareNumericId, emptyCollection } from '../core/collection';
 import { collectPages } from '../core/paging';
@@ -431,7 +432,10 @@ async function probeKugouImpl(input: string): Promise<ProbeResult> {
   return { schema: 2, ok: true, platform: 'kugou', engine: 'kugou-web', media, formats, warnings, error: null };
 }
 
-async function getKugouImpl(input: string, formatId: string | null, outDir: string) {
+async function getKugouImpl(
+  input: string, formatId: string | null, outDir: string,
+  opts: { dirTemplate?: string; fileTemplate?: string } = {},
+) {
   const probe = await probeKugou(input);
   // 显式点名了档位就不能换：静默换档会让用户以为拿到的是 320K/无损
   const wanted = (formatId || '').trim();
@@ -452,15 +456,21 @@ async function getKugouImpl(input: string, formatId: string | null, outDir: stri
   if (!cached) throw new VdlError('no_stream', '该档位没有可用地址');
   const info = infoState().lastInfo!;
 
-  mkdirSync(outDir, { recursive: true });
-  // 文件名：有歌名就用「歌手 - 歌名」，没有才退回 hash 前 8 位。
-  // 旧实现无条件加 hash 前缀，批量落成 `05b4429f_你把我灌醉_码率未标注.mp3`——
-  // 歌名歌手其实都拿得到，前缀只是噪音；码率未知时也不该写「码率未标注」，用档位 id 更短。
   const nameBase = info.title
     ? (info.artist ? `${info.artist} - ${info.title}` : info.title)
     : probe.media!.id.slice(0, 8);
   const qualityTag = fmt.label === '码率未标注' ? fmt.id : fmt.label;
-  const dest = reserveDest(outDir, `${safeName(nameBase)}_${safeName(qualityTag, 16, fmt.id)}.${cached.ext}`);
+  const kugouVars = {
+    platform: 'kugou', author: info.artist || probe.media!.author, title: info.title || probe.media!.title,
+    id: probe.media!.id, album: info.album || '', format: qualityTag,
+  };
+  const targetDir = resolveTemplateDir(outDir, opts.dirTemplate, kugouVars);
+  const stem = resolveTemplateStem(
+    opts.fileTemplate,
+    kugouVars,
+    `${safeName(nameBase)}_${safeName(qualityTag, 16, fmt.id)}`,
+  );
+  const dest = reserveDest(targetDir, `${stem}.${cached.ext}`);
   try {
   if (existsSync(dest)) {
     await verifyFlacFile(dest, fmt.ext);

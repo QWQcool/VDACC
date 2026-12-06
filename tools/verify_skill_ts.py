@@ -122,7 +122,7 @@ def call_tool(exe, version, options, name, arguments):
     results = {r['id']: r['result'] for r in replies}
     require(results[1]['serverInfo']['version'] == version, 'MCP 版本与清单不符')
     names = {t['name'] for t in results[2]['tools']}
-    require({'search', 'probe', 'get', 'album', 'jobs', 'batch', 'read'} <= names, '缺少 MCP 工具')
+    require({'search', 'probe', 'get', 'album', 'jobs', 'batch', 'read', 'presets'} <= names, '缺少 MCP 工具')
     require(not results[3].get('isError'), f'MCP {name} 调用失败')
     return json.loads(results[3]['content'][0]['text'])
 

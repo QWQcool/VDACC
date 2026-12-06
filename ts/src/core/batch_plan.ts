@@ -9,9 +9,10 @@ import { loadBiliParts } from '../engines/bilibili_api';
 import { albumTracks as kugouAlbum, playlistTracks as kugouPlaylist } from '../engines/kugou';
 import { albumTracks as neteaseAlbum, expandShortLink, playlistTracks as neteasePlaylist } from '../engines/netease';
 import { albumTracks as qqAlbum, playlistTracks as qqPlaylist } from '../engines/qq';
-import { normalizeSubtitleOptions, wantsSubtitles } from './bili_options';
+import { normalizeSubtitleOptions } from './bili_options';
 import { VdlError } from './errors';
 import { platformOf } from './platform';
+import { applyPresetOptions } from './presets';
 import type { BatchDownloadOptions, BatchKind, BatchPreview, BatchPreviewItem } from './types';
 
 export const MAX_BATCH_ITEMS = 200;
@@ -110,39 +111,55 @@ export function normalizeBatchOptions(raw: Record<string, unknown>, items: Batch
   if (raw.formatId !== undefined && typeof raw.formatId !== 'string') {
     throw new VdlError('bad_input', 'formatId 必须是字符串');
   }
-  const formatId = typeof raw.formatId === 'string' ? raw.formatId.trim() : '';
+  if (raw.preset !== undefined && typeof raw.preset !== 'string') {
+    throw new VdlError('bad_input', 'preset 必须是字符串');
+  }
   const subOpts = normalizeSubtitleOptions(raw.subLang, raw.subLangs, raw.subFormats);
-  const cover = raw.cover === true;
-  const danmaku = raw.danmaku === true;
-  const chapters = raw.chapters === true;
-  const lyricsOnly = raw.lyricsOnly === true;
-  const lyricsTranslate = raw.lyricsTranslate === true;
-  const force = raw.force === true;
-  const subs = wantsSubtitles({ subs: raw.subs === true, ...subOpts }, formatId);
+  const resolved = applyPresetOptions(
+    typeof raw.formatId === 'string' ? raw.formatId.trim() : null,
+    {
+      ...(typeof raw.preset === 'string' && raw.preset.trim() ? { preset: raw.preset.trim() } : {}),
+      ...(raw.dirTemplate !== undefined ? { dirTemplate: raw.dirTemplate as string } : {}),
+      ...(raw.fileTemplate !== undefined ? { fileTemplate: raw.fileTemplate as string } : {}),
+      ...(raw.cover === true ? { cover: true } : raw.cover === false ? { cover: false } : {}),
+      ...(raw.subs === true ? { subs: true } : raw.subs === false ? { subs: false } : {}),
+      ...subOpts,
+      ...(raw.chapters === true ? { chapters: true } : raw.chapters === false ? { chapters: false } : {}),
+      ...(raw.danmaku === true ? { danmaku: true } : raw.danmaku === false ? { danmaku: false } : {}),
+      ...(raw.lyricsOnly === true ? { lyricsOnly: true } : raw.lyricsOnly === false ? { lyricsOnly: false } : {}),
+      ...(raw.lyricsTranslate === true ? { lyricsTranslate: true } : raw.lyricsTranslate === false ? { lyricsTranslate: false } : {}),
+      ...(raw.force === true ? { force: true } : {}),
+    },
+  );
+  const formatId = resolved.formatId || '';
+  const merged = resolved.options;
 
   const okItems = items.filter((item) => item.state === 'ok');
   const checkItems = okItems.length ? okItems : items;
   const biliOnly = formatId === 'subtitle'
-    || !!(subOpts.subLang || subOpts.subLangs?.length || subOpts.subFormats?.length || chapters);
+    || !!(merged.subLang || merged.subLangs?.length || merged.subFormats?.length || merged.chapters);
   if (biliOnly && checkItems.some((item) => (item.platform || platformOf(item.url)) !== 'bilibili')) {
     throw new VdlError('bad_input', 'B 站专属选项（subtitle / subLang / subFormats / chapters）仅支持全部为 B 站链接的批次');
   }
-  if ((lyricsOnly || lyricsTranslate) && checkItems.some((item) => (item.platform || platformOf(item.url)) !== 'netease')) {
+  if ((merged.lyricsOnly || merged.lyricsTranslate) && checkItems.some((item) => (item.platform || platformOf(item.url)) !== 'netease')) {
     throw new VdlError('bad_input', '歌词选项仅支持网易云批次');
   }
 
   return {
     formatId,
-    ...(cover ? { cover: true } : {}),
-    ...(subs ? { subs: true } : {}),
-    ...(subOpts.subLang ? { subLang: subOpts.subLang } : {}),
-    ...(subOpts.subLangs?.length ? { subLangs: subOpts.subLangs } : {}),
-    ...(subOpts.subFormats?.length ? { subFormats: subOpts.subFormats } : {}),
-    ...(chapters ? { chapters: true } : {}),
-    ...(danmaku ? { danmaku: true } : {}),
-    ...(lyricsOnly ? { lyricsOnly: true } : {}),
-    ...(lyricsTranslate ? { lyricsTranslate: true } : {}),
-    ...(force ? { force: true } : {}),
+    ...(merged.cover ? { cover: true } : {}),
+    ...(merged.subs ? { subs: true } : {}),
+    ...(merged.subLang ? { subLang: merged.subLang } : {}),
+    ...(merged.subLangs?.length ? { subLangs: merged.subLangs } : {}),
+    ...(merged.subFormats?.length ? { subFormats: merged.subFormats } : {}),
+    ...(merged.chapters ? { chapters: true } : {}),
+    ...(merged.danmaku ? { danmaku: true } : {}),
+    ...(merged.lyricsOnly ? { lyricsOnly: true } : {}),
+    ...(merged.lyricsTranslate ? { lyricsTranslate: true } : {}),
+    ...(merged.force ? { force: true } : {}),
+    ...(merged.preset ? { preset: merged.preset } : {}),
+    ...(merged.dirTemplate ? { dirTemplate: merged.dirTemplate } : {}),
+    ...(merged.fileTemplate ? { fileTemplate: merged.fileTemplate } : {}),
   };
 }
 

@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { VdlError } from './errors';
+import { checkDirTemplate, checkFileTemplate } from './naming';
 import { writeJsonAtomic } from './storage';
 import type { Config } from './types';
 export type { Config } from './types';
@@ -21,9 +22,19 @@ function validate(value: unknown, fromDisk = false): Config {
   if (v.ytdlpSha256 !== undefined &&
       (typeof v.ytdlpSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(v.ytdlpSha256))) return bad();
   if (v.concurrency !== undefined && (!Number.isInteger(v.concurrency) || v.concurrency < 1 || v.concurrency > 4)) return bad();
+  if (v.dirTemplate !== undefined && !checkDirTemplate(v.dirTemplate).ok) return bad();
+  if (v.fileTemplate !== undefined && !checkFileTemplate(v.fileTemplate).ok) return bad();
   const clean: Config = {};
   for (const key of ['outDir', 'theme', 'limitRate', 'allowGeneric', 'ytdlpSha256'] as const) {
     if (v[key] !== undefined) (clean as any)[key] = v[key];
+  }
+  if (v.dirTemplate !== undefined) {
+    const dirChecked = checkDirTemplate(v.dirTemplate);
+    if (dirChecked.ok) clean.dirTemplate = dirChecked.template;
+  }
+  if (v.fileTemplate !== undefined) {
+    const fileChecked = checkFileTemplate(v.fileTemplate);
+    if (fileChecked.ok) clean.fileTemplate = fileChecked.template;
   }
   // 1–4 个 worker；具体取值由服务端 workerLimit() 再夹一次
   if (v.concurrency !== undefined) clean.concurrency = v.concurrency;

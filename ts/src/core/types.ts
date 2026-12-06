@@ -6,6 +6,29 @@ export interface Config {
   allowGeneric?: boolean;
   /** 安装通用组件时记下的 SHA256，供 doctor / components 核对「已校验」而不是只看文件存在。 */
   ytdlpSha256?: string;
+  /** 可选默认子目录命名模板（相对 outDir，如 `{platform}/{author}`）。 */
+  dirTemplate?: string;
+  /** 可选默认文件名模板（不含扩展名，如 `{id}_{title}_{format}`）。 */
+  fileTemplate?: string;
+}
+
+export interface DownloadPreset {
+  id: string;
+  name: string;
+  description?: string;
+  builtin?: boolean;
+  formatId?: string;
+  cover?: boolean;
+  subs?: boolean;
+  subLang?: string;
+  subLangs?: string[];
+  subFormats?: SubtitleFormat[];
+  chapters?: boolean;
+  danmaku?: boolean;
+  lyricsOnly?: boolean;
+  lyricsTranslate?: boolean;
+  dirTemplate?: string;
+  fileTemplate?: string;
 }
 
 export type ShopImageKind = 'image' | 'detail_image';
@@ -44,6 +67,12 @@ export interface DownloadOptions extends ShopSelection {
   lyricsTranslate?: boolean;
   /** 跳过持久档案与历史复用，强制重新拉取与校验。 */
   force?: boolean;
+  /** 可选下载预设 ID（内置或自定义）。 */
+  preset?: string;
+  /** 可选子目录模板（相对输出目录，如 `{platform}/{author}`）。 */
+  dirTemplate?: string;
+  /** 可选文件名模板（不含扩展名）。 */
+  fileTemplate?: string;
 }
 export interface CoverResult { cover: string | null; coverReason?: string; warnings: string[] }
 
@@ -345,7 +374,7 @@ export type BatchRetryMode = 'incomplete' | 'failed' | 'missing' | 'all';
 
 export interface BatchDownloadOptions extends Pick<
   DownloadOptions,
-  'cover' | 'subs' | 'subLang' | 'subLangs' | 'subFormats' | 'chapters' | 'danmaku' | 'lyricsOnly' | 'lyricsTranslate' | 'force'
+  'cover' | 'subs' | 'subLang' | 'subLangs' | 'subFormats' | 'chapters' | 'danmaku' | 'lyricsOnly' | 'lyricsTranslate' | 'force' | 'preset' | 'dirTemplate' | 'fileTemplate'
 > {
   formatId: string;
 }

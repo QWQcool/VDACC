@@ -19,20 +19,20 @@
 
 目标：补齐中文高频图文/笔记入口，并解决批量下载后的目录整理问题。
 
-1. **4.3.1 通用图集落盘底座 + 抖音普通图文**
-   - 抽离 [douyin_shop.ts](ts/src/engines/douyin_shop.ts) 中已验证的按序号选图、逐张校验续传与目录落盘逻辑为共用模块（如 `core/gallery.ts`）。
+1. **4.3.1 通用图集落盘底座 + 抖音普通图文**（已完成）
+   - 抽离 [douyin_shop.ts](ts/src/engines/douyin_shop.ts) 中已验证的按序号选图、逐张校验续传与目录落盘逻辑为共用模块 [core/gallery.ts](ts/src/core/gallery.ts)。
    - 补齐**抖音普通图文作品**（纯 HTTP，接管 [douyin_probe.ts](ts/src/engines/douyin_probe.ts) 的 `isImageOnly` 分支）：列出全部原图与可选配乐音轨，支持按序号选图、逐张续传与 `artifacts` 登记；桌面、CLI、MCP 与 Android 共用。
    - **验收**：离线单测 + 真实抖音图文样本完成全量/选图下载、中断补缺与音轨可选落盘。
 
-2. **4.3.2 小红书图文 / 视频 / 笔记正文采集**
-   - **前置探测（必做）**：先实测 `xhslink.com` 短链跳转、`xiaohongshu.com/explore/<id>` 与 `/discovery/item/<id>`、匿名与登录态风控边界，将真实结论写入 [docs/verified-facts.md](docs/verified-facts.md) 再固化实现（若接口强依赖浏览器签名，复用 Node + `playwright-core` + 独立 Edge 通道与独立 `auth xiaohongshu` 凭据）。
-   - **能力范围**：解析并下载无水印原图集（含可获取的 LivePhoto / 视频流）、视频原流，以及**标题、正文、标签、作者等结构化文本**（落盘为可被 MCP `read` 读取的文本/元数据产物，纳入 `artifacts` 与 `ts-archive.sqlite`）。
+2. **4.3.2 小红书图文 / 视频 / 笔记正文采集**（已完成）
+   - **前置探测（必做）**：已实测 `xhslink.com` 短链跳转、`xiaohongshu.com/explore/<id>` 与 `/discovery/item/<id>`、`xsec_token` 边界与纯 HTTP SSR `window.__INITIAL_STATE__`，结论已写入 [docs/verified-facts.md](docs/verified-facts.md)。
+   - **能力范围**：[xiaohongshu.ts](ts/src/engines/xiaohongshu.ts) 支持解析并下载无水印原图集、视频原流，以及**标题、正文、标签、作者等结构化文本**（`note.txt` + `metadata.json`，支持 `format_id=note` 零媒体流量单取正文，接入 MCP `read` 与 `ts-archive.sqlite`）。
    - **验收**：离线解析/错误分类单测 + 真实图文/视频笔记样本端到端验证（CLI / HTTP / MCP `probe` → `get` → `read`）。
 
-3. **4.3.3 下载预设与目录命名模板**
-   - 扩展 [core/naming.ts](ts/src/core/naming.ts) 支持安全命名与子目录模板（如 `{platform}/{author}/{title}` 等，带路径穿越与非法字符防护），并确保与 [core/archive.ts](ts/src/core/archive.ts) 兼容（变更模板不破坏按资源键去重与按件补缺）。
-   - 支持保存和复用下载预设（如「仅学习字幕包」「B 站 1080P+字幕+章节」「无损音乐+歌词」「图文+正文」），跨 Web / CLI / MCP 一致生效。
-   - **验收**：模板安全与档案兼容性单测；Web / CLI / MCP 复用同一预设落盘并命中档案补缺。
+3. **4.3.3 下载预设与目录命名模板**（已完成）
+   - 扩展 [core/naming.ts](ts/src/core/naming.ts) 与 [core/output_path.ts](ts/src/core/output_path.ts) 支持安全命名与子目录模板（如 `{platform}/{author}`、`{date}_{title}`，带路径穿越、保留名与非法字符防护），并确保与 [core/archive.ts](ts/src/core/archive.ts) 兼容（变更模板不破坏按资源键去重与按件补缺）。
+   - [core/presets.ts](ts/src/core/presets.ts) 提供 5 个内置预设（`bili-subs` / `bili-1080-full` / `music-lossless` / `note-archive` / `xhs-note-only`）与自定义预设持久 CRUD，跨 Web / CLI / HTTP / MCP 一致生效。
+   - **验收**：模板安全与档案兼容性单测；Web / CLI / HTTP / MCP 复用同一预设落盘并命中档案补缺。
 
 ---
 

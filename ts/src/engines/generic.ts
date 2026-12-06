@@ -17,6 +17,7 @@ import { basename, extname, join } from 'node:path';
 
 import { VdlError } from '../core/errors';
 import { safeName } from '../core/naming';
+import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import { mediaSource, format, type Format, type ProbeResult } from '../core/types';
 
 const BUCKETS: Array<[number, string]> = [
@@ -204,17 +205,22 @@ export function outputTemplate(outDir: string, mediaId: string, title: string, l
 }
 
 export async function getGeneric(url: string, formatId: string | null, outDir: string,
-                          provided: Partial<GenericDeps> = {}) {
+                          provided: Partial<GenericDeps> & { dirTemplate?: string; fileTemplate?: string } = {}) {
   const run = provided.run || defaultDeps.run;
   const probe = await probeGeneric(url, { run });
   throwIfCancelled();
   const fmt = probe.formats.find((f) => f.id === formatId) ||
     probe.formats.find((f) => f.recommended) || probe.formats[0];
 
-  mkdirSync(outDir, { recursive: true });
+  const vars = {
+    platform: probe.platform || 'generic', author: probe.media!.author, title: probe.media!.title,
+    id: probe.media!.id, format: fmt.label,
+  };
+  const targetDir = resolveTemplateDir(outDir, provided.dirTemplate, vars);
   // 不同分享链接可能解析到同一媒体。扩展名要等合并后才知道，先预留整个输出模板。
-  const filename = basename(outputTemplate(outDir, probe.media!.id, probe.media!.title, fmt.label));
-  const template = reserveDest(outDir, filename);
+  const defaultStem = basename(outputTemplate(targetDir, probe.media!.id, probe.media!.title, fmt.label), '.%(ext)s');
+  const filename = `${resolveTemplateStem(provided.fileTemplate, vars, defaultStem)}.%(ext)s`;
+  const template = reserveDest(targetDir, filename);
   try {
     const printed = await run([
       '-f', ytdlpSelector(fmt), '--merge-output-format', 'mp4', '--no-playlist',

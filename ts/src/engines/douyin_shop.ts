@@ -21,6 +21,7 @@ import {
   digest, GalleryImageError, openGalleryDir, saveGalleryPictures,
   type GalleryGetResult, type GalleryPicturePlan,
 } from '../core/gallery';
+import { resolveTemplateDir } from '../core/output_path';
 import { scopedOperation } from '../core/operation';
 import { UA } from '../core/http';
 import { report } from '../core/progress';
@@ -412,13 +413,16 @@ export type ShopGetResult = GalleryGetResult;
 export { GalleryImageError as ShopImageError };
 
 export async function saveShopMedia(
-  info: ShopInfo, formatId: string | null, outDir: string, opts: ShopSelection = {},
+  info: ShopInfo, formatId: string | null, outDir: string, opts: ShopSelection & { dirTemplate?: string } = {},
 ): Promise<ShopGetResult> {
   const plan = selectedPictures(info, formatId, shopSelection(opts));
   const identity = digest(info.productId || info.sourceUrl);
   const suffix = /^\d+$/.test(info.productId) ? info.productId : identity.slice(0, 12);
+  const galleryRoot = resolveTemplateDir(outDir, opts.dirTemplate, {
+    platform: 'douyin-shop', author: info.shopName, title: info.title, id: info.productId, format: formatId || 'shop',
+  });
   const { dir, db } = await openGalleryDir({
-    outDir,
+    outDir: galleryRoot,
     title: info.title,
     fallbackTitle: '抖音商品',
     identity,
@@ -459,7 +463,7 @@ export async function saveShopMedia(
 }
 
 export async function getShopImpl(
-  input: string, formatId: string | null, outDir: string, opts: ShopSelection = {},
+  input: string, formatId: string | null, outDir: string, opts: ShopSelection & { dirTemplate?: string } = {},
 ): Promise<ShopGetResult> {
   return saveShopMedia(await fetchShopInfo(input), formatId, outDir, opts);
 }

@@ -99,6 +99,9 @@ export const TOOLS: ToolDef[] = [
           description: '图集或商城主图序号，从 1 开始。选图只取所选项；商城同时取视频可指定 format_id=shop-video，抖音图文同时取配乐可指定 format_id=audio' },
         detail_indices: { type: 'array', minItems: 1, items: { type: 'integer', minimum: 1 }, description: '商城详情图序号，从 1 开始' },
         image_keys: { type: 'object', additionalProperties: { type: 'string' }, description: '可传 probe 的 imageKeys，核对选图后素材是否换序' },
+        preset: { type: 'string', description: '下载预设 ID（内置或自定义，可用 presets 工具查看）' },
+        dir_template: { type: 'string', description: '可选子目录命名模板，如 {platform}/{author} 或 {date}/{platform}' },
+        file_template: { type: 'string', description: '可选文件名模板（不含扩展名与斜杠），如 {id}_{title}_{format}' },
         force: { type: 'boolean', description: '跳过已完成历史的复用，重新检查下载；仍按引擎规则续传' },
         wait_ms: { type: 'number', description: '最多阻塞等待毫秒数（0 = 立刻返回 job_id）' },
       },
@@ -166,6 +169,9 @@ export const TOOLS: ToolDef[] = [
         cover: { type: 'boolean' },
         lyrics_only: { type: 'boolean' },
         lyrics_translate: { type: 'boolean' },
+        preset: { type: 'string', description: '下载预设 ID（内置或自定义）' },
+        dir_template: { type: 'string', description: '可选子目录命名模板，如 {platform}/{author}' },
+        file_template: { type: 'string', description: '可选文件名模板（不含扩展名与斜杠）' },
         force: { type: 'boolean' },
         status: { type: 'string', enum: ['all', 'pending', 'queued', 'running', 'done', 'failed', 'cancelled'], description: 'get 时按成员状态过滤' },
         mode: { type: 'string', enum: ['incomplete', 'failed', 'missing', 'all'], description: 'retry 模式，默认 incomplete；missing 会一并补齐缺件' },
@@ -196,6 +202,32 @@ export const TOOLS: ToolDef[] = [
         limit: { type: 'integer', minimum: 1, maximum: 500, description: '每次最多返回条数或行数（默认 100）' },
         max_chars: { type: 'integer', minimum: 200, maximum: 40000, description: '字符预算上限（默认 12000）' },
         raw: { type: 'boolean', description: 'true 时关闭 SRT/JSON 结构化解析，直接按原始文本行分页' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'presets',
+    description: '管理可复用的下载预设（内置 + 自定义）：list 列出预设，get 查看单项，save 保存自定义预设，delete 删除自定义预设。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'get', 'save', 'delete'], description: '默认 list' },
+        id: { type: 'string', description: '预设短 ID（小写字母/数字/-/_）' },
+        name: { type: 'string', description: 'save 时的可读名称' },
+        description: { type: 'string', description: 'save 时的说明' },
+        format_id: { type: 'string' },
+        cover: { type: 'boolean' },
+        subs: { type: 'boolean' },
+        sub_lang: { type: 'string' },
+        sub_langs: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string' } },
+        sub_formats: { type: 'array', minItems: 1, maxItems: 3, items: { type: 'string', enum: [...SUBTITLE_FORMATS] } },
+        chapters: { type: 'boolean' },
+        danmaku: { type: 'boolean' },
+        lyrics_only: { type: 'boolean' },
+        lyrics_translate: { type: 'boolean' },
+        dir_template: { type: 'string', description: '相对子目录模板，如 {platform}/{author}' },
+        file_template: { type: 'string', description: '文件名模板（不含扩展名与斜杠）' },
       },
       additionalProperties: false,
     },
@@ -462,16 +494,19 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
       const subOpts = normalizeSubtitleOptions(args?.sub_lang, args?.sub_langs, args?.sub_formats);
       if (subOpts.subLang || subOpts.subLangs?.length || subOpts.subFormats?.length
         || args?.chapters === true || args?.format_id === 'subtitle') requireBili(url);
-      const body = {
+      const body: Record<string, unknown> = {
         url,
         formatIds: [String(args?.format_id || '')],
-        subs: wantsSubtitles({ subs: args?.subs === true, ...subOpts }, args?.format_id),
         ...subOpts,
-        ...(args?.chapters === true ? { chapters: true } : {}),
-        danmaku: args?.danmaku === true,
-        cover: args?.cover === true,
-        lyricsOnly: args?.lyrics_only === true,
-        lyricsTranslate: args?.lyrics_translate === true,
+        ...(args?.subs !== undefined ? { subs: args.subs === true } : (wantsSubtitles(subOpts, args?.format_id) ? { subs: true } : {})),
+        ...(args?.chapters !== undefined ? { chapters: args.chapters === true } : {}),
+        ...(args?.danmaku !== undefined ? { danmaku: args.danmaku === true } : {}),
+        ...(args?.cover !== undefined ? { cover: args.cover === true } : {}),
+        ...(args?.lyrics_only !== undefined ? { lyricsOnly: args.lyrics_only === true } : {}),
+        ...(args?.lyrics_translate !== undefined ? { lyricsTranslate: args.lyrics_translate === true } : {}),
+        ...(typeof args?.preset === 'string' && args.preset.trim() ? { preset: args.preset.trim() } : {}),
+        ...(args?.dir_template !== undefined ? { dirTemplate: args.dir_template } : {}),
+        ...(args?.file_template !== undefined ? { fileTemplate: args.file_template } : {}),
         ...shopSelection({ imageIndices: args?.image_indices, detailIndices: args?.detail_indices, imageKeys: args?.image_keys }),
         ...(args?.force === true ? { force: true } : {}),
       };
@@ -590,13 +625,16 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
           ...sourceBody,
           ...(args?.window_size !== undefined ? { windowSize: args.window_size } : {}),
           formatId: String(args?.format_id || ''),
-          subs: wantsSubtitles({ subs: args?.subs === true, ...subOpts }, args?.format_id),
           ...subOpts,
-          ...(args?.chapters === true ? { chapters: true } : {}),
-          ...(args?.danmaku === true ? { danmaku: true } : {}),
-          ...(args?.cover === true ? { cover: true } : {}),
-          ...(args?.lyrics_only === true ? { lyricsOnly: true } : {}),
-          ...(args?.lyrics_translate === true ? { lyricsTranslate: true } : {}),
+          ...(args?.subs !== undefined ? { subs: args.subs === true } : (wantsSubtitles(subOpts, args?.format_id) ? { subs: true } : {})),
+          ...(args?.chapters !== undefined ? { chapters: args.chapters === true } : {}),
+          ...(args?.danmaku !== undefined ? { danmaku: args.danmaku === true } : {}),
+          ...(args?.cover !== undefined ? { cover: args.cover === true } : {}),
+          ...(args?.lyrics_only !== undefined ? { lyricsOnly: args.lyrics_only === true } : {}),
+          ...(args?.lyrics_translate !== undefined ? { lyricsTranslate: args.lyrics_translate === true } : {}),
+          ...(typeof args?.preset === 'string' && args.preset.trim() ? { preset: args.preset.trim() } : {}),
+          ...(args?.dir_template !== undefined ? { dirTemplate: args.dir_template } : {}),
+          ...(args?.file_template !== undefined ? { fileTemplate: args.file_template } : {}),
           ...(args?.force === true ? { force: true } : {}),
         };
         const { status, data } = await deps.call('/api/batches', { method: 'POST', body: submitBody });
@@ -719,13 +757,57 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
       return okText(data);
     }
 
+    if (name === 'presets') {
+      const action = String(args?.action || (args?.id ? 'get' : 'list')).trim();
+      if (!['list', 'get', 'save', 'delete'].includes(action)) {
+        throw new VdlError('bad_input', 'action 必须是 list、get、save 或 delete');
+      }
+      if (action === 'list' || action === 'get') {
+        const { status, data } = await deps.call('/api/presets');
+        checkJobResponse(status, data);
+        const list = Array.isArray(data.presets) ? data.presets : [];
+        if (action === 'list') return okText({ count: list.length, presets: list });
+        const id = String(args?.id || '').trim();
+        if (!id) throw new VdlError('bad_input', 'get 需要提供预设 id');
+        const found = list.find((p: any) => p.id === id);
+        if (!found) throw new VdlError('not_found', `未找到预设：${id}`);
+        return okText({ preset: found });
+      }
+      if (action === 'save') {
+        const subOpts = normalizeSubtitleOptions(args?.sub_lang, args?.sub_langs, args?.sub_formats);
+        const body = {
+          id: args?.id,
+          name: args?.name || args?.id,
+          description: args?.description,
+          formatId: args?.format_id,
+          cover: args?.cover === true,
+          subs: wantsSubtitles({ subs: args?.subs === true, ...subOpts }, args?.format_id),
+          ...subOpts,
+          chapters: args?.chapters === true,
+          danmaku: args?.danmaku === true,
+          lyricsOnly: args?.lyrics_only === true,
+          lyricsTranslate: args?.lyrics_translate === true,
+          dirTemplate: args?.dir_template,
+          fileTemplate: args?.file_template,
+        };
+        const { status, data } = await deps.call('/api/presets', { method: 'POST', body });
+        checkJobResponse(status, data);
+        return okText({ preset: data.preset, count: (data.presets || []).length });
+      }
+      const id = String(args?.id || '').trim();
+      if (!id) throw new VdlError('bad_input', 'delete 需要提供预设 id');
+      const { status, data } = await deps.call(`/api/presets/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      checkJobResponse(status, data);
+      return okText({ id, removed: true, count: (data.presets || []).length });
+    }
+
     return errText(`unknown_tool: ${name}`);
   } catch (err) {
     if (name === 'jobs' || name === 'get') {
       const { error } = failBody('ts', 'mcp', err);
       return { ...okText({ id: jobId, job_id: jobId, error }), isError: true };
     }
-    if (name === 'batch' || name === 'read') {
+    if (name === 'batch' || name === 'read' || name === 'presets') {
       const { error } = failBody('ts', 'mcp', err);
       return { ...okText({ ...(batchId ? { id: batchId, batch_id: batchId } : {}), error }), isError: true };
     }

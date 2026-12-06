@@ -16,6 +16,7 @@ import { VdlError } from '../core/errors';
 import { httpHint } from '../core/hints';
 import { UA } from '../core/http';
 import { safeName } from '../core/naming';
+import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import { report } from '../core/progress';
 import { currentLimitBytesPerSec, throttle } from '../core/rate';
 import { parseDanmakuXml, toAss } from '../core/danmaku';
@@ -827,7 +828,18 @@ async function getBilibiliApiImpl(
     const { probe, sub } = await loadBiliMedia(input, apiJson);
     mkdirSync(outDir, { recursive: true });
     const archive: ArchiveCtx = { outDir, sourceId: probe.media!.id, actualFormat: 'subtitle', force: opts.force };
-    const subtitle = await saveSubtitles(join(outDir, biliStem(probe.media!) + '_subtitle'), sub, opts, undefined, archive);
+    const selectedPart = probe.media!.parts.find((p) => p.selected)?.index || 1;
+    const subVars = {
+      platform: 'bilibili',
+      author: probe.media!.author,
+      title: probe.media!.title,
+      id: probe.media!.id,
+      part: selectedPart,
+      format: 'subtitle',
+    };
+    const subTargetDir = resolveTemplateDir(outDir, opts.dirTemplate, subVars);
+    const subStem = resolveTemplateStem(opts.fileTemplate, subVars, biliStem(probe.media!) + '_subtitle');
+    const subtitle = await saveSubtitles(join(subTargetDir, subStem), sub, opts, undefined, archive);
     const saved = subtitle.subtitles.filter((item) => item.status === 'saved' && item.path);
     if (!saved.length) throw new VdlError(subtitle.srtStatus, subtitle.srtReason || '字幕获取失败');
     const source = { platform: 'bilibili', sourceId: probe.media!.id, actualFormat: 'subtitle', primary: null };
@@ -911,8 +923,21 @@ async function getBilibiliApiImpl(
   const urls = urlCache().get(fmt.id);
   if (!urls) throw new VdlError('no_stream', '该档位没有可用地址');
 
-  mkdirSync(outDir, { recursive: true });
-  const stem = biliStem(probe.media!) + '_' + safeName(fmt.label, 16, fmt.id);
+  const selectedPart = probe.media!.parts.find((p) => p.selected)?.index || 1;
+  const mediaVars = {
+    platform: 'bilibili',
+    author: probe.media!.author,
+    title: probe.media!.title,
+    id: probe.media!.id,
+    part: selectedPart,
+    format: fmt.label,
+  };
+  const targetDir = resolveTemplateDir(outDir, opts.dirTemplate, mediaVars);
+  const stem = resolveTemplateStem(
+    opts.fileTemplate,
+    mediaVars,
+    biliStem(probe.media!) + '_' + safeName(fmt.label, 16, fmt.id),
+  );
   const isAudioOnly = fmt.id === AUDIO_FORMAT_ID || fmt.id === AUDIO_FLAC_FORMAT_ID;
   const primaryKind = isAudioOnly ? 'audio' : 'video';
   const source = mediaSource(probe, fmt, primaryKind);
@@ -929,7 +954,7 @@ async function getBilibiliApiImpl(
   const altDestName = `${stem}_cid${sub.cid || 0}.${destExt}`;
   const dest = archivedMedia
     ? reserveDest(dirname(archivedMedia.path), basename(archivedMedia.path))
-    : reserveDest(outDir, avoidArchiveCollision(outDir, rawDestName, altDestName, probe.media!.id, sub.cid));
+    : reserveDest(targetDir, avoidArchiveCollision(targetDir, rawDestName, altDestName, probe.media!.id, sub.cid));
   try {
   // 两种仅音频档都只下音轨。显式要求附属时让 CLI、Web、MCP 得到同一提示。
   if (isAudioOnly) {

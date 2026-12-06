@@ -15,6 +15,7 @@ import {
 } from '../core/gallery';
 import { UA } from '../core/http';
 import { safeName } from '../core/naming';
+import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import { scopedOperation } from '../core/operation';
 import { report } from '../core/progress';
 import { throttle } from '../core/rate';
@@ -105,14 +106,18 @@ async function getDouyinGallery(
 
   // 仅取配乐：沿用单文件落盘与持久档案复用逻辑，避免多建一层空图集目录
   if (wantAudio && !wantImages && audioFmt) {
-    mkdirSync(outDir, { recursive: true });
-    const stem = `${probe.media!.id}_${safeName(probe.media!.title)}_audio`;
+    const audioVars = {
+      platform: 'douyin', author: probe.media!.author, title: probe.media!.title,
+      id: probe.media!.id, format: 'audio',
+    };
+    const targetDir = resolveTemplateDir(outDir, opts.dirTemplate, audioVars);
+    const stem = resolveTemplateStem(opts.fileTemplate, audioVars, `${probe.media!.id}_${safeName(probe.media!.title)}_audio`);
     const archived = !opts.force
       ? findArchivedArtifact({ platform: 'douyin', sourceId: probe.media!.id, kind: 'audio', actualFormat: 'audio', outDir })
       : null;
     const dest = archived
       ? reserveDest(dirname(archived.path), basename(archived.path))
-      : reserveDest(outDir, `${stem}.${audioFmt.ext}`);
+      : reserveDest(targetDir, `${stem}.${audioFmt.ext}`);
     try {
       if (archived || (!opts.force && existsSync(dest))) {
         return {
@@ -149,8 +154,12 @@ async function getDouyinGallery(
   });
 
   const mediaId = probe.media!.id;
+  const galleryRoot = resolveTemplateDir(outDir, opts.dirTemplate, {
+    platform: 'douyin', author: probe.media!.author, title: probe.media!.title,
+    id: mediaId, format: wantAudio ? 'audio' : 'images',
+  });
   const { dir, db } = await openGalleryDir({
-    outDir,
+    outDir: galleryRoot,
     title: probe.media!.title,
     fallbackTitle: `douyin_${mediaId}`,
     identity: digest('douyin:' + mediaId),
@@ -213,15 +222,19 @@ async function getDouyinImpl(input: string, formatId: string | null, outDir: str
   const fmt = probe.formats.find((f) => f.id === formatId) ||
     probe.formats.find((f) => f.recommended) || probe.formats[0];
   const label = safeName(fmt.label, 16, fmt.id);
-  mkdirSync(outDir, { recursive: true });
-  const stem = `${probe.media!.id}_${safeName(probe.media!.title)}_${label}`;
+  const videoVars = {
+    platform: 'douyin', author: probe.media!.author, title: probe.media!.title,
+    id: probe.media!.id, format: fmt.label,
+  };
+  const targetDir = resolveTemplateDir(outDir, opts.dirTemplate, videoVars);
+  const stem = resolveTemplateStem(opts.fileTemplate, videoVars, `${probe.media!.id}_${safeName(probe.media!.title)}_${label}`);
   const archived = !opts.force
     ? findArchivedArtifact({ platform: 'douyin', sourceId: probe.media!.id, kind: 'video', actualFormat: fmt.id, outDir })
     : null;
   // 并发时同标题会撞名：预留一个只在「同时写」时加后缀的路径
   const dest = archived
     ? reserveDest(dirname(archived.path), basename(archived.path))
-    : reserveDest(outDir, `${stem}.mp4`);
+    : reserveDest(targetDir, `${stem}.mp4`);
   try {
   const completed = async (skipped: boolean) => {
     const archivedCover = opts.cover && !opts.force

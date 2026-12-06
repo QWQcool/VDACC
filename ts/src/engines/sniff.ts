@@ -17,6 +17,7 @@ import { httpHint } from '../core/hints';
 import { UA, request } from '../core/http';
 import { releaseDest, reserveDest } from '../core/dest';
 import { safeName } from '../core/naming';
+import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import { report } from '../core/progress';
 import { mediaSource, format, type Format, type ProbeResult } from '../core/types';
 
@@ -253,18 +254,24 @@ async function hlsDownload(url: string, dest: string, durationMs: number): Promi
   });
 }
 
-async function getSniffImpl(input: string, formatId: string | null, outDir: string) {
+async function getSniffImpl(
+  input: string, formatId: string | null, outDir: string,
+  opts: { dirTemplate?: string; fileTemplate?: string } = {},
+) {
   const probe = await probeSniff(input);
   const fmt = probe.formats.find((f) => f.id === formatId) ||
     probe.formats.find((f) => f.recommended) || probe.formats[0];
   const cached = urlCache().get(fmt.id);
   if (!cached) throw new VdlError('no_stream', '该档位没有可用地址');
 
-  mkdirSync(outDir, { recursive: true });
   const source = mediaSource(probe, fmt, 'video');
   const ext = cached.hls ? 'mp4' : (fmt.ext || 'mp4');
-  const dest = reserveDest(outDir,
-    `${safeName(probe.media!.id, 40)}_${safeName(fmt.label, 16, fmt.id)}.${ext}`);
+  const vars = { platform: 'sniff', author: probe.media!.author, title: probe.media!.title, id: probe.media!.id, format: fmt.label };
+  const targetDir = resolveTemplateDir(outDir, opts.dirTemplate, vars);
+  const stem = resolveTemplateStem(
+    opts.fileTemplate, vars, `${safeName(probe.media!.id, 40)}_${safeName(fmt.label, 16, fmt.id)}`,
+  );
+  const dest = reserveDest(targetDir, `${stem}.${ext}`);
   try {
   if (existsSync(dest)) {
     return { source, path: dest, bytes: statSync(dest).size, skipped: true, warnings: [] };

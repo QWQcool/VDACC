@@ -215,6 +215,11 @@
                   {{ loadingMore ? t('loadingMore') : t('loadMore') }}
                 </button>
                 <span style="flex:1"></span>
+                <select class="input" v-if="presets.length" v-model="selectedPreset" @change="onPresetChange"
+                        style="width:auto;max-width:220px;height:36px;padding:0 10px;font-size:12px">
+                  <option value="">{{ t('presetNone') }}</option>
+                  <option v-for="p in presets" :key="p.id" :value="p.id">{{ p.name }} ({{ p.id }})</option>
+                </select>
                 <button class="btn primary" data-testid="download" :disabled="!checkedTracks.length || busy || submitting" @click="download">
                   {{ t('download') }} ({{ checkedTracks.length }})
                 </button>
@@ -257,6 +262,11 @@
                 <span class="num" v-if="collectionMore">{{ t('loadingMore') }}</span>
                 <button class="btn ghost sm" v-if="collection.hasMore" :disabled="collectionMore"
                         @click="loadMoreCollection">{{ t('collLoadMore') }}</button>
+                <select class="input" v-if="presets.length" v-model="selectedPreset" @change="onPresetChange"
+                        style="width:auto;max-width:220px;height:36px;padding:0 10px;font-size:12px">
+                  <option value="">{{ t('presetNone') }}</option>
+                  <option v-for="p in presets" :key="p.id" :value="p.id">{{ p.name }} ({{ p.id }})</option>
+                </select>
                 <button class="btn primary" :disabled="!collectionChecked.length || submitting"
                         @click="downloadCollection">
                   {{ t('download') }} ({{ collectionChecked.length }})
@@ -473,7 +483,12 @@
                 </div>
               </div>
 
-              <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px">
+              <div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:16px;flex-wrap:wrap">
+                <select class="input" v-if="presets.length" v-model="selectedPreset" @change="onPresetChange"
+                        data-testid="preset-select" style="width:auto;max-width:220px;height:36px;padding:0 10px;font-size:12px">
+                  <option value="">{{ t('presetNone') }}</option>
+                  <option v-for="p in presets" :key="p.id" :value="p.id">{{ p.name }} ({{ p.id }})</option>
+                </select>
                 <!-- 只下歌词：不下载音频，产物是「歌手 - 歌名.lrc」 -->
                 <button class="btn ghost" v-if="result.platform === 'netease'"
                         :disabled="busy || submitting" @click="downloadLyricsOnly">
@@ -647,6 +662,18 @@
           </div>
 
           <div class="field">
+            <label>{{ t('dirTemplate') }}</label>
+            <input class="input mono" v-model="sDirTemplate" placeholder="{platform}/{author}">
+            <span class="help">{{ t('dirTemplateHelp') }}</span>
+          </div>
+
+          <div class="field">
+            <label>{{ t('fileTemplate') }}</label>
+            <input class="input mono" v-model="sFileTemplate" placeholder="{date}_{author}_{title}">
+            <span class="help">{{ t('fileTemplateHelp') }}</span>
+          </div>
+
+          <div class="field">
             <label>{{ t('limitRate') }}</label>
             <input class="input" v-model="sLimitRateMB" inputmode="decimal"
                    placeholder="例如 2；留空不限速">
@@ -734,6 +761,34 @@
               <span class="help">{{ diagBusy ? t('diagRunning') : t('diagnosticsHelp') }}</span>
               <span style="flex:1"></span>
               <button class="btn ghost sm" :disabled="diagBusy" @click="runDiagnostics">{{ t('runDiagnostics') }}</button>
+            </div>
+          </div>
+
+          <div class="field" v-if="presets.length">
+            <label>{{ t('presets') }}</label>
+            <div class="comp-row" v-for="p in presets" :key="p.id" style="flex-wrap:wrap">
+              <span class="name">{{ p.name }} <span class="mono" style="opacity:.7">({{ p.id }})</span></span>
+              <span class="badge neutral" v-if="p.builtin">{{ t('presetBuiltin') }}</span>
+              <button v-else class="btn ghost sm" :disabled="presetBusy" @click="removePreset(p.id)">
+                {{ t('presetDelete') }}
+              </button>
+              <span class="help" v-if="p.dirTemplate || p.formatId || p.description" style="flex-basis:100%">
+                {{ [p.formatId ? `format=${p.formatId}` : '', p.dirTemplate ? `dir=${p.dirTemplate}` : '', p.fileTemplate ? `file=${p.fileTemplate}` : '', p.description || ''].filter(Boolean).join(' · ') }}
+              </span>
+            </div>
+            <div style="display:grid;gap:6px;margin-top:8px">
+              <input class="input mono" v-model="pId" :placeholder="t('presetId')">
+              <input class="input" v-model="pName" :placeholder="t('presetName')">
+              <input class="input mono" v-model="pFormat" :placeholder="t('presetFormat')">
+              <input class="input mono" v-model="pDirTemplate" :placeholder="t('presetDir')">
+              <input class="input mono" v-model="pFileTemplate" :placeholder="t('presetFile')">
+              <div style="display:flex;align-items:center;gap:8px">
+                <span class="help">{{ t('presetsHelp') }}</span>
+                <span style="flex:1"></span>
+                <button class="btn ghost sm" :disabled="presetBusy || !pId.trim() || !pName.trim()" @click="createPreset">
+                  {{ t('presetSave') }}
+                </button>
+              </div>
             </div>
           </div>
 

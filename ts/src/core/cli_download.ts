@@ -7,7 +7,8 @@ import {
 /** 选项可放在链接前，不能把语言码、档位或输出目录误当成链接。 */
 export function positionalArgs(argv: string[]): string[] {
   const valued = new Set(['-o', '--format', '--limit', '--offset', '--parts', '--max', '--timeout', '--sub-lang', '--sub-format',
-    '--platform', '--page', '--page-size', '--images', '--detail-images']);
+    '--platform', '--page', '--page-size', '--images', '--detail-images',
+    '--preset', '--dir-template', '--file-template', '--name', '--desc']);
   const args: string[] = [];
   for (let i = 1; i < argv.length; i++) {
     if (valued.has(argv[i])) i++;
@@ -33,6 +34,13 @@ function collectCommaFlags(argv: string[], flagName: string): string[] | undefin
   return seen ? values : undefined;
 }
 
+function singleFlag(argv: string[], flagName: string): string | undefined {
+  const i = argv.indexOf(flagName);
+  if (i < 0) return undefined;
+  const next = argv[i + 1];
+  return next !== undefined && !next.startsWith('-') ? next : '';
+}
+
 /** 完整版和独立包共用开关及 JSON 映射，保留已有字段供旧调用方读取。 */
 export function cliOptions(argv: string[]): DownloadOptions {
   const langs = collectCommaFlags(argv, '--sub-lang');
@@ -42,14 +50,27 @@ export function cliOptions(argv: string[]): DownloadOptions {
     langs && langs.length > 1 ? langs : undefined,
     formats,
   );
+  const preset = singleFlag(argv, '--preset');
+  const dirTemplate = singleFlag(argv, '--dir-template');
+  const fileTemplate = singleFlag(argv, '--file-template');
+  const hasExplicitCover = argv.includes('--cover');
+  const hasExplicitSubs = argv.includes('--subs');
+  const hasExplicitDanmaku = argv.includes('--danmaku');
+  const hasExplicitChapters = argv.includes('--chapters');
+  const hasExplicitLyrics = argv.includes('--lyrics');
+  const hasExplicitLyricsTrans = argv.includes('--lyrics-translate');
   return {
-    cover: argv.includes('--cover'),
-    subs: wantsSubtitles({ subs: argv.includes('--subs'), ...subOpts }),
-    danmaku: argv.includes('--danmaku'),
+    ...(hasExplicitCover ? { cover: true } : {}),
+    ...(wantsSubtitles({ subs: hasExplicitSubs, ...subOpts }) ? { subs: true } : {}),
+    ...(hasExplicitDanmaku ? { danmaku: true } : {}),
     ...subOpts,
-    chapters: argv.includes('--chapters'),
-    lyricsOnly: argv.includes('--lyrics'), lyricsTranslate: argv.includes('--lyrics-translate'),
+    ...(hasExplicitChapters ? { chapters: true } : {}),
+    ...(hasExplicitLyrics ? { lyricsOnly: true } : {}),
+    ...(hasExplicitLyricsTrans ? { lyricsTranslate: true } : {}),
     ...(argv.includes('--force') ? { force: true } : {}),
+    ...(preset !== undefined ? { preset } : {}),
+    ...(dirTemplate !== undefined ? { dirTemplate } : {}),
+    ...(fileTemplate !== undefined ? { fileTemplate } : {}),
   };
 }
 

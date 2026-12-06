@@ -15,6 +15,7 @@ import { VdlError } from '../core/errors';
 import { httpHint } from '../core/hints';
 import { UA, request } from '../core/http';
 import { safeName } from '../core/naming';
+import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import { readId3v2 } from '../core/tags';
 import { mediaSource, type LyricOutputs, audioFormat, format, type Format, type Media, type ProbeResult } from '../core/types';
 
@@ -331,7 +332,10 @@ async function probeKuwoImpl(input: string): Promise<ProbeResult> {
   return { schema: 2, ok: true, platform: 'kuwo', engine: 'kuwo-web', media, formats, warnings, error: null };
 }
 
-async function getKuwoImpl(input: string, formatId: string | null, outDir: string) {
+async function getKuwoImpl(
+  input: string, formatId: string | null, outDir: string,
+  opts: { dirTemplate?: string; fileTemplate?: string } = {},
+) {
   const probe = await probeKuwo(input);
   // 显式点名了档位就不能换：静默换档会让用户以为拿到的是自己选的那个
   const wanted = (formatId || '').trim();
@@ -352,9 +356,17 @@ async function getKuwoImpl(input: string, formatId: string | null, outDir: strin
   if (!cached) throw new VdlError('no_stream', '该档位没有可用地址');
   const info = infoState().lastInfo!;
 
-  mkdirSync(outDir, { recursive: true });
-  let stem = `${probe.media!.id}_${safeName(info.title || probe.media!.id)}_${safeName(fmt.label, 16, fmt.id)}`;
-  let dest = reserveDest(outDir, `${stem}.${cached.ext}`);
+  const kuwoVars = {
+    platform: 'kuwo', author: info.artist || probe.media!.author, title: info.title || probe.media!.title,
+    id: probe.media!.id, album: info.album || '', format: fmt.label,
+  };
+  const targetDir = resolveTemplateDir(outDir, opts.dirTemplate, kuwoVars);
+  let stem = resolveTemplateStem(
+    opts.fileTemplate,
+    kuwoVars,
+    `${probe.media!.id}_${safeName(info.title || probe.media!.id)}_${safeName(fmt.label, 16, fmt.id)}`,
+  );
+  let dest = reserveDest(targetDir, `${stem}.${cached.ext}`);
   const warnings: string[] = [];
   try {
   if (existsSync(dest)) {
@@ -389,8 +401,17 @@ async function getKuwoImpl(input: string, formatId: string | null, outDir: strin
         info.title = tags.title;
         info.artist = info.artist || tags.artist || '';
         info.album = info.album || tags.album || '';
-        stem = `${probe.media!.id}_${safeName(info.title)}_${safeName(fmt.label, 16, fmt.id)}`;
-        const better = reserveDest(outDir, `${stem}.${cached.ext}`);
+        const refinedVars = {
+          platform: 'kuwo', author: info.artist || probe.media!.author, title: info.title,
+          id: probe.media!.id, album: info.album || '', format: fmt.label,
+        };
+        const refinedDir = resolveTemplateDir(outDir, opts.dirTemplate, refinedVars);
+        stem = resolveTemplateStem(
+          opts.fileTemplate,
+          refinedVars,
+          `${probe.media!.id}_${safeName(info.title)}_${safeName(fmt.label, 16, fmt.id)}`,
+        );
+        const better = reserveDest(refinedDir, `${stem}.${cached.ext}`);
         releaseDest(dest);
         dest = better;
         warnings.push(`接口没给元数据，标题/歌手取自文件内嵌标签：${info.title}`);

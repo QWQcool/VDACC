@@ -18,6 +18,8 @@ function sameOptions(a: JobRequest, b: JobRequest): boolean {
   const bFormats = bSubs ? [...canonicalSubFormats(b)].sort() : [];
   return JSON.stringify(aLangs) === JSON.stringify(bLangs)
     && JSON.stringify(aFormats) === JSON.stringify(bFormats)
+    && (a.dirTemplate || '') === (b.dirTemplate || '')
+    && (a.fileTemplate || '') === (b.fileTemplate || '')
     && JSON.stringify(a.imageIndices) === JSON.stringify(b.imageIndices)
     && JSON.stringify(a.detailIndices) === JSON.stringify(b.detailIndices)
     && JSON.stringify(a.imageKeys) === JSON.stringify(b.imageKeys);
@@ -62,7 +64,8 @@ export function reusableHistory(job: Job, request: JobRequest, outDir: string): 
     || !sameOptions(job, request) || !job.path || !job.finishedAt || !job.artifacts?.length) return false;
   const path = resolve(job.path);
   const { artifacts, finishedAt } = job;
-  if (dirname(path) !== resolve(outDir) || !artifacts.some(a => a.path === path)) return false;
+  const inDir = job.dirTemplate ? !!jailedPath(outDir, path) : dirname(path) === resolve(outDir);
+  if (!inDir || !artifacts.some(a => a.path === path)) return false;
   // 图集/商城的素材顺序或单张文件可能变化，每次仍由引擎按来源和摘要逐张确认。
   if (artifacts.some(a => a.platform === 'douyin-shop' || a.kind === 'image' || a.kind === 'detail_image')) return false;
   const has = (kind: string) => artifacts.some(a => a.kind === kind);

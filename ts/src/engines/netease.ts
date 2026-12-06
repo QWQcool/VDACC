@@ -12,6 +12,7 @@ import { VdlError } from '../core/errors';
 import { runFfmpeg } from '../core/ffmpeg';
 import { UA } from '../core/http';
 import { safeName } from '../core/naming';
+import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import { report } from '../core/progress';
 import { throttle } from '../core/rate';
 import { audioFormat, mediaSource, type LyricOutputs, type ProbeResult } from '../core/types';
@@ -436,6 +437,9 @@ export interface NeteaseGetOptions {
   translateLyrics?: boolean;
   /** 跳过档案与已存在文件，强制重新拉取。 */
   force?: boolean;
+  /** 可选子目录模板与文件名模板。 */
+  dirTemplate?: string;
+  fileTemplate?: string;
 }
 
 /** 与音频同名的歌词路径（`.lrc` / `.zh.lrc`）；只下歌词时 base 是「歌手 - 歌名」。 */
@@ -533,10 +537,12 @@ async function getNeteaseImpl(input: string, formatId: string | null, outDir: st
   // --lyrics：只取歌词。文件名用「歌手 - 歌名」，不必为了歌词下整首音频
   if (opts.lyricsOnly) {
     const detail = await songDetail(input, cookieHeader());
-    mkdirSync(outDir, { recursive: true });
     const title = safeName(detail.title);
     const author = safeName(detail.author);
-    const base = join(outDir, author ? `${author} - ${title}` : title);
+    const vars = { platform: 'netease', author: detail.author, title: detail.title, id: detail.sid, format: 'lyrics' };
+    const targetDir = resolveTemplateDir(outDir, opts.dirTemplate, vars);
+    const stem = resolveTemplateStem(opts.fileTemplate, vars, author ? `${author} - ${title}` : title);
+    const base = join(targetDir, stem);
     const ly = await writeLyrics(base, detail.sid, opts, fetch, { outDir, actualFormat: null });
     if (!ly.files.length) {
       throw new VdlError('no_lyrics', ly.warnings.join('；') || '没有拿到歌词',
@@ -555,14 +561,19 @@ async function getNeteaseImpl(input: string, formatId: string | null, outDir: st
   const url = cached.url;
   const song = songState().lastSong || {};
 
-  mkdirSync(outDir, { recursive: true });
   const label = safeName(fmt.label, 14, fmt.id);
+  const songVars = {
+    platform: 'netease', author: probe.media!.author, title: probe.media!.title,
+    id: probe.media!.id, album: song.al?.name || '', format: fmt.label,
+  };
+  const targetDir = resolveTemplateDir(outDir, opts.dirTemplate, songVars);
+  const stem = resolveTemplateStem(opts.fileTemplate, songVars, `${probe.media!.id}_${safeName(probe.media!.title)}_${label}`);
   const archived = !opts.force
     ? findArchivedArtifact({ platform: 'netease', sourceId: probe.media!.id, kind: 'audio', actualFormat: fmt.id, outDir })
     : null;
   const dest = archived
     ? reserveDest(dirname(archived.path), basename(archived.path))
-    : reserveDest(outDir, `${probe.media!.id}_${safeName(probe.media!.title)}_${label}.${fmt.ext}`);
+    : reserveDest(targetDir, `${stem}.${fmt.ext}`);
   try {
   if (archived || (!opts.force && existsSync(dest))) {
     await verifyFlacFile(dest, fmt.ext);
