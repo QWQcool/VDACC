@@ -121,7 +121,6 @@ python tools/verify_skill_ts.py dist/vdacc-mcp.zip      # 核验独立包 SHA256
 
 ## 文档导航
 
-- 近期开工计划与路线：[Plan.md](Plan.md)
 - 协作红线与工程约定：[AGENTS.md](AGENTS.md)
 - 平台实测事实表：[docs/verified-facts.md](docs/verified-facts.md)
 - 版本变更记录：[docs/CHANGELOG.md](docs/CHANGELOG.md)
