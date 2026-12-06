@@ -35,6 +35,8 @@ export interface GalleryGetResult extends ShopImageFiles {
   bytes: number;
   skipped: boolean;
   warnings: string[];
+  noteFile?: string | null;
+  metadataFile?: string | null;
 }
 
 /** 部分失败仍保持原有失败语义，同时把可交付文件与可重试序号带回各入口。 */

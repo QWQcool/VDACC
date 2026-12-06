@@ -37,4 +37,11 @@ export const SITES = {
     label: '抖音',
     domain: 'douyin.com',
   },
+  xiaohongshu: {
+    // 小红书匿名带 xsec_token 即可解析公开笔记；可选登录用于风控放宽或账号可见内容。
+    url: 'https://www.xiaohongshu.com/explore',
+    keys: ['web_session'],
+    label: '小红书',
+    domain: 'xiaohongshu.com',
+  },
 };

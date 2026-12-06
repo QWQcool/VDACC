@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import { getDouyin, probeDouyin } from './engines/douyin';
 import { getShop, probeShop } from './engines/douyin_shop';
+import { getXiaohongshu, probeXiaohongshu } from './engines/xiaohongshu';
 import { GalleryImageError } from './core/gallery';
 import { imageIndices } from './core/shop_selection';
 import { resolveTarget } from './core/dispatch';
@@ -72,6 +73,7 @@ async function probe(url: string): Promise<ProbeResult> {
   switch (platform) {
     case 'douyin': return probeDouyin(url);
     case 'douyin-shop': return probeShop(url);
+    case 'xiaohongshu': return probeXiaohongshu(url);
     case 'netease': return probeNetease(url);
     case 'qq': return probeQQ(url);
     case 'kuwo': return probeKuwo(url);
@@ -100,7 +102,7 @@ function human(res: ProbeResult) {
   const m = res.media;
   // 平台名给人看时用中文；引擎名保持原样（排查时要能和代码对上）
   const PLATFORM_LABEL: Record<string, string> = {
-    'douyin-shop': '抖音商城', douyin: '抖音', bilibili: 'B站',
+    'douyin-shop': '抖音商城', douyin: '抖音', xiaohongshu: '小红书', bilibili: 'B站',
     netease: '网易云', qq: 'QQ音乐', kuwo: '酷我', kugou: '酷狗', sniff: '直链',
   };
   console.log(m.title);
@@ -320,9 +322,9 @@ if (cmd === 'auth') {
       const platform = resolvedTarget.platform;
       const target = resolvedTarget.target;
       const selecting = !!(selection.imageIndices || selection.detailIndices);
-      if (selecting && !['douyin-shop', 'douyin'].includes(platform)) throw new VdlError('bad_input', '选图只支持图集或商城商品');
+      if (selecting && !['douyin-shop', 'douyin', 'xiaohongshu'].includes(platform)) throw new VdlError('bad_input', '选图只支持图集或商城商品');
       const dlLyrics = { lyricsOnly: dlOpts.lyricsOnly, translateLyrics: dlOpts.lyricsTranslate, force: dlOpts.force };
-      if (['douyin', 'douyin-shop', 'bilibili', 'netease', 'qq', 'kuwo', 'kugou'].includes(platform)) {
+      if (['douyin', 'douyin-shop', 'xiaohongshu', 'bilibili', 'netease', 'qq', 'kuwo', 'kugou'].includes(platform)) {
         if (warnSidecarScope && (dlOpts.subs || dlOpts.danmaku) && platform !== 'bilibili') {
           console.error(`--subs / --danmaku 目前只支持 B站，${platform} 会忽略这些参数`);
         }
@@ -333,7 +335,9 @@ if (cmd === 'auth') {
           ? await getDouyin(target, reqFormat, outDir, { ...dlOpts, ...selection })
           : platform === 'douyin-shop'
             ? await getShop(target, reqFormat, outDir, selection)
-            : platform === 'netease'
+            : platform === 'xiaohongshu'
+              ? await getXiaohongshu(target, reqFormat, outDir, { ...dlOpts, ...selection })
+              : platform === 'netease'
               ? await getNetease(targetUrl, reqFormat, outDir, dlLyrics)
               : platform === 'qq'
                 ? await getQQ(targetUrl, reqFormat, outDir)
@@ -526,7 +530,7 @@ if (cmd === 'auth') {
 
     try {
       const { platform, out, payload } = await downloadSingleTarget(url, formatId, opts, selection, true);
-      if (['douyin', 'douyin-shop', 'bilibili', 'netease', 'qq', 'kuwo', 'kugou'].includes(platform)) {
+      if (['douyin', 'douyin-shop', 'xiaohongshu', 'bilibili', 'netease', 'qq', 'kuwo', 'kugou'].includes(platform)) {
         if (has('--json')) {
           console.log(JSON.stringify(payload, null, 2));
         } else {
@@ -535,6 +539,8 @@ if (cmd === 'auth') {
             ? `${(out.bytes / 1048576).toFixed(2)} MB`
             : `${Math.max(1, Math.round(out.bytes / 1024))} KB`;
           console.log(`${out.skipped ? '已存在' : '完成'} ${out.path} (${size})`);
+          if ('noteFile' in out && out.noteFile) console.log(`笔记正文 ${out.noteFile}`);
+          if ('metadataFile' in out && out.metadataFile) console.log(`元数据 ${out.metadataFile}`);
           if ('pictures' in out) {
             for (const file of (out as any).pictures) {
               const group = file.kind === 'image' ? (platform === 'douyin-shop' ? '商品图' : '图片') : '详情图';

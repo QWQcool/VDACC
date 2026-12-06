@@ -77,7 +77,8 @@ export const TOOLS: ToolDef[] = [
     description:
       '按档位下载到本机输出目录。B站 会本地合并音视频（需要 ffmpeg）；'
       + 'B站字幕支持 sub_langs 多语言和 sub_formats 多格式（srt/txt/json）；'
-      + '图集与商城图片按 imageFiles、detailImageFiles 查实际路径，图片合计 imageBytes 字节。'
+      + '图集与商城图片按 imageFiles、detailImageFiles 查实际路径，图片合计 imageBytes 字节；'
+      + '小红书支持图文/视频及正文元数据（传 format_id=note 可零媒体流量单取正文与元数据，并用 read 读取）。'
       + '完成后逐项核对 artifacts 的来源、请求和实际档位、路径、字节数。status=missing 时读 reason，旧记录清单可能为 null。done 只表示主任务完成，要求字幕时核对 artifacts、srt、srtCount 和 srtReason。wait_ms>0 时最多等这么久拿结果，'
       + '否则立刻返回 job_id，用 jobs 查进度。',
     inputSchema: {
@@ -176,7 +177,7 @@ export const TOOLS: ToolDef[] = [
   {
     name: 'read',
     description:
-      '受限文本读取：仅按 job_id、batch_id+item_index 或 source_id（+cid）读取授权输出目录内已登记的字幕、歌词或弹幕文本产物。'
+      '受限文本读取：仅按 job_id、batch_id+item_index 或 source_id（+cid）读取授权输出目录内已登记的字幕、歌词、弹幕、笔记正文或元数据文本产物。'
       + '禁止传任意文件路径；SRT/字幕 JSON 自动按带毫秒时间轴分页返回。',
     inputSchema: {
       type: 'object',
@@ -187,7 +188,7 @@ export const TOOLS: ToolDef[] = [
         source_id: { type: 'string', description: '按平台资源 ID 从持久档案定位（如 BV 号/曲目 ID）' },
         platform: { type: 'string', description: '可选平台过滤（配合 source_id）' },
         cid: { type: 'integer', minimum: 1, description: 'B 站分 P CID（配合 source_id）' },
-        kind: { type: 'string', enum: ['subtitle', 'lyrics', 'lyrics_translation', 'danmaku_xml', 'danmaku_ass'] },
+        kind: { type: 'string', enum: ['subtitle', 'lyrics', 'lyrics_translation', 'danmaku_xml', 'danmaku_ass', 'note', 'metadata'] },
         language: { type: 'string', description: '字幕语言筛选，如 zh-CN、en-US' },
         subtitle_format: { type: 'string', enum: [...SUBTITLE_FORMATS], description: '字幕格式筛选' },
         artifact_index: { type: 'integer', minimum: 0, description: '按产物下标精确读取' },
@@ -218,6 +219,7 @@ export function summarizeProbe(data: any) {
     engine: data?.engine || null,
     title: media.title || '',
     author: media.author || '',
+    ...(data?.platform === 'xiaohongshu' && media.desc ? { desc: String(media.desc).slice(0, 300) } : {}),
     ...(data?.platform === 'douyin-shop' || media.images?.length || media.detailImages?.length ? {
       imageCount: media.images?.length || 0,
       ...(data?.platform === 'douyin-shop' || media.detailImages?.length ? { detailCount: media.detailImages?.length || 0 } : {}),
@@ -304,6 +306,8 @@ export function summarizeJob(job: Job | null | undefined) {
     srtReason: job.srtReason ?? null,
     coverPath: job.coverPath ?? null,
     lyricsFiles: job.lyricsFiles ?? null,
+    ...(job.noteFile ? { noteFile: job.noteFile } : {}),
+    ...(job.metadataFile ? { metadataFile: job.metadataFile } : {}),
     ...shopImageFields(job),
     danmakuXml: job.danmakuXml ?? null,
     danmakuAss: job.danmakuAss ?? null,

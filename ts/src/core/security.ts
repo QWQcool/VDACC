@@ -40,7 +40,7 @@ export function streamUrlAllowed(input: string): boolean {
     const match = (suffix: string) => url.hostname === suffix || url.hostname.endsWith(`.${suffix}`);
     const qq = ['qqmusic.qq.com', 'tc.qq.com'].some(match);
     const known = qq || ['douyin.com', 'douyinvod.com', 'byteicdn.com',
-      'bilivideo.com', 'bilivideo.cn', '126.net', '127.net'].some(match);
+      'bilivideo.com', 'bilivideo.cn', '126.net', '127.net', 'xhscdn.com'].some(match);
     const portOk = !url.port || ALLOWED_CDN_PORTS.has(url.port);
     return known && !url.username && !url.password && portOk &&
       (url.protocol === 'https:' || (qq && url.protocol === 'http:'));

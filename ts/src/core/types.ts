@@ -60,7 +60,7 @@ export function mediaSource(probe: ProbeResult, format: Format, primary: Artifac
 }
 
 export type ArtifactKind = NonNullable<ArtifactSource['primary']> | 'image' | 'detail_image' | 'cover'
-  | 'subtitle' | 'danmaku_xml' | 'danmaku_ass' | 'lyrics' | 'lyrics_translation';
+  | 'subtitle' | 'danmaku_xml' | 'danmaku_ass' | 'lyrics' | 'lyrics_translation' | 'note' | 'metadata';
 
 /** 记录本次交付。自动选档时 requestedFormat 为 null，ext 是落盘扩展名。 */
 export interface DownloadArtifact extends Omit<ArtifactSource, 'primary'> {
@@ -175,6 +175,8 @@ export interface Job extends DownloadOptions, BiliSidecarStatus, Partial<BiliCha
   coverPath?: string | null;
   danmakuXml?: string | null;
   lyricsFiles?: string[];
+  noteFile?: string | null;
+  metadataFile?: string | null;
   warnings?: string[];
 }
 

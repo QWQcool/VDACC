@@ -22,6 +22,7 @@ import { runOperation } from './core/operation';
 import { currentLimitBytesPerSec, setLimitBytesPerSec } from './core/rate';
 import { getDouyin, previewDouyin, probeDouyin } from './engines/douyin';
 import { getShop, probeShop } from './engines/douyin_shop';
+import { getXiaohongshu, previewXiaohongshu, probeXiaohongshu } from './engines/xiaohongshu';
 import { GalleryImageError } from './core/gallery';
 import { resolveTarget } from './core/dispatch';
 import {
@@ -170,6 +171,7 @@ async function probeUrl(url: string): Promise<ProbeResult> {
   switch (resolved.platform) {
     case 'douyin': return probeDouyin(url);
     case 'douyin-shop': return probeShop(url);
+    case 'xiaohongshu': return probeXiaohongshu(url);
     case 'netease': return probeNetease(url);
     case 'qq': return probeQQ(url);
     case 'kuwo': return probeKuwo(url);
@@ -187,13 +189,14 @@ async function probeUrl(url: string): Promise<ProbeResult> {
 async function downloadUrl(url: string, formatId: string,
                              opts: DownloadOptions = {}) {
   const resolved = await resolveTarget(url);
-  if ((opts.imageIndices || opts.detailIndices) && !['douyin-shop', 'douyin'].includes(resolved.platform)) {
+  if ((opts.imageIndices || opts.detailIndices) && !['douyin-shop', 'douyin', 'xiaohongshu'].includes(resolved.platform)) {
     throw new VdlError('bad_input', '选图只支持图集或商城商品');
   }
   url = resolved.target;
   switch (resolved.platform) {
     case 'douyin': return getDouyin(url, formatId, OUT, opts);
     case 'douyin-shop': return getShop(url, formatId, OUT, opts);
+    case 'xiaohongshu': return getXiaohongshu(url, formatId, OUT, opts);
     case 'netease': return getNetease(url, formatId, OUT, {
       lyricsOnly: opts.lyricsOnly, translateLyrics: opts.lyricsTranslate, force: opts.force,
     });
@@ -416,6 +419,8 @@ async function runJob(job: Job): Promise<void> {
         ...('cover' in out ? { coverPath: out.cover } : {}),
         ...('actualFormat' in out ? { actualFormat: out.actualFormat } : {}),
         ...('lyricsFiles' in out ? { lyricsFiles: out.lyricsFiles } : {}),
+        ...('noteFile' in out ? { noteFile: out.noteFile } : {}),
+        ...('metadataFile' in out ? { metadataFile: out.metadataFile } : {}),
         ...('imageFiles' in out ? shopImageFields(out) : {}),
         ...('srt' in out ? jobSidecars(out) : {}),
         ...('chapterStatus' in out ? {
@@ -438,6 +443,8 @@ async function runJob(job: Job): Promise<void> {
           const out = err.result;
           Object.assign(job, {
             ...shopImageFields(out), artifacts: buildArtifacts(out, job.formatId, job),
+            ...(out.noteFile ? { noteFile: out.noteFile } : {}),
+            ...(out.metadataFile ? { metadataFile: out.metadataFile } : {}),
             bytes: out.bytes, total: 0, warnings: out.warnings,
             percent: Math.round(100 * (out.imageFiles.length + out.detailImageFiles.length) / out.pictures.length),
             ...(out.bytes ? { path: out.path } : {}),
@@ -972,6 +979,7 @@ export function startServer(opts: ServeOptions = {}) {
       let audioSrc = '';
       switch (platformOf(target)) {
         case 'douyin': src = previewDouyin(formatId); ref = 'https://www.douyin.com/'; break;
+        case 'xiaohongshu': src = previewXiaohongshu(formatId); ref = 'https://www.xiaohongshu.com/explore'; break;
         case 'bilibili':
           src = previewBilibili(formatId);
           audioSrc = previewBilibiliAudio(formatId);

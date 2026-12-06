@@ -11,7 +11,7 @@ import { jailedPath } from './security';
 import type { DownloadArtifact } from './types';
 
 export const TEXT_ARTIFACT_KINDS = new Set([
-  'subtitle', 'lyrics', 'lyrics_translation', 'danmaku_xml', 'danmaku_ass',
+  'subtitle', 'lyrics', 'lyrics_translation', 'danmaku_xml', 'danmaku_ass', 'note', 'metadata',
 ]);
 export const TEXT_ARTIFACT_EXTS = new Set(['srt', 'txt', 'json', 'lrc', 'xml', 'ass']);
 export const MAX_TEXT_FILE_BYTES = 16 * 1024 * 1024;
@@ -120,7 +120,7 @@ export function selectReadableArtifact(
       throw new VdlError('not_found', picked.reason || '指定下标的产物未保存成功');
     }
     if (!isReadableTextArtifact(picked)) {
-      throw new VdlError('unsupported_artifact', '仅支持读取已保存的字幕、歌词或弹幕文本产物');
+      throw new VdlError('unsupported_artifact', '仅支持读取已保存的字幕、歌词、弹幕、笔记正文或元数据文本产物');
     }
     return picked;
   }
@@ -174,7 +174,7 @@ export function readRegisteredTextArtifact(
   opts: { cursor?: number; limit?: number; maxChars?: number; raw?: boolean } = {},
 ) {
   if (!isReadableTextArtifact(artifact)) {
-    throw new VdlError('unsupported_artifact', '仅支持读取已保存的字幕、歌词或弹幕文本产物');
+    throw new VdlError('unsupported_artifact', '仅支持读取已保存的字幕、歌词、弹幕、笔记正文或元数据文本产物');
   }
   const safePath = jailedPath(outDir, artifact.path!);
   if (!safePath) {

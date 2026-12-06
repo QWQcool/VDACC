@@ -63,6 +63,8 @@ export function downloadJson(
     schema: 2, ok: true, path: out.path, bytes: out.bytes, skipped: out.skipped ?? false,
     warnings: out.warnings || [], artifacts: buildArtifacts(out, requested, opts),
     actualFormat: out.actualFormat, lyricsFiles: out.lyricsFiles, ...shopImageFields(out),
+    ...(out.noteFile ? { noteFile: out.noteFile } : {}),
+    ...(out.metadataFile ? { metadataFile: out.metadataFile } : {}),
     chapterStatus: out.chapterStatus, chapterCount: out.chapterCount, chapterReason: out.chapterReason,
     ...(opts.cover ? { cover: out.cover || null } : {}),
     ...(out.subtitles?.length ? { subtitles: out.subtitles } : {}),

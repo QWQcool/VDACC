@@ -330,8 +330,9 @@ createApp({
       }
       const images = shopPicks.value['images'] || [];
       const wantAudio = selected.value.includes('audio');
+      const wantNote = !images.length && selected.value.includes('note');
       return {
-        formatIds: [wantAudio ? 'audio' : (images.length ? 'images' : '')],
+        formatIds: [wantAudio ? 'audio' : (wantNote ? 'note' : (images.length ? 'images' : ''))],
         ...(images.length ? { imageIndices: images, imageKeys: result.value.media.imageKeys } : {}),
       };
     }
@@ -686,7 +687,7 @@ createApp({
       const requests = [];
       const platform = result.value?.platform;
       const sidecars = {
-        cover: withCover.value && ['douyin', 'bilibili'].includes(platform),
+        cover: withCover.value && ['douyin', 'bilibili', 'xiaohongshu'].includes(platform),
         subs: withSubs.value && platform === 'bilibili',
         danmaku: withDanmaku.value && platform === 'bilibili',
         ...(platform === 'netease' ? { lyricsTranslate: withLyricsTranslate.value } : {}),

@@ -435,7 +435,7 @@
               <!-- 附属开关（图集与商城没有字幕/弹幕/封面这些产物，整行不显示） -->
               <div v-if="!hasGallery" style="display:flex;align-items:center;gap:18px;flex-wrap:wrap">
                 <span class="section-label">{{ t('sidecars') }}</span>
-                <label class="switch" v-if="result.media.thumbnail && ['douyin', 'bilibili'].includes(result.platform)">
+                <label class="switch" v-if="result.media.thumbnail && ['douyin', 'bilibili', 'xiaohongshu'].includes(result.platform)">
                   <input type="checkbox" v-model="withCover" @change="applySidecarsToAll('cover')">
                   <span class="track"></span>{{ t('cover') }}
                 </label>
@@ -539,6 +539,7 @@
                   <span>{{ j.formatId || '—' }}</span>
                   <span v-if="j.actualFormat">{{ t('actualQuality') }} {{ j.actualFormat.label }}</span>
                   <span v-if="j.imageFiles">{{ t('savedImages') }} {{ j.imageFiles.length + (j.detailImageFiles || []).length }} · {{ size(j.imageBytes) }}</span>
+                  <span v-if="j.noteFile">{{ t('savedNote') }}</span>
                   <span v-if="j.srtLang && j.srtCount">{{ t('subs') }} {{ j.subtitles?.length > 1 ? j.subtitles.filter(s => s.status === 'saved').length + '/' + j.subtitles.length : j.srtLang }}</span>
                   <span v-if="j.chapterStatus === 'embedded'">{{ t('chapterCount') }} {{ j.chapterCount }}</span>
                   <span>{{ size(j.bytes) }}<template v-if="j.total"> / {{ size(j.total) }}</template></span>

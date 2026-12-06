@@ -17,6 +17,8 @@ export interface ArtifactInput extends Sidecars, Partial<ShopImageFiles> {
   coverReason?: string;
   warnings?: string[];
   lyrics?: LyricOutputs;
+  noteFile?: string | null;
+  metadataFile?: string | null;
 }
 
 /** 只核对引擎明确交付的文件。目录、空文件及先前遗留的同名附属都不能算本次成功。 */
@@ -90,6 +92,8 @@ export function buildArtifacts(out: ArtifactInput, requested: string | null, opt
   addSidecars(add, out, { ...opts, subs: wantsSubtitles(opts, requested) });
   if (out.lyrics || opts.lyricsOnly) add('lyrics', out.lyrics?.original, out.lyrics?.reason);
   if (opts.lyricsTranslate) add('lyrics_translation', out.lyrics?.translation, out.lyrics?.translationReason);
+  if (out.noteFile) add('note', out.noteFile, null, 'note');
+  if (out.metadataFile) add('metadata', out.metadataFile, null, 'metadata');
   return files;
 }
 
