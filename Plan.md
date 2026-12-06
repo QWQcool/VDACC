@@ -58,5 +58,5 @@
 
 1. **4.5.1 列表增量同步**（已完成）
    - 基于 `ts-archive.sqlite` + `batch`（[core/archive.ts](ts/src/core/archive.ts) `findArchivedKeysForBatch` + [core/batch_plan.ts](ts/src/core/batch_plan.ts)），支持 CLI `--only-new`、HTTP `onlyNew` 与 MCP `batch(only_new=true)`：按目标产物种类与 B 站 CID 精确判重、逐条核验磁盘文件仍在（删文件自动补缺）、B 站收藏夹/合集跨页自动扫描，全部已落盘时返回干净的 `upToDate: true`。
-2. **4.5.2 Android 真机回归与能力同步**：真机验证系统分享、后台恢复与 SAF 目录授权，同步 4.1–4.3 的纯 HTTP 能力（B 站多轨字幕、抖音普通图文）。
+2. **4.5.2 Android 能力同步与真机回归**：已完成纯 HTTP 能力同步（小红书图文/视频/正文、网易云纯歌词与翻译歌词、跨平台音乐搜索、B 站收藏夹/合集、多轨多格式字幕、抖音普通图文）及待测试版本 APK（`com.vdacc.app.testing`）打包；真机系统分享、后台恢复与 SAF 目录授权回归待实机检验。
 3. **4.5.3 发版收口**：补打 `v4.2.0` 及后续版本标签与 GitHub Release 附件（`vdacc-mcp.zip` / `video-acquire-ts.zip`），持续完善跨宿主 MCP 零摩擦接入体验。

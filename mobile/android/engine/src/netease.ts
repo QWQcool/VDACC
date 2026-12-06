@@ -26,7 +26,7 @@ const API = 'https://music.163.com';
 /** `song` 只给下载侧取专辑名/发行时间用，不进对外契约。 */
 type ProbeBundle = { probe: ProbeResult; urls: Map<string, UrlEntry>; song: any };
 
-/** 桌面端同一套链接解析：裸数字 / `?id=` / `/song/<id>`。 */
+/** 桌面端同一套链接解析：裸数字 / `?id=` / `#/song?id=` / `/song/<id>`。 */
 export function extractSongId(input: string): string {
   const raw = (input || '').trim();
   if (/^\d+$/.test(raw)) return raw;
@@ -34,6 +34,13 @@ export function extractSongId(input: string): string {
     const url = new URL(raw);
     const id = url.searchParams.get('id');
     if (id && /^\d+$/.test(id)) return id;
+    if (/\/song\b/.test(url.hash)) {
+      const q = new URLSearchParams(url.hash.split('?')[1] || '');
+      const hid = q.get('id') || '';
+      if (/^\d+$/.test(hid)) return hid;
+      const hm = /\/song\/(\d+)/.exec(url.hash);
+      if (hm) return hm[1];
+    }
     const m = /\/song\/(\d+)/.exec(url.pathname);
     if (m) return m[1];
   } catch {
@@ -303,10 +310,16 @@ export type NeteaseDownloadResult = {
   bytes: number;
   name: string;
   label: string;
-  actualFormat: AudioFormat;
+  actualFormat?: AudioFormat;
   resumeFrom: number;
   ms: number;
+  lyricsFiles?: string[];
   warnings: string[];
+};
+
+export type NeteaseDownloadOptions = {
+  lyricsOnly?: boolean;
+  lyricsTranslate?: boolean;
 };
 
 /** 封面走网易云的 `?param=600y600`：服务端缩放，省一次端上解码，也避免内嵌 5MB 原图。 */
@@ -354,8 +367,50 @@ export async function downloadNetease(
   input: string,
   formatId: string | null,
   hooks: NeteaseDownloadHooks = {},
+  options: NeteaseDownloadOptions = {},
 ): Promise<NeteaseDownloadResult> {
   const started = Date.now();
+  const warnings: string[] = [];
+
+  // 仅取歌词（不探测/下载音频，会员曲也能取公开歌词）
+  if (options.lyricsOnly) {
+    const sid = extractSongId(input);
+    if (!sid) throw new VdlError('bad_input', `识别不出歌曲 ID: ${input}`);
+    const detail = await apiJson(`/api/song/detail/?id=${sid}&ids=%5B${sid}%5D`);
+    const song = (detail.songs || [])[0];
+    if (!song) throw new VdlError('not_found', `查不到这首歌（id=${sid}）`);
+    const title = String(song.name || `netease_${sid}`);
+    const stem = `${sid}_${safeName(title)}`;
+    const lyric = await apiJson(`/api/song/lyric?id=${sid}&lv=1&kv=1&tv=-1`);
+    const origText = String((lyric.lrc || {}).lyric || '').trim();
+    if (!origText) {
+      throw new VdlError('no_lyrics', '这首歌没有可用歌词（可能是纯音乐或平台未提供）');
+    }
+    const origSaved = await writeTextAndPublish(`${stem}.lrc`, `${origText}\n`);
+    const lyricsFiles = [origSaved.path];
+    let totalBytes = origSaved.bytes;
+    if (options.lyricsTranslate) {
+      const transText = String((lyric.tlyric || {}).lyric || '').trim();
+      if (transText) {
+        const transSaved = await writeTextAndPublish(`${stem}.zh.lrc`, `${transText}\n`);
+        lyricsFiles.push(transSaved.path);
+        totalBytes += transSaved.bytes;
+      } else {
+        warnings.push('这首歌没有翻译歌词，仅保存原词');
+      }
+    }
+    return {
+      path: origSaved.path,
+      bytes: totalBytes,
+      name: `${stem}.lrc`,
+      label: '仅歌词',
+      resumeFrom: 0,
+      ms: Date.now() - started,
+      lyricsFiles,
+      warnings,
+    };
+  }
+
   const { probe, urls, song } = await probeImpl(input);
 
   const cached = selectNeteaseFormat(probe.formats, urls, formatId);
@@ -385,8 +440,6 @@ export async function downloadNetease(
       `只拿到 ${actual} 字节，接口声明整曲约 ${cached.declared} 字节`,
       '可能是试听片段或下载被截断：确认账号权益后重试，或改用其它档位');
   }
-
-  const warnings: string[] = [];
 
   await verifyStagedFlac(name, ext);
   // 标签与封面
@@ -419,11 +472,25 @@ export async function downloadNetease(
 
   const published = await publishStaged(name);
 
-  // 歌词单独落 .lrc（与桌面端同名规则：把扩展名换掉）
+  // 歌词单独落 .lrc（可选翻译歌词 .zh.lrc；歌词失败不影响音频）
+  const lyricsFiles: string[] = [];
   try {
     const lyric = await apiJson(`/api/song/lyric?id=${probe.media!.id}&lv=1&kv=1&tv=-1`);
+    const baseStem = name.replace(/\.\w+$/, '');
     const text = String((lyric.lrc || {}).lyric || '').trim();
-    if (text) await writeTextAndPublish(`${name.replace(/\.\w+$/, '')}.lrc`, `${text}\n`);
+    if (text) {
+      const saved = await writeTextAndPublish(`${baseStem}.lrc`, `${text}\n`);
+      lyricsFiles.push(saved.path);
+    }
+    if (options.lyricsTranslate) {
+      const trans = String((lyric.tlyric || {}).lyric || '').trim();
+      if (trans) {
+        const savedTrans = await writeTextAndPublish(`${baseStem}.zh.lrc`, `${trans}\n`);
+        lyricsFiles.push(savedTrans.path);
+      } else {
+        warnings.push('这首歌没有翻译歌词');
+      }
+    }
   } catch {
     // 歌词失败不影响音频（与桌面端同一条规矩）
   }
@@ -436,6 +503,7 @@ export async function downloadNetease(
     actualFormat: audioFormat(fmt),
     resumeFrom: handle.resumeFrom,
     ms: Date.now() - started,
+    ...(lyricsFiles.length ? { lyricsFiles } : {}),
     warnings,
   };
 }

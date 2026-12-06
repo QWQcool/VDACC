@@ -76,6 +76,11 @@ function toResponse(reply: HttpReply, method: string): Response {
   const bytes = reply.bodyBase64 ? base64ToBytes(reply.bodyBase64) : new Uint8Array(0);
   const response = new Response(bodyless ? null : bytes, { status: reply.status, headers });
 
+  // 透传重定向后的最终地址（如 xhslink.com → xiaohongshu.com/explore/...），与浏览器 fetch 语义一致
+  if (reply.url) {
+    Object.defineProperty(response, 'url', { value: reply.url });
+  }
+
   // CookieJar.absorb 优先调 getSetCookie()：多条 Set-Cookie 合成一条会丢 cookie
   Object.defineProperty(response.headers, 'getSetCookie', {
     value: () => (reply.setCookie || []).slice(),
@@ -83,8 +88,21 @@ function toResponse(reply: HttpReply, method: string): Response {
   return response;
 }
 
+/** 低版本 Android WebView（minSdk 26）可能没有 AbortSignal.timeout，这里兜底补齐。 */
+function ensureAbortTimeout() {
+  const AS = globalThis.AbortSignal as unknown as { timeout?: (ms: number) => AbortSignal } | undefined;
+  if (AS && typeof AS.timeout !== 'function') {
+    AS.timeout = (ms: number) => {
+      const ctrl = new AbortController();
+      setTimeout(() => ctrl.abort(), ms);
+      return ctrl.signal;
+    };
+  }
+}
+
 /** 换掉全局 fetch。桥不存在（例如在 Bun 里跑 selftest）时什么都不做，返回 false。 */
 export function installBridgeFetch(): boolean {
+  ensureAbortTimeout();
   const holder = globalThis as unknown as {
     VDACC_BRIDGE?: { post?: unknown };
     fetch?: unknown;

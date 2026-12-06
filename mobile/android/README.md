@@ -7,7 +7,7 @@
 | **本地引擎**（默认） | `web/vue` 产物 + `local-api.js` + TS 引擎 bundle 跑在 WebView，下载与合并都在手机上完成 | 手机 `Download/VDACC`（或自选 SAF 目录） |
 | **连电脑** | 加载电脑局域网服务 `http://<IP>:8765/?token=...`，解析、队列与下载都在电脑上执行 | 电脑输出目录 |
 
-本地引擎已支持抖音短视频、B 站（分 P / 弹幕 / 字幕 / DASH 本地封装合并）、网易云 / QQ / 酷我 / 酷狗（含专辑与歌单分页）、系统分享直达解析、完成通知、自选目录与端上登录。
+本地引擎已支持抖音短视频与普通图文、小红书图文/视频/笔记正文、B 站（分 P / 收藏夹与合集 / 弹幕 / 多轨多格式字幕 / DASH 本地封装合并）、网易云 / QQ / 酷我 / 酷狗（含跨平台搜索、专辑与歌单分页、网易云纯歌词与翻译歌词）、系统分享直达解析、完成通知、自选目录与端上登录。
 
 ## 构建与自检
 
@@ -23,6 +23,7 @@ bun selftest.mjs
 # 2) 构建 APK（需 JDK 17、Gradle 8.7、Android SDK 34）
 # mobile/android/local.properties 写正斜杠：sdk.dir=C:/tools/android-sdk
 gradle -p mobile/android assembleDebug
+gradle -p mobile/android assemblePreview   # 待测试版本（独立包名 com.vdacc.app.testing，可与正式版并存）
 gradle -p mobile/android assembleRelease   # 需要 keystore.properties，模板见 keystore.properties.example
 ```
 

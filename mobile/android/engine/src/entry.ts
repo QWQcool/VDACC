@@ -20,6 +20,8 @@ import { runOperation } from '../../../../ts/src/core/operation';
 import { readId3v2 } from '../../../../ts/src/core/tags';
 import { planAlbum } from '../../../../ts/src/core/album';
 import { douyinImages, previewDouyin, probeDouyin, type DouyinImageItem } from '../../../../ts/src/engines/douyin_probe';
+import { fetchCollectionPure, parseCollectionTarget } from '../../../../ts/src/engines/bilibili_collection_core';
+import { searchMusic } from '../../../../ts/src/engines/music_search';
 import { bytesToBase64, createHash, randomBytes } from '../shims/crypto';
 import { md5Hex, toBytes, toHex } from '../shims/md5';
 import { BridgeError, call, pendingBridgeCalls, setBridgeTransport } from '../shims/bridge';
@@ -46,6 +48,7 @@ import {
   albumTracks as qqAlbumTracks, playlistTracks as qqPlaylistTracks,
   downloadQQ, probeQQ, parseSongmid,
 } from './qq';
+import { downloadXiaohongshu, probeXiaohongshu } from './xiaohongshu';
 import { readHead, rewriteStaged } from './staging';
 
 /**
@@ -460,7 +463,7 @@ export async function writeProbe(text?: string): Promise<ProbeResult> {
 /** 引擎自述：页面上直接显示，防止「看起来在跑其实是旧包」。 */
 export function engineInfo() {
   return {
-    version: '0.1.0-m1e',
+    version: '4.2.0-testing',
     builtAt: typeof BUILD_STAMP === 'string' ? BUILD_STAMP : 'unknown',
     randomProbe: toHex(randomBytes(4)),
     md5Available: typeof createHash === 'function',
@@ -534,6 +537,9 @@ export type DownloadResult = BiliSidecarStatus & {
   imageFiles?: string[];
   detailImageFiles?: string[];
   imageBytes?: number;
+  noteFile?: string | null;
+  metadataFile?: string | null;
+  lyricsFiles?: string[];
   /** 非致命问题（标签写失败、封面跳过…）：界面要显示出来，不能吞掉。 */
   warnings?: string[];
 };
@@ -542,6 +548,7 @@ export type DownloadResult = BiliSidecarStatus & {
 export type SidecarOptions = {
   subs?: boolean; subLang?: string; subLangs?: string[]; subFormats?: SubtitleFormat[];
   chapters?: boolean; danmaku?: boolean; cover?: boolean;
+  lyricsOnly?: boolean; lyricsTranslate?: boolean;
   imageIndices?: number[]; imageKeys?: Record<string, string>;
 };
 
@@ -776,8 +783,31 @@ export async function probeAny(text: string, inspectOnly = false) {
     const result = await probeMusic(target, platform);
     return { ...result, ms: Date.now() - started };
   }
+  if (platform === 'xiaohongshu') {
+    const started = Date.now();
+    const result = await probeXiaohongshu(text);
+    return { ...result, ms: Date.now() - started };
+  }
   if (platform === 'douyin') return probeShare(text);
-  throw codedError('unsupported', `手机端暂不支持这个平台（识别为 ${platform}）：目前支持抖音、B站、网易云、酷我、酷狗、QQ 音乐`);
+  throw codedError('unsupported', `手机端暂不支持这个平台（识别为 ${platform}）：目前支持抖音、小红书、B站、网易云、酷我、酷狗、QQ 音乐`);
+}
+
+/** 端上跨平台音乐搜索（网易云 / QQ / 酷我 / 酷狗），与桌面 `/api/search` 共用引擎。 */
+export async function searchAny(input: {
+  query?: unknown; platform?: unknown; page?: unknown; pageSize?: unknown;
+}) {
+  return searchMusic(input);
+}
+
+/** 端上 B站收藏夹 / 合集列表翻页，原生 `Http.kt` 自动附加登录 Cookie。 */
+export async function collectionAny(text: string, page = 1, kind?: string) {
+  const target = firstUrl(text) || (text || '').trim();
+  if (/seriesdetail/i.test(target)) {
+    throw codedError('unsupported', 'B站「系列」暂不支持，请用收藏夹或合集链接');
+  }
+  const parsed = parseCollectionTarget(target, kind);
+  if (!parsed) throw codedError('bad_input', '认不出这是收藏夹还是合集链接');
+  return fetchCollectionPure(parsed, Math.max(1, Number(page) || 1), { cookie: '' });
 }
 
 /**
@@ -840,7 +870,12 @@ export async function downloadAny(
   if (formatId === 'subtitle' || subOpts.subLang || subOpts.subLangs?.length || subOpts.subFormats?.length
     || sidecars.chapters) requireBili(target);
   const platform = platformOf(target);
-  if (platform === 'netease') return downloadNetease(target, formatId, hooks);
+  if (platform === 'netease') {
+    return downloadNetease(target, formatId, hooks, {
+      lyricsOnly: sidecars.lyricsOnly,
+      lyricsTranslate: sidecars.lyricsTranslate,
+    });
+  }
   if (platform === 'bilibili') {
     return downloadBilibili(target, formatId, hooks, {
       subs: sidecars.subs,
@@ -852,8 +887,15 @@ export async function downloadAny(
   if (platform === 'kuwo' || platform === 'kugou' || platform === 'qq') {
     return downloadMusic(target, platform, formatId, hooks);
   }
+  if (platform === 'xiaohongshu') {
+    return downloadXiaohongshu(text, formatId, hooks, {
+      cover: sidecars.cover,
+      imageIndices: sidecars.imageIndices,
+      imageKeys: sidecars.imageKeys,
+    });
+  }
   if (platform === 'douyin') return downloadShare(text, formatId, hooks, sidecars);
-  throw codedError('unsupported', `手机端暂不支持这个平台（识别为 ${platform}）：目前支持抖音、B站、网易云、酷我、酷狗、QQ 音乐`);
+  throw codedError('unsupported', `手机端暂不支持这个平台（识别为 ${platform}）：目前支持抖音、小红书、B站、网易云、酷我、酷狗、QQ 音乐`);
 }
 
 /**
@@ -1033,6 +1075,10 @@ const api = {
   probeAny,
   downloadAny,
   albumAny,
+  searchAny,
+  collectionAny,
+  probeXiaohongshu,
+  downloadXiaohongshu,
   probeNetease,
   downloadNetease,
   probeBilibili,

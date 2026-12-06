@@ -182,6 +182,104 @@ function fakeBridge(method, payload) {
           duration: 180 + i,
         }));
         body = { data: { total: 12, info: all.slice((page - 1) * size, page * size) } };
+      } else if (/\/api\/song\/lyric/.test(url)) {
+        body = {
+          code: 200,
+          lrc: { lyric: '[00:01.00]故事的小黄花\n[00:05.00]从出生那年就飘着' },
+          tlyric: { lyric: '[00:01.00]The little yellow flower\n[00:05.00]Floating since birth' },
+        };
+      } else if (/\/api\/cloudsearch\/pc/.test(url)) {
+        body = {
+          code: 200,
+          result: {
+            songCount: 1,
+            songs: [{
+              id: 186016, name: '晴天', dt: 269000,
+              ar: [{ name: '周杰伦' }], al: { name: '叶惠美' }, fee: 8,
+            }],
+          },
+        };
+      } else if (/\/x\/v3\/fav\/resource\/list/.test(url)) {
+        body = {
+          code: 0,
+          data: {
+            info: { title: '端上收藏夹自检', media_count: 2, upper: { name: '测试UP' } },
+            has_more: false,
+            medias: [
+              { bvid: 'BV1GJ411x7h7', title: '收藏视频 1', duration: 120, attr: 0, upper: { name: 'UP1' } },
+              { bvid: '', title: '已失效视频', duration: 0, attr: 9, upper: { name: '' } },
+            ],
+          },
+        };
+      } else if (/xhslink\.com\/a\/img1/.test(url)) {
+        const xhsHtml = '<!doctype html><html><script>window.__INITIAL_STATE__=' + JSON.stringify({
+          note: {
+            noteDetailMap: {
+              '67521111000000001e000001': {
+                note: {
+                  noteId: '67521111000000001e000001',
+                  type: 'normal',
+                  title: '端上小红书图文自检',
+                  desc: '西湖秋日极简穿搭与胶片攻略',
+                  user: { nickname: '旅拍小王', userId: 'u001' },
+                  tagList: [{ name: '穿搭' }, { name: '杭州' }],
+                  time: 1733443200000,
+                  imageList: [
+                    { fileId: 'xhs-f-1', width: 1080, height: 1440, infoList: [{ imageScene: 'WB_DFT', url: 'https://sns-webpic-qc.xhscdn.com/img1.jpg' }] },
+                    { fileId: 'xhs-f-2', width: 1080, height: 1440, infoList: [{ imageScene: 'WB_DFT', url: 'https://sns-webpic-qc.xhscdn.com/img2.jpg' }] },
+                  ],
+                },
+              },
+            },
+          },
+        }) + '</script></html>';
+        return {
+          ok: true,
+          data: {
+            status: 200,
+            url: 'https://www.xiaohongshu.com/explore/67521111000000001e000001?xsec_token=tok_img1',
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+            setCookie: [],
+            bodyBase64: Buffer.from(xhsHtml, 'utf8').toString('base64'),
+            bytes: Buffer.byteLength(xhsHtml),
+          },
+        };
+      } else if (/xiaohongshu\.com\/explore\/67521111000000001e000002/.test(url)) {
+        const xhsVidHtml = '<!doctype html><html><script>window.__INITIAL_STATE__=' + JSON.stringify({
+          note: {
+            noteDetailMap: {
+              '67521111000000001e000002': {
+                note: {
+                  noteId: '67521111000000001e000002',
+                  type: 'video',
+                  title: '端上小红书视频自检',
+                  desc: '手冲咖啡视频记录',
+                  user: { nickname: '咖啡师小李', userId: 'u002' },
+                  imageList: [{ fileId: 'xhs-v-cover', width: 1080, height: 1920, urlDefault: 'https://sns-webpic-qc.xhscdn.com/cover.jpg' }],
+                  video: {
+                    capa: { duration: 15 },
+                    media: {
+                      stream: {
+                        h264: [{ width: 1080, height: 1920, fps: 30, size: 4200000, masterUrl: 'https://sns-video-bd.xhscdn.com/v1.mp4' }],
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        }) + '</script></html>';
+        return {
+          ok: true,
+          data: {
+            status: 200,
+            url,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+            setCookie: [],
+            bodyBase64: Buffer.from(xhsVidHtml, 'utf8').toString('base64'),
+            bytes: Buffer.byteLength(xhsVidHtml),
+          },
+        };
       } else if (/\/ttwid\/register/.test(url)) {
         return {
           ok: true,
@@ -438,6 +536,39 @@ const dyGalleryChecks = [
 
 console.log('[selftest] 抖音图文与 SHA-256（假 http）');
 for (const [name, actual, expected] of dyGalleryChecks) {
+  const ok = JSON.stringify(actual) === JSON.stringify(expected);
+  console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : `  期望=${JSON.stringify(expected)} 实际=${JSON.stringify(actual)}`}`);
+  if (!ok) report.ok = false;
+}
+
+/* ─────────────── 8. 小红书图文/视频/正文、网易云纯歌词、音乐搜索、B站收藏夹 ─────────────── */
+
+const xhsImgProbe = await engine.probeAny('分享小红书笔记 http://xhslink.com/a/img1 看看');
+const xhsVidProbe = await engine.probeAny('https://www.xiaohongshu.com/explore/67521111000000001e000002?xsec_token=tok_v');
+const xhsNoteDl = await engine.downloadAny('http://xhslink.com/a/img1', 'note');
+const neteaseLyricDl = await engine.downloadAny('https://music.163.com/#/song?id=186016', null, {}, {
+  lyricsOnly: true,
+  lyricsTranslate: true,
+});
+const searchRes = await engine.searchAny({ query: '晴天', platform: 'netease', page: 1, pageSize: 5 });
+const favRes = await engine.collectionAny('https://space.bilibili.com/1/favlist?fid=3473916881', 1);
+
+const syncChecks = [
+  ['小红书短链图文探测 ok=true', xhsImgProbe.ok, true],
+  ['小红书重定向后保留最终 source_url', xhsImgProbe.media?.source_url, 'https://www.xiaohongshu.com/explore/67521111000000001e000001?xsec_token=tok_img1'],
+  ['小红书图文图片数量=2', xhsImgProbe.media?.images?.length, 2],
+  ['小红书图文档位含 images + note', xhsImgProbe.formats?.map((f) => f.id), ['images', 'note']],
+  ['小红书视频探测含视频流与 note 档位', xhsVidProbe.formats?.map((f) => f.id), ['xhs-h264-1080x1920', 'note']],
+  ['小红书 note 模式落盘 note.txt', String(xhsNoteDl.noteFile || '').endsWith('.note.txt'), true],
+  ['小红书 note 模式落盘 metadata.json', String(xhsNoteDl.metadataFile || '').endsWith('.metadata.json'), true],
+  ['网易云纯歌词+翻译输出两份 lrc', neteaseLyricDl.lyricsFiles?.length, 2],
+  ['网易云翻译歌词带 .zh.lrc 后缀', String(neteaseLyricDl.lyricsFiles?.[1] || '').endsWith('.zh.lrc'), true],
+  ['端上音乐搜索返回命中曲目', searchRes.ok && searchRes.groups?.[0]?.tracks?.[0]?.title, '晴天'],
+  ['端上 B站收藏夹翻页返回正确条数与失效状态', [favRes.title, favRes.items.length, favRes.items[1].state], ['端上收藏夹自检', 2, 'gone']],
+];
+
+console.log('[selftest] 4.1-4.3 纯 HTTP 端上同步能力（小红书 / 纯歌词 / 音乐搜索 / B站收藏夹）');
+for (const [name, actual, expected] of syncChecks) {
   const ok = JSON.stringify(actual) === JSON.stringify(expected);
   console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : `  期望=${JSON.stringify(expected)} 实际=${JSON.stringify(actual)}`}`);
   if (!ok) report.ok = false;

@@ -24,8 +24,9 @@ android {
         // 26：前台服务与通知渠道的语义干净（设计稿 §13 决策，2026-10-27 拍板）
         minSdk 26
         targetSdk 34
-        versionCode 5
+        versionCode 6
         versionName '4.2.0'
+        manifestPlaceholders = [appName: 'VDACC']
     }
 
     signingConfigs {
@@ -43,6 +44,15 @@ android {
         release {
             minifyEnabled false
             if (hasReleaseKey) signingConfig signingConfigs.release
+        }
+        // 待测试版本：独立包名与桌面显示名，可与正式版并存安装而不覆盖正式版数据
+        // （AGP 禁止 buildType 名以 test 开头，故任务名为 assemblePreview）
+        preview {
+            initWith buildTypes.debug
+            applicationIdSuffix '.testing'
+            versionNameSuffix '-testing'
+            manifestPlaceholders = [appName: 'VDACC 待测试版本']
+            signingConfig signingConfigs.debug
         }
     }
 

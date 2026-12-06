@@ -23,7 +23,7 @@
 
     <!-- usesCleartextTraffic：服务端是 http://<局域网IP>:端口，没有 TLS；壳子只连自己的电脑 -->
     <application
-        android:label="@string/app_name"
+        android:label="${appName}"
         android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 

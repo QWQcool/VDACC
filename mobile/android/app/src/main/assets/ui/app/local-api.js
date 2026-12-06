@@ -73,7 +73,8 @@
   }
 
   const sidecarFields = ['srtStatus', 'srtCid', 'srt', 'srtCount', 'srtLang', 'srtReason', 'subtitles', 'danmakuCount',
-    'chapterStatus', 'chapterCount', 'chapterReason', 'imageFiles', 'detailImageFiles', 'imageBytes'];
+    'chapterStatus', 'chapterCount', 'chapterReason', 'imageFiles', 'detailImageFiles', 'imageBytes',
+    'noteFile', 'metadataFile', 'lyricsFiles'];
 
   function upsert(job) {
     const at = jobs.findIndex((one) => one.id === job.id);
@@ -120,6 +121,7 @@
       }, {
         subs: job.subs, subLang: job.subLang, subLangs: job.subLangs, subFormats: job.subFormats,
         chapters: job.chapters, danmaku: job.danmaku, cover: job.cover,
+        lyricsOnly: job.lyricsOnly, lyricsTranslate: job.lyricsTranslate,
         imageIndices: job.imageIndices, imageKeys: job.imageKeys,
       });
       job.status = 'done';
@@ -241,6 +243,26 @@
       }
     }
 
+    if (path === '/api/search' && method === 'POST') {
+      try {
+        const result = await engine().searchAny({
+          query: body.query,
+          platform: body.platform,
+          page: body.page,
+          pageSize: body.pageSize,
+        });
+        return { status: 200, data: result };
+      } catch (error) {
+        return {
+          status: 200,
+          data: {
+            schema: 2, ok: false, groups: [],
+            error: { code: (error && error.code) || 'error', message: String((error && error.message) || error) },
+          },
+        };
+      }
+    }
+
     if (path === '/api/album' && method === 'POST') {
       const target = String(body.url || '').trim();
       if (!target) return { status: 400, data: { ok: false, error: { code: 'bad_input', message: '缺少 url' } } };
@@ -279,6 +301,8 @@
           // 附属产物开关与桌面 /api/jobs 同名字段；端上目前只有 B站 认它们
           subs: !!body.subs, danmaku: !!body.danmaku, cover: !!body.cover,
           subLang: body.subLang, subLangs: body.subLangs, subFormats: body.subFormats, chapters: body.chapters === true,
+          ...(body.lyricsOnly ? { lyricsOnly: true } : {}),
+          ...(body.lyricsTranslate ? { lyricsTranslate: true } : {}),
           ...(Array.isArray(body.imageIndices) ? { imageIndices: body.imageIndices } : {}),
           ...(body.imageKeys && typeof body.imageKeys === 'object' ? { imageKeys: body.imageKeys } : {}),
           status: 'queued', percent: 0, bytes: 0, total: 0, createdAt: Date.now(),
@@ -402,10 +426,25 @@
       }
     }
 
-    // 收藏夹/合集只有桌面端接了（B站 列表入口）：端上明确说不支持，
-    // 不要让用户以为「粘了没反应」是链接坏了。
     if (path === '/api/collection' && method === 'POST') {
-      return unsupported('手机端暂不支持收藏夹/合集，请在电脑的网页界面里挑');
+      const target = String(body.url || '').trim();
+      if (!target) return { status: 400, data: { ok: false, error: { code: 'bad_input', message: '缺少 url' } } };
+      try {
+        const result = await engine().collectionAny(target, Number(body.page) || 1, body.kind);
+        return ok(result);
+      } catch (error) {
+        return {
+          status: 200,
+          data: {
+            ok: false,
+            error: { code: (error && error.code) || 'error', message: String((error && error.message) || error) },
+          },
+        };
+      }
+    }
+
+    if (path === '/api/presets' && method === 'GET') {
+      return ok({ presets: [] });
     }
 
     // 解析前预览要拿远端直链（涉及 UA/Referer 与合并流），端上暂不支持：
