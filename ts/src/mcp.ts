@@ -77,7 +77,7 @@ export const TOOLS: ToolDef[] = [
     description:
       '按档位下载到本机输出目录。B站 会本地合并音视频（需要 ffmpeg）；'
       + 'B站字幕支持 sub_langs 多语言和 sub_formats 多格式（srt/txt/json）；'
-      + '商城图片按 imageFiles、detailImageFiles 查实际路径，两组图片合计 imageBytes 字节。'
+      + '图集与商城图片按 imageFiles、detailImageFiles 查实际路径，图片合计 imageBytes 字节。'
       + '完成后逐项核对 artifacts 的来源、请求和实际档位、路径、字节数。status=missing 时读 reason，旧记录清单可能为 null。done 只表示主任务完成，要求字幕时核对 artifacts、srt、srtCount 和 srtReason。wait_ms>0 时最多等这么久拿结果，'
       + '否则立刻返回 job_id，用 jobs 查进度。',
     inputSchema: {
@@ -95,7 +95,7 @@ export const TOOLS: ToolDef[] = [
         lyrics_only: { type: 'boolean', description: '网易云：直接取歌词，无需先探测音频档位；完成后读 lyricsFiles' },
         lyrics_translate: { type: 'boolean', description: '网易云：有翻译时同时保存翻译歌词' },
         image_indices: { type: 'array', minItems: 1, items: { type: 'integer', minimum: 1 },
-          description: '商城主图序号，从 1 开始。选图只取所选项，同时取视频可指定 format_id=shop-video' },
+          description: '图集或商城主图序号，从 1 开始。选图只取所选项；商城同时取视频可指定 format_id=shop-video，抖音图文同时取配乐可指定 format_id=audio' },
         detail_indices: { type: 'array', minItems: 1, items: { type: 'integer', minimum: 1 }, description: '商城详情图序号，从 1 开始' },
         image_keys: { type: 'object', additionalProperties: { type: 'string' }, description: '可传 probe 的 imageKeys，核对选图后素材是否换序' },
         force: { type: 'boolean', description: '跳过已完成历史的复用，重新检查下载；仍按引擎规则续传' },
@@ -218,8 +218,10 @@ export function summarizeProbe(data: any) {
     engine: data?.engine || null,
     title: media.title || '',
     author: media.author || '',
-    ...(data?.platform === 'douyin-shop' ? {
-      imageCount: media.images?.length || 0, detailCount: media.detailImages?.length || 0, imageKeys: media.imageKeys,
+    ...(data?.platform === 'douyin-shop' || media.images?.length || media.detailImages?.length ? {
+      imageCount: media.images?.length || 0,
+      ...(data?.platform === 'douyin-shop' || media.detailImages?.length ? { detailCount: media.detailImages?.length || 0 } : {}),
+      imageKeys: media.imageKeys,
     } : {}),
     duration_ms: media.duration_ms ?? null,
     ...(data?.platform === 'bilibili' ? {

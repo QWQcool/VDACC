@@ -21,7 +21,8 @@ import { retryPicture, shopSelection } from './core/shop_selection';
 import { runOperation } from './core/operation';
 import { currentLimitBytesPerSec, setLimitBytesPerSec } from './core/rate';
 import { getDouyin, previewDouyin, probeDouyin } from './engines/douyin';
-import { getShop, probeShop, ShopImageError } from './engines/douyin_shop';
+import { getShop, probeShop } from './engines/douyin_shop';
+import { GalleryImageError } from './core/gallery';
 import { resolveTarget } from './core/dispatch';
 import {
   albumTracks as neteaseAlbum, playlistTracks as neteasePlaylist,
@@ -186,8 +187,8 @@ async function probeUrl(url: string): Promise<ProbeResult> {
 async function downloadUrl(url: string, formatId: string,
                              opts: DownloadOptions = {}) {
   const resolved = await resolveTarget(url);
-  if ((opts.imageIndices || opts.detailIndices) && resolved.platform !== 'douyin-shop') {
-    throw new VdlError('bad_input', '选图只支持商城商品');
+  if ((opts.imageIndices || opts.detailIndices) && !['douyin-shop', 'douyin'].includes(resolved.platform)) {
+    throw new VdlError('bad_input', '选图只支持图集或商城商品');
   }
   url = resolved.target;
   switch (resolved.platform) {
@@ -433,7 +434,7 @@ async function runJob(job: Job): Promise<void> {
       } else {
         job.status = 'failed';
         job.error = failBody('ts', err).error;
-        if (err instanceof ShopImageError) {
+        if (err instanceof GalleryImageError) {
           const out = err.result;
           Object.assign(job, {
             ...shopImageFields(out), artifacts: buildArtifacts(out, job.formatId, job),
@@ -1065,7 +1066,7 @@ export function startServer(opts: ServeOptions = {}) {
       // 显示名：批量入口（专辑/歌单/收藏夹/分P）已经知道标题，带上它任务卡才不是一串 id
       const name = displayName(body.name);
       if (ids.length > 1 && (opts.imageIndices || opts.detailIndices)) {
-        throw new VdlError('bad_input', '选图时只需一个任务，同时下载视频可指定 shop-video');
+        throw new VdlError('bad_input', '选图时只需一个任务，同时下载视频或配乐可指定对应档位');
       }
       const created = submitJobs([...new Set(ids)].map((formatId) => ({ url: target, formatId, name, ...opts })), body.force === true);
       return json({

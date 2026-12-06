@@ -19,7 +19,7 @@ import { CookieJar, request } from '../../../../ts/src/core/http';
 import { runOperation } from '../../../../ts/src/core/operation';
 import { readId3v2 } from '../../../../ts/src/core/tags';
 import { planAlbum } from '../../../../ts/src/core/album';
-import { previewDouyin, probeDouyin } from '../../../../ts/src/engines/douyin_probe';
+import { douyinImages, previewDouyin, probeDouyin, type DouyinImageItem } from '../../../../ts/src/engines/douyin_probe';
 import { bytesToBase64, createHash, randomBytes } from '../shims/crypto';
 import { md5Hex, toBytes, toHex } from '../shims/md5';
 import { BridgeError, call, pendingBridgeCalls, setBridgeTransport } from '../shims/bridge';
@@ -531,6 +531,9 @@ export type DownloadResult = BiliSidecarStatus & {
   label: string;
   resumeFrom: number;
   ms: number;
+  imageFiles?: string[];
+  detailImageFiles?: string[];
+  imageBytes?: number;
   /** 非致命问题（标签写失败、封面跳过…）：界面要显示出来，不能吞掉。 */
   warnings?: string[];
 };
@@ -539,6 +542,7 @@ export type DownloadResult = BiliSidecarStatus & {
 export type SidecarOptions = {
   subs?: boolean; subLang?: string; subLangs?: string[]; subFormats?: SubtitleFormat[];
   chapters?: boolean; danmaku?: boolean; cover?: boolean;
+  imageIndices?: number[]; imageKeys?: Record<string, string>;
 };
 
 export type DownloadHooks = {
@@ -566,14 +570,42 @@ export async function downloadShare(
   text: string,
   formatId: string | null = null,
   hooks: DownloadHooks = {},
+  sidecars: SidecarOptions = {},
 ): Promise<DownloadResult> {
   const started = Date.now();
   let direct = '';
   let name = '';
   let label = '';
+  let galleryItems: DouyinImageItem[] | null = null;
+  let audioDirect = '';
+  let audioExt = 'mp3';
+  let mediaId = '';
+  let mediaTitle = '';
+  let sourceUrl = 'https://www.douyin.com/';
 
   await runOperation(async () => {
     const probe = await probeDouyin(text);
+    mediaId = probe.media?.id || '';
+    mediaTitle = probe.media?.title || mediaId;
+    sourceUrl = probe.media?.source_url || sourceUrl;
+    const items = mediaId ? douyinImages().get(mediaId) : undefined;
+    if (items?.length) {
+      galleryItems = items;
+      if (formatId && !['images', 'audio'].includes(formatId)) {
+        throw codedError('bad_input', '抖音图文档位可选 images 或 audio');
+      }
+      const audioFmt = probe.formats.find((f) => f.id === 'audio');
+      audioDirect = previewDouyin('audio');
+      audioExt = audioFmt?.ext || 'mp3';
+      if (formatId === 'audio' && !audioDirect) {
+        throw codedError('no_stream', '该图文作品没有可下载的配乐音频');
+      }
+      label = formatId === 'audio' ? (audioFmt?.label || '配乐音频') : `图集（${items.length} 张）`;
+      return;
+    }
+    if (sidecars.imageIndices?.length) {
+      throw codedError('bad_input', '该链接是普通视频，不支持按序号选图');
+    }
     // 显式点名了档位就必须命中：静默换档会让用户以为下到了 1080P（与桌面端同一条规矩）
     let picked = probe.formats.find((f) => f.recommended) || probe.formats[0];
     if (formatId) {
@@ -589,6 +621,100 @@ export async function downloadShare(
     name = `${probe.media!.id}_${safeName(probe.media!.title)}`
       + `_${safeName(picked.label, 16, picked.id)}.mp4`;
   });
+
+  if (galleryItems) {
+    const allItems = galleryItems as DouyinImageItem[];
+    const selective = !!(sidecars.imageIndices && sidecars.imageIndices.length);
+    const wantAudio = formatId === 'audio';
+    const wantImages = selective || !wantAudio;
+    const baseName = `${mediaId}_${safeName(mediaTitle)}`;
+
+    if (wantAudio && !wantImages) {
+      const audioName = `${baseName}_audio.${audioExt}`;
+      const handle = await startTransfer({
+        url: audioDirect, name: audioName, referer: sourceUrl, onProgress: hooks.onProgress,
+      });
+      hooks.onReady?.(handle.jobId, handle.resumeFrom);
+      const out = await handle.done;
+      return { ...out, label, resumeFrom: handle.resumeFrom, ms: Date.now() - started };
+    }
+
+    const chosen = selective ? [...new Set(sidecars.imageIndices!)].sort((a, b) => a - b) : allItems.map((x) => x.index);
+    const selectedItems = chosen.map((idx) => {
+      const item = allItems[idx - 1];
+      if (!item) throw codedError('bad_input', `图片序号越界：${idx}`);
+      if (sidecars.imageKeys && sidecars.imageKeys['image:' + idx] !== item.imageKey) {
+        throw codedError('identity_mismatch', '图片清单已变化，请重新解析后选择');
+      }
+      return item;
+    });
+
+    const totalSteps = selectedItems.length + (wantAudio ? 1 : 0);
+    const imageFiles: string[] = [];
+    let imageBytes = 0;
+    let audioPath = '';
+    let audioBytes = 0;
+    const warnings: string[] = [];
+    let doneSteps = 0;
+
+    if (wantAudio) {
+      const handle = await startTransfer({
+        url: audioDirect, name: `${baseName}_audio.${audioExt}`, referer: sourceUrl,
+      });
+      hooks.onReady?.(handle.jobId, handle.resumeFrom);
+      const out = await handle.done;
+      audioPath = out.path;
+      audioBytes = out.bytes;
+      doneSteps += 1;
+      hooks.onProgress?.(doneSteps, totalSteps);
+    }
+
+    for (const item of selectedItems) {
+      let saved: { path: string; bytes: number; name: string } | null = null;
+      let lastErr: unknown = null;
+      const num = String(item.index).padStart(2, '0');
+      for (const candidateUrl of item.urls) {
+        const extMatch = /\.([a-z0-9]{2,5})(?:$|\?)/i.exec(candidateUrl);
+        const ext = extMatch && ['jpg', 'jpeg', 'png', 'webp', 'gif'].includes(extMatch[1].toLowerCase())
+          ? (extMatch[1].toLowerCase() === 'jpeg' ? 'jpg' : extMatch[1].toLowerCase()) : 'jpg';
+        try {
+          const handle = await startTransfer({
+            url: candidateUrl, name: `${baseName}_${num}.${ext}`, referer: sourceUrl,
+          });
+          hooks.onReady?.(handle.jobId, handle.resumeFrom);
+          saved = await handle.done;
+          break;
+        } catch (err) {
+          if ((err as { code?: string })?.code === 'cancelled') throw err;
+          lastErr = err;
+        }
+      }
+      if (!saved) {
+        warnings.push(`第 ${item.index} 张图片下载失败：${(lastErr as Error)?.message || '请求失败'}`);
+      } else {
+        imageFiles.push(saved.path);
+        imageBytes += saved.bytes;
+      }
+      doneSteps += 1;
+      hooks.onProgress?.(doneSteps, totalSteps);
+    }
+
+    if (!imageFiles.length && !audioPath) {
+      throw codedError('download_failed', warnings[0] || '图集下载失败');
+    }
+    return {
+      path: audioPath || imageFiles[0],
+      bytes: wantAudio ? audioBytes : imageBytes,
+      name: `${baseName} (${imageFiles.length} 张)`,
+      label,
+      resumeFrom: 0,
+      ms: Date.now() - started,
+      imageFiles,
+      detailImageFiles: [],
+      imageBytes,
+      warnings,
+    };
+  }
 
   if (!direct) throw codedError('no_stream', `档位 ${label} 没有拿到直链（可能已过期，重试一次）`);
 
@@ -726,7 +852,7 @@ export async function downloadAny(
   if (platform === 'kuwo' || platform === 'kugou' || platform === 'qq') {
     return downloadMusic(target, platform, formatId, hooks);
   }
-  if (platform === 'douyin') return downloadShare(text, formatId, hooks);
+  if (platform === 'douyin') return downloadShare(text, formatId, hooks, sidecars);
   throw codedError('unsupported', `手机端暂不支持这个平台（识别为 ${platform}）：目前支持抖音、B站、网易云、酷我、酷狗、QQ 音乐`);
 }
 

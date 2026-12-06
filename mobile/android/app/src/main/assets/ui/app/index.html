@@ -382,9 +382,9 @@
 
               <div class="divider"></div>
 
-              <!-- 画质 / 其它素材；商城的图片档位移到下面画廊，避免两处重复开关 -->
+              <!-- 画质 / 其它素材；图集与商城的图片档位移到下面画廊，避免两处重复开关 -->
               <div v-if="qualityFormats.length" style="display:flex;align-items:center;gap:16px;flex-wrap:wrap">
-                <span class="section-label">{{ isShop ? t('assets') : t('quality') }}</span>
+                <span class="section-label">{{ hasGallery ? t('assets') : t('quality') }}</span>
                 <div class="quality-tray">
                   <button v-for="f in qualityFormats" :key="f.id"
                           :data-format-id="f.id" :aria-pressed="selected.includes(f.id)" :disabled="!f.available"
@@ -395,14 +395,14 @@
                     <span>{{ formatSub(f) }}</span>
                   </button>
                 </div>
-                <!-- 图片商品没有视频轨，这个「预览」点了也只会失败 -->
+                <!-- 图集与商城无视频预览入口 -->
                 <button class="btn ghost sm" style="margin-left:auto" :disabled="!selected.length"
-                        v-if="!isShop && !['kuwo', 'kugou'].includes(result.platform)"
+                        v-if="!hasGallery && !['kuwo', 'kugou'].includes(result.platform)"
                         @click="previewSelected">{{ t('preview') }}</button>
               </div>
 
-              <!-- 抖音商城：缩略图直接摆出来；每组一个开关决定下不下，点图看原图 -->
-              <div class="shop-gallery" v-if="isShop && shopGroups.length">
+              <!-- 图集与抖音商城：缩略图直接摆出来；每组一个开关决定下不下，点图看原图 -->
+              <div class="shop-gallery" v-if="hasGallery && shopGroups.length">
                 <div class="shop-gallery-head">
                   <span class="section-label">{{ t('gallery') }}</span>
                   <span class="help">{{ t('galleryHint') }}</span>
@@ -432,8 +432,8 @@
 
               <div class="divider"></div>
 
-              <!-- 附属开关（商城没有字幕/弹幕/封面这些产物，整行不显示） -->
-              <div v-if="!isShop" style="display:flex;align-items:center;gap:18px;flex-wrap:wrap">
+              <!-- 附属开关（图集与商城没有字幕/弹幕/封面这些产物，整行不显示） -->
+              <div v-if="!hasGallery" style="display:flex;align-items:center;gap:18px;flex-wrap:wrap">
                 <span class="section-label">{{ t('sidecars') }}</span>
                 <label class="switch" v-if="result.media.thumbnail && ['douyin', 'bilibili'].includes(result.platform)">
                   <input type="checkbox" v-model="withCover" @change="applySidecarsToAll('cover')">
@@ -550,7 +550,7 @@
                 <details v-if="pictureResults(j).length" :open="j.status === 'failed'">
                   <summary>{{ t('pictureResults') }}</summary>
                   <div class="picture-result" v-for="file in pictureResults(j)" :key="file.kind + file.index">
-                    {{ t(file.kind === 'image' ? 'shopImages' : 'shopDetail') }} {{ file.index }} · {{ file.path || file.reason }}
+                    {{ file.kind === 'detail_image' ? t('shopDetail') : (file.actualFormat === 'shop-images' ? t('shopImages') : t('galleryImages')) }} {{ file.index }} · {{ file.path || file.reason }}
                     <button v-if="file.status === 'missing'" class="btn ghost sm" @click="retry(j.id, file)">{{ t('retryImage') }}</button>
                   </div>
                 </details>

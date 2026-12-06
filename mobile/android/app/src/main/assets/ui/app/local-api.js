@@ -73,7 +73,7 @@
   }
 
   const sidecarFields = ['srtStatus', 'srtCid', 'srt', 'srtCount', 'srtLang', 'srtReason', 'subtitles', 'danmakuCount',
-    'chapterStatus', 'chapterCount', 'chapterReason'];
+    'chapterStatus', 'chapterCount', 'chapterReason', 'imageFiles', 'detailImageFiles', 'imageBytes'];
 
   function upsert(job) {
     const at = jobs.findIndex((one) => one.id === job.id);
@@ -120,6 +120,7 @@
       }, {
         subs: job.subs, subLang: job.subLang, subLangs: job.subLangs, subFormats: job.subFormats,
         chapters: job.chapters, danmaku: job.danmaku, cover: job.cover,
+        imageIndices: job.imageIndices, imageKeys: job.imageKeys,
       });
       job.status = 'done';
       job.percent = 100;
@@ -278,6 +279,8 @@
           // 附属产物开关与桌面 /api/jobs 同名字段；端上目前只有 B站 认它们
           subs: !!body.subs, danmaku: !!body.danmaku, cover: !!body.cover,
           subLang: body.subLang, subLangs: body.subLangs, subFormats: body.subFormats, chapters: body.chapters === true,
+          ...(Array.isArray(body.imageIndices) ? { imageIndices: body.imageIndices } : {}),
+          ...(body.imageKeys && typeof body.imageKeys === 'object' ? { imageKeys: body.imageKeys } : {}),
           status: 'queued', percent: 0, bytes: 0, total: 0, createdAt: Date.now(),
         };
         jobs.unshift(job);

@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import { getDouyin, probeDouyin } from './engines/douyin';
-import { getShop, probeShop, ShopImageError } from './engines/douyin_shop';
+import { getShop, probeShop } from './engines/douyin_shop';
+import { GalleryImageError } from './core/gallery';
 import { imageIndices } from './core/shop_selection';
 import { resolveTarget } from './core/dispatch';
 import { MAX_ALBUM_TRACKS, planAlbum } from './core/album';
@@ -319,7 +320,7 @@ if (cmd === 'auth') {
       const platform = resolvedTarget.platform;
       const target = resolvedTarget.target;
       const selecting = !!(selection.imageIndices || selection.detailIndices);
-      if (selecting && platform !== 'douyin-shop') throw new VdlError('bad_input', '选图只支持商城商品');
+      if (selecting && !['douyin-shop', 'douyin'].includes(platform)) throw new VdlError('bad_input', '选图只支持图集或商城商品');
       const dlLyrics = { lyricsOnly: dlOpts.lyricsOnly, translateLyrics: dlOpts.lyricsTranslate, force: dlOpts.force };
       if (['douyin', 'douyin-shop', 'bilibili', 'netease', 'qq', 'kuwo', 'kugou'].includes(platform)) {
         if (warnSidecarScope && (dlOpts.subs || dlOpts.danmaku) && platform !== 'bilibili') {
@@ -329,7 +330,7 @@ if (cmd === 'auth') {
           console.error(`--lyrics / --lyrics-translate 目前只支持网易云，${platform} 会忽略`);
         }
         const out = platform === 'douyin'
-          ? await getDouyin(target, reqFormat, outDir, dlOpts)
+          ? await getDouyin(target, reqFormat, outDir, { ...dlOpts, ...selection })
           : platform === 'douyin-shop'
             ? await getShop(target, reqFormat, outDir, selection)
             : platform === 'netease'
@@ -440,7 +441,7 @@ if (cmd === 'auth') {
     };
     const selection = { imageIndices: indices('--images'), detailIndices: indices('--detail-images') };
     const selecting = !!(selection.imageIndices || selection.detailIndices);
-    if (selecting && (has('--album') || has('--playlist'))) throw new VdlError('bad_input', '选图只支持商城商品');
+    if (selecting && (has('--album') || has('--playlist'))) throw new VdlError('bad_input', '选图只支持图集或商城商品');
 
     // 专辑 / 歌单批量：显式 --album / --playlist 才走这条路，默认仍然是单曲/单视频。
     // 歌单链接（路径里带 playlist）粘给 --album 也认——用户不需要先分清两者。
@@ -536,7 +537,7 @@ if (cmd === 'auth') {
           console.log(`${out.skipped ? '已存在' : '完成'} ${out.path} (${size})`);
           if ('pictures' in out) {
             for (const file of (out as any).pictures) {
-              const group = file.kind === 'image' ? '商品图' : '详情图';
+              const group = file.kind === 'image' ? (platform === 'douyin-shop' ? '商品图' : '图片') : '详情图';
               console.log(`${group} ${file.index} ${file.skipped ? '已存在' : '已保存'} ${file.path}`);
             }
           }
@@ -592,9 +593,9 @@ if (cmd === 'auth') {
     }
   } catch (err) {
     const body = fail(platformOf(url), 'ts-spike', err);
-    if (err instanceof ShopImageError) {
+    if (err instanceof GalleryImageError) {
       const result = downloadJson(err.result, formatId, cliOptions(argv));
-      Object.assign(body, result, { ok: false, platform: 'douyin-shop' });
+      Object.assign(body, result, { ok: false, platform: err.result.source.platform });
       if (!has('--json')) {
         for (const file of result.artifacts) console.error(file.kind, file.index || '', file.path || file.reason);
       }

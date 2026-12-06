@@ -267,27 +267,36 @@ createApp({
     const chosenFormat = computed(() => (result.value?.formats || [])
       .find((f) => f.id === (selected.value[0] || '')));
 
-    // ── 抖音商城：图片素材（画廊 + 下载口径）──
-    // 商城给的是「一批图片」，不是一个视频的多个画质档。以前这两档混在「画质」里
-    // 显示成「商品图 5 张 —」，默认还只勾第一档：既看不到图，详情长图也不会被下。
+    // ── 图集素材（抖音商城 + 抖音普通图文等画廊与下载口径）──
+    // 图集是一批图片（可选附带视频或配乐），不与普通视频的多画质单选混在一起。
     const isShop = computed(() => result.value?.platform === 'douyin-shop');
+    const hasGallery = computed(() => {
+      const m = result.value?.media;
+      return !!(m && ((m.images && m.images.length) || (m.detailImages && m.detailImages.length)));
+    });
     const shopGroups = computed(() => {
-      if (!isShop.value || !result.value?.media) return [];
+      if (!hasGallery.value || !result.value?.media) return [];
       const m = result.value.media;
+      if (isShop.value) {
+        return [
+          { id: 'shop-images', label: t('shopImages'), urls: m.images || [] },
+          { id: 'shop-detail', label: t('shopDetail'), urls: m.detailImages || [] },
+        ].filter((g) => g.urls.length);
+      }
       return [
-        { id: 'shop-images', label: t('shopImages'), urls: m.images || [] },
-        { id: 'shop-detail', label: t('shopDetail'), urls: m.detailImages || [] },
+        { id: 'images', label: t('galleryImages'), urls: m.images || [] },
+        { id: 'detail', label: t('shopDetail'), urls: m.detailImages || [] },
       ].filter((g) => g.urls.length);
     });
-    // 图片档位由画廊自己的 chip 勾选，画质行只留视频等其它素材，避免两处重复开关
+    // 图片档位由画廊自己的 chip 勾选，画质行只留视频/配乐等其它素材，避免两处重复开关
     const qualityFormats = computed(() => {
       const all = result.value?.formats || [];
-      if (!isShop.value) return all.filter(f => f.id !== 'subtitle');
+      if (!hasGallery.value) return all.filter(f => f.id !== 'subtitle');
       const inGallery = new Set(shopGroups.value.map((g) => g.id));
       return all.filter((f) => !inGallery.has(f.id));
     });
     // 图片没有 bytes，显示格式后缀比一个「—」有用
-    const formatSub = (f) => (isShop.value && !f.bytes ? f.ext.toUpperCase() : size(f.bytes));
+    const formatSub = (f) => (hasGallery.value && !f.bytes ? f.ext.toUpperCase() : size(f.bytes));
     const shopPicks = ref({});
     function selectPictures(group, index) {
       const current = shopPicks.value[group.id] || [];
@@ -300,21 +309,30 @@ createApp({
     }
     const downloadButtonText = computed(() => {
       if (isBatch.value) return `${t('download')} (${checkedParts.value.length})`;
-      if (isShop.value) {
+      if (hasGallery.value) {
         const count = shopGroups.value.reduce((sum, g) => sum + (shopPicks.value[g.id]?.length || 0), 0);
-        return `${t('download')} (${count + Number(selected.value.includes('shop-video'))})`;
+        const extra = qualityFormats.value.filter((f) => selected.value.includes(f.id)).length;
+        return `${t('download')} (${count + extra})`;
       }
       return `${t('download')} (${selected.value.length})`;
     });
-    /** 一次抓取处理多个分组。带上预览时的图片标识，顺序变化时让用户重新选择。 */
+    /** 一次提交处理图集选图与可选媒体轨。带上预览时的图片标识，顺序变化时让用户重新选择。 */
     function shopRequest() {
-      const images = shopPicks.value['shop-images'] || [];
-      const detail = shopPicks.value['shop-detail'] || [];
+      if (isShop.value) {
+        const images = shopPicks.value['shop-images'] || [];
+        const detail = shopPicks.value['shop-detail'] || [];
+        return {
+          formatIds: [selected.value.includes('shop-video') ? 'shop-video' : ''],
+          ...(images.length ? { imageIndices: images } : {}),
+          ...(detail.length ? { detailIndices: detail } : {}),
+          ...(images.length || detail.length ? { imageKeys: result.value.media.imageKeys } : {}),
+        };
+      }
+      const images = shopPicks.value['images'] || [];
+      const wantAudio = selected.value.includes('audio');
       return {
-        formatIds: [selected.value.includes('shop-video') ? 'shop-video' : ''],
-        ...(images.length ? { imageIndices: images } : {}),
-        ...(detail.length ? { detailIndices: detail } : {}),
-        ...(images.length || detail.length ? { imageKeys: result.value.media.imageKeys } : {}),
+        formatIds: [wantAudio ? 'audio' : (images.length ? 'images' : '')],
+        ...(images.length ? { imageIndices: images, imageKeys: result.value.media.imageKeys } : {}),
       };
     }
 
@@ -535,10 +553,12 @@ createApp({
       if (!selected.value.length) {
         selected.value = data.formats.filter((f) => f.available && f.id !== 'subtitle').slice(0, 1).map((f) => f.id);
       }
-      // 商城是一批素材而不是「多选一画质」：默认全选，否则用户只会拿到主图，
-      // 详情长图要自己发现并手动勾上（旧界面的主要抱怨）。
+      // 图集/商城默认全选图片（商城同时选视频与详情图），避免漏下
       if (data.platform === 'douyin-shop') {
         selected.value = data.formats.filter((f) => f.available).map((f) => f.id);
+        shopPicks.value = Object.fromEntries(shopGroups.value.map(g => [g.id, g.urls.map((_, i) => i + 1)]));
+      } else if (hasGallery.value) {
+        selected.value = shopGroups.value.map((g) => g.id);
         shopPicks.value = Object.fromEntries(shopGroups.value.map(g => [g.id, g.urls.map((_, i) => i + 1)]));
       }
       checkedParts.value = data.media.parts.length > 1
@@ -687,7 +707,7 @@ createApp({
         } else {
           requests.push({
             url: result.value.media.source_url || url.value,
-            ...(isShop.value ? shopRequest() : { formatIds: [...selected.value] }),
+            ...(hasGallery.value ? shopRequest() : { formatIds: [...selected.value] }),
             ...sidecars,
           });
         }
@@ -1351,7 +1371,7 @@ createApp({
       togglePartLanguage, clearPartLanguages, batchLanguages, toggleBatchLanguage, clearBatchLanguages,
       withChapters, canEmbedChapters, subtitleResults,
       downloadLyricsOnly,
-      isShop, shopGroups, shopPicks, selectPictures, qualityFormats, downloadButtonText, formatSub, pictureResults, forceCheck, historyReuse,
+      isShop, hasGallery, shopGroups, shopPicks, selectPictures, qualityFormats, downloadButtonText, formatSub, pictureResults, forceCheck, historyReuse,
       audioFormat, cancel, retry,
       openSettings, saveSettings, installComponent, previewSelected, previewJob, closePreview,
     };

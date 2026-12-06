@@ -6,7 +6,9 @@ import { getBilibiliApi, inspectBilibiliApi, probeBilibiliApi } from './engines/
 import { requireBili } from './core/bili_options';
 import { recordArtifacts } from './core/archive';
 import { fail, VdlError } from './core/errors';
+import { GalleryImageError } from './core/gallery';
 import { platformOf } from './core/platform';
+import { imageIndices } from './core/shop_selection';
 import type { ProbeResult } from './core/types';
 import { cliOptions, downloadJson, positionalArgs } from './core/cli_download';
 
@@ -39,13 +41,19 @@ async function probe(url: string): Promise<ProbeResult> {
 async function main() {
   const url = positional[0];
   if (!url || !['probe', 'get'].includes(cmd)) {
-    console.error('用法: vdl probe|get <url> [--inspect-only] [--format id] [-o dir] [--cover] [--subs] [--sub-lang 语言码[,语言码]] [--sub-format srt,txt,json] [--chapters] [--danmaku] [--lyrics] [--lyrics-translate] [--force]');
+    console.error('用法: vdl probe|get <url> [--inspect-only] [--format id] [-o dir] [--images 1,3] [--cover] [--subs] [--sub-lang 语言码[,语言码]] [--sub-format srt,txt,json] [--chapters] [--danmaku] [--lyrics] [--lyrics-translate] [--force]');
     process.exit(2);
   }
 
+  let format: string | null = null;
+  let opts = cliOptions(argv);
   try {
-    const format = flag('--format');
-    const opts = cliOptions(argv);
+    format = flag('--format');
+    if (argv.includes('--images')) {
+      const raw = flag('--images') || '';
+      if (!/^\d+(,\d+)*$/.test(raw)) throw new VdlError('bad_input', '--images 需要逗号分隔的序号，例如 1,3');
+      opts = { ...opts, imageIndices: imageIndices(raw.split(',').map(Number)) };
+    }
     const inspect = argv.includes('--inspect-only');
     if (inspect || format === 'subtitle' || opts.subLang || opts.subLangs?.length || opts.subFormats?.length || opts.chapters) requireBili(url);
     if (inspect && cmd !== 'probe') throw new VdlError('bad_input', '--inspect-only 只用于 probe，单取字幕请用 get --format subtitle');
@@ -56,6 +64,7 @@ async function main() {
     }
 
     const platform = skillPlatform(url);
+    if (opts.imageIndices && platform !== 'douyin') throw new VdlError('bad_input', '独立包选图只支持抖音图文');
     const outDir = resolve(flag('-o', '下载') || '下载');
     const out = platform === 'douyin'
       ? await getDouyin(url, format, outDir, opts)
@@ -72,7 +81,12 @@ async function main() {
     console.log(JSON.stringify(payload, null, 2));
     process.exit(0);
   } catch (err) {
-    console.log(JSON.stringify(fail(platformOf(url), 'ts-skill', err), null, 2));
+    const body = fail(platformOf(url), 'ts-skill', err);
+    if (err instanceof GalleryImageError) {
+      const result = downloadJson(err.result, format, opts);
+      Object.assign(body, result, { ok: false, platform: err.result.source.platform });
+    }
+    console.log(JSON.stringify(body, null, 2));
     process.exit(1);
   }
 }

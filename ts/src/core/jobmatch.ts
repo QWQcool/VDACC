@@ -63,8 +63,8 @@ export function reusableHistory(job: Job, request: JobRequest, outDir: string): 
   const path = resolve(job.path);
   const { artifacts, finishedAt } = job;
   if (dirname(path) !== resolve(outDir) || !artifacts.some(a => a.path === path)) return false;
-  // 商城的素材顺序可能变化，每次仍由引擎按来源和摘要逐张确认。
-  if (artifacts.some(a => a.platform === 'douyin-shop')) return false;
+  // 图集/商城的素材顺序或单张文件可能变化，每次仍由引擎按来源和摘要逐张确认。
+  if (artifacts.some(a => a.platform === 'douyin-shop' || a.kind === 'image' || a.kind === 'detail_image')) return false;
   const has = (kind: string) => artifacts.some(a => a.kind === kind);
   if ((request.chapters && job.chapterStatus !== 'embedded')
     || (request.cover && !has('cover'))

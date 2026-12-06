@@ -159,7 +159,7 @@ export function recordArtifacts(
   meta?: { subtitles?: BiliSubtitleFile[]; chaptersEmbedded?: boolean },
 ): number {
   const candidates = (artifacts || []).filter((a) => {
-    if (a.status !== 'saved' || !a.path || !a.sourceId || a.platform === 'douyin-shop') return false;
+    if (a.status !== 'saved' || !a.path || !a.sourceId || a.platform === 'douyin-shop' || a.kind === 'image' || a.kind === 'detail_image') return false;
     if (a.platform === 'bilibili' && !(Number(a.cid) > 0)) return false;
     return true;
   });

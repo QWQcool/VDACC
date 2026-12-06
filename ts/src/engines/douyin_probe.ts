@@ -27,6 +27,17 @@ const RES_RE = /(\d{3,4})/;
 /** 每次请求独立的档位 CDN 地址缓存，供下载阶段与预览接口复用。 */
 export const douyinUrls = operationState(() => new Map<string, string[]>());
 
+export interface DouyinImageItem {
+  index: number;
+  imageKey: string;
+  urls: string[];
+  width: number;
+  height: number;
+}
+
+/** 每次请求独立的图文原图清单缓存，供桌面与端上下载阶段复用。 */
+export const douyinImages = operationState(() => new Map<string, DouyinImageItem[]>());
+
 /** 供下载前预览：取该档位的第一条 CDN 地址。 */
 export function previewDouyin(formatId: string): string {
   return (douyinUrls().get(formatId) || [])[0] || '';
@@ -44,6 +55,146 @@ interface Candidate {
  * 有些图文作品也带 `video`（背景音乐/封面），这时仍按视频处理——
  * 判据必须是「有图**且**没有 play_addr」，只看 `images` 会误杀。
  */
+function urlPathExt(raw: string): string {
+  try {
+    const pathname = new URL(raw).pathname.toLowerCase();
+    const m = /\.([a-z0-9]{2,5})$/.exec(pathname);
+    return m ? m[1] : '';
+  } catch {
+    return '';
+  }
+}
+
+function stripUrlQuery(raw: string): string {
+  try {
+    const u = new URL(raw);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return raw;
+  }
+}
+
+function imageUrlPriority(raw: string): number {
+  const ext = urlPathExt(raw);
+  if (['jpg', 'jpeg', 'png', 'webp'].includes(ext)) return 0;
+  if (['heic', 'heif', 'avif'].includes(ext)) return 2;
+  return 1;
+}
+
+/** 提取抖音图文作品的每张图候选地址，优先保留标准 jpg/png/webp，再用 uri 计算稳定来源键。 */
+export function extractDouyinImages(aweme: any): DouyinImageItem[] {
+  const rawList: any[] = Array.isArray(aweme?.images) ? aweme.images : [];
+  const items: DouyinImageItem[] = [];
+  for (const img of rawList) {
+    const pool = [
+      ...(Array.isArray(img?.url_list) ? img.url_list : []),
+      ...(Array.isArray(img?.download_url_list) ? img.download_url_list : []),
+    ];
+    const seen = new Set<string>();
+    const urls = pool
+      .filter((u): u is string => typeof u === 'string' && /^https?:\/\//i.test(u))
+      .filter((u) => (seen.has(u) ? false : (seen.add(u), true)))
+      .sort((a, b) => imageUrlPriority(a) - imageUrlPriority(b));
+    if (!urls.length) continue;
+    const stable = typeof img?.uri === 'string' && img.uri.trim()
+      ? img.uri.trim()
+      : stripUrlQuery(urls[0]);
+    const imageKey = createHash('sha256').update(stable).digest('hex');
+    items.push({
+      index: items.length + 1,
+      imageKey,
+      urls,
+      width: Number(img?.width || 0),
+      height: Number(img?.height || 0),
+    });
+  }
+  return items;
+}
+
+export interface DouyinMusicTrack {
+  urls: string[];
+  ext: 'mp3' | 'm4a';
+  title: string;
+  durationMs: number | null;
+}
+
+/** 提取抖音图文的背景配乐直链（可选，拿不到不影响图集下载）。 */
+export function extractDouyinMusic(aweme: any): DouyinMusicTrack | null {
+  const playUrl = aweme?.music?.play_url;
+  const pool = [
+    ...(Array.isArray(playUrl?.url_list) ? playUrl.url_list : []),
+    ...(typeof playUrl?.uri === 'string' ? [playUrl.uri] : []),
+  ];
+  const seen = new Set<string>();
+  const urls = pool
+    .filter((u): u is string => typeof u === 'string' && /^https?:\/\//i.test(u))
+    .filter((u) => (seen.has(u) ? false : (seen.add(u), true)));
+  if (!urls.length) return null;
+  const ext: 'mp3' | 'm4a' = urlPathExt(urls[0]) === 'm4a' ? 'm4a' : 'mp3';
+  const rawDur = Number(aweme?.music?.duration || 0);
+  const durationMs = rawDur > 0 ? Math.round(rawDur <= 3600 ? rawDur * 1000 : rawDur) : null;
+  return {
+    urls,
+    ext,
+    title: String(aweme?.music?.title || '').trim(),
+    durationMs,
+  };
+}
+
+/** 将抖音图文 aweme_detail 构造成标准 ProbeResult，并写入当前操作域的图片与配乐缓存。 */
+export function buildDouyinImageProbe(vid: string, aweme: any): ProbeResult {
+  const items = extractDouyinImages(aweme);
+  if (!items.length) throw new VdlError('no_stream', '抖音图文作品没有可下载的图片地址');
+  const music = extractDouyinMusic(aweme);
+  const id = String(vid);
+  douyinImages().set(id, items);
+
+  const firstExt = urlPathExt(items[0].urls[0]);
+  const imageExt = ['webp', 'png', 'gif'].includes(firstExt) ? firstExt : 'jpg';
+  const formats: Format[] = [
+    format({
+      id: 'images',
+      label: `图集（${items.length} 张）`,
+      width: items[0].width,
+      height: items[0].height,
+      ext: imageExt,
+      recommended: true,
+    }),
+  ];
+  if (music) {
+    douyinUrls().set('audio', music.urls);
+    formats.push(format({
+      id: 'audio',
+      label: music.title ? `配乐 · ${music.title}` : '配乐音频',
+      ext: music.ext,
+      acodec: music.ext === 'm4a' ? 'aac' : 'mp3',
+      recommended: false,
+    }));
+  }
+
+  const desc = String(aweme?.desc || '').trim();
+  const imageKeys = Object.fromEntries(items.map((item) => ['image:' + item.index, item.imageKey]));
+  return {
+    schema: 2, ok: true, platform: 'douyin', engine: 'douyin-http',
+    media: {
+      id,
+      title: desc || `douyin_${id}`,
+      author: aweme?.author?.nickname || '',
+      ...(desc ? { desc } : {}),
+      duration_ms: music?.durationMs ?? null,
+      thumbnail: items[0].urls[0] || (aweme?.video?.cover?.url_list || [''])[0],
+      source_url: `${HOST}/note/${id}`,
+      platform: 'douyin',
+      parts: [],
+      images: items.map((item) => item.urls[0]),
+      imageKeys,
+    },
+    formats,
+    warnings: [],
+    error: null,
+  };
+}
+
 export function isImageOnly(aweme: any): boolean {
   const images: any[] = Array.isArray(aweme?.images) ? aweme.images : [];
   const hasVideo = (aweme?.video?.play_addr?.url_list || []).length > 0;
@@ -302,9 +453,7 @@ async function probeDouyinImpl(input: string): Promise<ProbeResult> {
 
   const video = aweme.video || {};
   if (isImageOnly(aweme)) {
-    throw new VdlError('unsupported',
-      `抖音图文作品（${aweme.images.length} 张图）暂不支持`,
-      '只支持视频；图文请在抖音 App 里保存图片');
+    return buildDouyinImageProbe(vid, aweme);
   }
   const formats = buildFormats(candidates(video));
   if (!formats.length) throw new VdlError('no_stream', '没有解析到任何可下载档位');

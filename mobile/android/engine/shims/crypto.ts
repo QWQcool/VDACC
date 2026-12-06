@@ -1,21 +1,21 @@
 /**
- * `node:crypto` 的浏览器侧替身。**只支持 md5**，其余算法显式报错。
+ * `node:crypto` 的浏览器侧替身。支持 `md5` 与 `sha256`，其余算法显式报错。
  *
- * 为什么只做 md5：端上引擎只有抖音/酷狗签名要 md5；SHA-256 只出现在
- * 桌面端的组件校验与 doctor（不移植）。少实现一种算法，就少一处
- * 「以为算了其实算错」的风险。
+ * 为什么自己实现：抖音/酷狗签名需要同步 `md5`，抖音图文来源键需要同步 `sha256`，
+ * 而 WebView `file://` 下无 `crypto.subtle` 且原生桥为异步。
  *
  * randomBytes / randomUUID 走 WebCrypto（WebView 与 Bun 都有），不经过桥：
  * 随机数不需要原生参与，跨进程反而更慢。
  */
 import { md5Bytes, toBytes, toHex } from './md5';
+import { sha256Bytes } from './sha256';
 
 type Encoding = 'hex' | 'base64';
 
 export function createHash(algorithm: string) {
   const alg = (algorithm || '').toLowerCase();
-  if (alg !== 'md5') {
-    throw new Error(`mobile shim: 不支持的摘要算法 ${algorithm}（端上只实现了 md5）`);
+  if (alg !== 'md5' && alg !== 'sha256') {
+    throw new Error(`mobile shim: 不支持的摘要算法 ${algorithm}（端上只实现了 md5 / sha256）`);
   }
   const chunks: Uint8Array[] = [];
   const hash = {
@@ -32,7 +32,7 @@ export function createHash(algorithm: string) {
         all.set(c, at);
         at += c.length;
       }
-      const out = md5Bytes(all);
+      const out = alg === 'sha256' ? sha256Bytes(all) : md5Bytes(all);
       if (encoding === 'hex') return toHex(out);
       if (encoding === 'base64') return bytesToBase64(out);
       throw new Error(`mobile shim: 不支持的编码 ${encoding}`);

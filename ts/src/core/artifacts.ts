@@ -73,14 +73,18 @@ function addSidecars(add: ReturnType<typeof recorder>['add'], out: Sidecars, opt
 export function buildArtifacts(out: ArtifactInput, requested: string | null, opts: DownloadOptions): DownloadArtifact[] {
   const { files, add } = recorder(out.source, requested, out.srtCid);
   if (out.source.primary) add(out.source.primary, out.path);
+  const imageFormat = (kind: 'image' | 'detail_image') =>
+    out.source.platform === 'douyin-shop'
+      ? (kind === 'image' ? 'shop-images' : 'shop-detail')
+      : (kind === 'image' ? 'images' : 'detail');
   if (out.pictures) {
     for (const picture of out.pictures) {
       const { kind, path, reason, ...details } = picture;
-      Object.assign(add(kind, path, reason, kind === 'image' ? 'shop-images' : 'shop-detail'), details);
+      Object.assign(add(kind, path, reason, imageFormat(kind)), details);
     }
   } else {
-    for (const path of out.imageFiles || []) add('image', path, null, 'shop-images');
-    for (const path of out.detailImageFiles || []) add('detail_image', path, null, 'shop-detail');
+    for (const path of out.imageFiles || []) add('image', path, null, imageFormat('image'));
+    for (const path of out.detailImageFiles || []) add('detail_image', path, null, imageFormat('detail_image'));
   }
   if (opts.cover) add('cover', out.cover, out.coverReason);
   addSidecars(add, out, { ...opts, subs: wantsSubtitles(opts, requested) });

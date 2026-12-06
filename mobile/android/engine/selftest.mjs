@@ -182,6 +182,42 @@ function fakeBridge(method, payload) {
           duration: 180 + i,
         }));
         body = { data: { total: 12, info: all.slice((page - 1) * size, page * size) } };
+      } else if (/\/ttwid\/register/.test(url)) {
+        return {
+          ok: true,
+          data: {
+            status: 200, url,
+            headers: { 'content-type': 'application/json' },
+            setCookie: ['ttwid=mock_mobile_ttwid; Path=/'],
+            bodyBase64: Buffer.from('{}', 'utf8').toString('base64'),
+            bytes: 2,
+          },
+        };
+      } else if (url === 'https://www.douyin.com/') {
+        return {
+          ok: true,
+          data: {
+            status: 200, url,
+            headers: { 'x-tt-trace-host': 'mock_mobile_uifid' },
+            setCookie: [],
+            bodyBase64: Buffer.from('<html></html>', 'utf8').toString('base64'),
+            bytes: 13,
+          },
+        };
+      } else if (/\/aweme\/v1\/web\/aweme\/detail\//.test(url)) {
+        body = {
+          aweme_detail: {
+            aweme_id: '7601899463951770978',
+            desc: '端上图文自检',
+            author: { nickname: '作者乙' },
+            images: [
+              { uri: 'tos/mobile-1', width: 1080, height: 1440, url_list: ['https://p3.douyinpic.com/m1.jpg'] },
+              { uri: 'tos/mobile-2', width: 1080, height: 1440, url_list: ['https://p3.douyinpic.com/m2.webp'] },
+            ],
+            music: { title: '自检配乐', duration: 12, play_url: { url_list: ['https://sf3.music.com/m.mp3'] } },
+            video: { play_addr: { url_list: [] } },
+          },
+        };
       } else if (/musicu\.fcg/.test(url)) {
         // QQ 歌单：按 body 里的 song_begin 分页（与真实请求同一个字段）
         const rawBody = Buffer.from(payload.bodyBase64 || '', 'base64').toString('utf8');
@@ -381,6 +417,27 @@ const playlistChecks = [
 
 console.log('[selftest] 歌单（假 http）');
 for (const [name, actual, expected] of playlistChecks) {
+  const ok = JSON.stringify(actual) === JSON.stringify(expected);
+  console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : `  期望=${JSON.stringify(expected)} 实际=${JSON.stringify(actual)}`}`);
+  if (!ok) report.ok = false;
+}
+
+/* ─────────────── 7. 抖音图文探测与 SHA-256 摘要交叉校验 ─────────────── */
+
+const dyGalleryProbe = await engine.probeAny('https://www.douyin.com/note/7601899463951770978');
+const expectKey1 = createHash('sha256').update('tos/mobile-1').digest('hex');
+const expectKey2 = createHash('sha256').update('tos/mobile-2').digest('hex');
+const dyGalleryChecks = [
+  ['抖音图文探测 ok=true', dyGalleryProbe.ok, true],
+  ['抖音图文 source_url 指向 /note/', dyGalleryProbe.media?.source_url, 'https://www.douyin.com/note/7601899463951770978'],
+  ['抖音图文图片数量=2', dyGalleryProbe.media?.images?.length, 2],
+  ['抖音图文档位含 images + audio', dyGalleryProbe.formats?.map((f) => f.id), ['images', 'audio']],
+  ['端上纯 JS SHA-256 与 node:crypto 一致 (#1)', dyGalleryProbe.media?.imageKeys?.['image:1'], expectKey1],
+  ['端上纯 JS SHA-256 与 node:crypto 一致 (#2)', dyGalleryProbe.media?.imageKeys?.['image:2'], expectKey2],
+];
+
+console.log('[selftest] 抖音图文与 SHA-256（假 http）');
+for (const [name, actual, expected] of dyGalleryChecks) {
   const ok = JSON.stringify(actual) === JSON.stringify(expected);
   console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : `  期望=${JSON.stringify(expected)} 实际=${JSON.stringify(actual)}`}`);
   if (!ok) report.ok = false;

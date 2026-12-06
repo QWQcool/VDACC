@@ -3,22 +3,33 @@
  */
 import { existsSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 import { findArchivedArtifact } from '../core/archive';
 import { DownloadCancelled, throwIfCancelled } from '../core/cancel';
 import { releaseDest, reserveDest } from '../core/dest';
 import { VdlError } from '../core/errors';
+import {
+  digest, GalleryImageError, openGalleryDir, saveGalleryPictures,
+  type GalleryGetResult, type GalleryPicturePlan,
+} from '../core/gallery';
 import { UA } from '../core/http';
 import { safeName } from '../core/naming';
 import { scopedOperation } from '../core/operation';
 import { report } from '../core/progress';
 import { throttle } from '../core/rate';
+import { shopSelection } from '../core/shop_selection';
 import { saveCover } from '../core/sidecar';
-import { mediaSource, type DownloadOptions } from '../core/types';
-import { douyinUrls, isBlockedResponse, isImageOnly, previewDouyin, probeDouyin } from './douyin_probe';
+import { mediaSource, type DownloadOptions, type ProbeResult } from '../core/types';
+import {
+  buildDouyinImageProbe, douyinImages, douyinUrls, extractDouyinImages, extractDouyinMusic,
+  isBlockedResponse, isImageOnly, previewDouyin, probeDouyin, type DouyinImageItem,
+} from './douyin_probe';
 
-export { isBlockedResponse, isImageOnly, previewDouyin, probeDouyin };
+export {
+  buildDouyinImageProbe, extractDouyinImages, extractDouyinMusic,
+  isBlockedResponse, isImageOnly, previewDouyin, probeDouyin,
+};
 
 async function streamTo(url: string, part: string, referer: string): Promise<number> {
   let resume = existsSync(part) ? statSync(part).size : 0;
@@ -52,8 +63,153 @@ async function streamTo(url: string, part: string, referer: string): Promise<num
   return statSync(part).size;
 }
 
+async function downloadStreamCandidates(urls: string[], dest: string, referer: string) {
+  const part = dest + '.part';
+  let last: unknown = null;
+  for (const url of urls) {
+    try {
+      await streamTo(url, part, referer);
+      renameSync(part, dest);
+      return statSync(dest).size;
+    } catch (e) {
+      if (e instanceof DownloadCancelled) throw e;
+      last = e;
+    }
+  }
+  throw last instanceof Error ? last : new VdlError('download_failed', '所有候选都失败');
+}
+
+/** 抖音普通图文：按序号选图、逐张校验续传，并支持单独或随图下载背景配乐。 */
+async function getDouyinGallery(
+  probe: ProbeResult,
+  items: DouyinImageItem[],
+  formatId: string | null,
+  outDir: string,
+  opts: DownloadOptions,
+) {
+  const sel = shopSelection(opts);
+  if (sel.detailIndices) {
+    throw new VdlError('bad_input', '抖音图文没有详情图分组，请使用 --images 或 image_indices');
+  }
+  if (formatId && !['images', 'audio'].includes(formatId)) {
+    throw new VdlError('bad_input', '抖音图文档位可选 images 或 audio');
+  }
+  const selective = !!sel.imageIndices;
+  const wantAudio = formatId === 'audio';
+  const wantImages = selective || !wantAudio;
+  const audioFmt = probe.formats.find((f) => f.id === 'audio') || null;
+  const audioUrls = douyinUrls().get('audio') || [];
+  if (wantAudio && (!audioFmt || !audioUrls.length)) {
+    throw new VdlError('no_stream', '该图文作品没有可下载的配乐音频');
+  }
+
+  // 仅取配乐：沿用单文件落盘与持久档案复用逻辑，避免多建一层空图集目录
+  if (wantAudio && !wantImages && audioFmt) {
+    mkdirSync(outDir, { recursive: true });
+    const stem = `${probe.media!.id}_${safeName(probe.media!.title)}_audio`;
+    const archived = !opts.force
+      ? findArchivedArtifact({ platform: 'douyin', sourceId: probe.media!.id, kind: 'audio', actualFormat: 'audio', outDir })
+      : null;
+    const dest = archived
+      ? reserveDest(dirname(archived.path), basename(archived.path))
+      : reserveDest(outDir, `${stem}.${audioFmt.ext}`);
+    try {
+      if (archived || (!opts.force && existsSync(dest))) {
+        return {
+          source: mediaSource(probe, audioFmt, 'audio'),
+          path: dest, bytes: statSync(dest).size, skipped: true, warnings: [],
+        };
+      }
+      const bytes = await downloadStreamCandidates(audioUrls, dest, probe.media!.source_url);
+      return {
+        source: mediaSource(probe, audioFmt, 'audio'),
+        path: dest, bytes, skipped: false, warnings: [],
+      };
+    } finally {
+      releaseDest(dest);
+    }
+  }
+
+  const chosen = selective ? sel.imageIndices! : items.map((item) => item.index);
+  const plan: GalleryPicturePlan[] = chosen.map((index) => {
+    const item = items[index - 1];
+    if (!item) throw new VdlError('bad_input', '图片序号越界：' + index);
+    if (sel.imageKeys && sel.imageKeys['image:' + index] !== item.imageKey) {
+      throw new VdlError('identity_mismatch', '图片清单已变化，请重新解析后选择');
+    }
+    return {
+      kind: 'image',
+      group: 'images',
+      index,
+      imageKey: item.imageKey,
+      urls: item.urls,
+      label: '第 ' + index + ' 张图片',
+      referer: probe.media!.source_url,
+    };
+  });
+
+  const mediaId = probe.media!.id;
+  const { dir, db } = await openGalleryDir({
+    outDir,
+    title: probe.media!.title,
+    fallbackTitle: `douyin_${mediaId}`,
+    identity: digest('douyin:' + mediaId),
+    suffix: mediaId,
+    dbName: '.vdacc-gallery.sqlite',
+    conflictMessage: '同名图文目录已被占用，请更换输出目录',
+  });
+  try {
+    const warnings: string[] = [];
+    let audioPath = '';
+    let audioBytes = 0;
+    let audioSkipped = true;
+    if (wantAudio && audioFmt) {
+      audioPath = join(dir, `audio.${audioFmt.ext}`);
+      if (!opts.force && existsSync(audioPath)) {
+        audioBytes = statSync(audioPath).size;
+      } else {
+        audioBytes = await downloadStreamCandidates(audioUrls, audioPath, probe.media!.source_url);
+        audioSkipped = false;
+      }
+    }
+
+    const { pictures, imageFiles, detailImageFiles, imageBytes, failures } = await saveGalleryPictures(
+      db, dir, plan, { force: opts.force },
+    );
+    if (imageFiles.length) warnings.push('图文图片 ' + imageFiles.length + ' 张：' + join(dir, 'images'));
+    const path = wantAudio && audioPath ? audioPath : join(dir, 'images');
+    const result: GalleryGetResult = {
+      source: {
+        platform: 'douyin',
+        sourceId: mediaId || null,
+        primary: wantAudio && audioFmt ? 'audio' : null,
+        actualFormat: wantAudio && audioFmt ? 'audio' : null,
+      },
+      path,
+      bytes: wantAudio ? audioBytes : imageBytes,
+      skipped: audioSkipped && pictures.every((file) => file.skipped),
+      warnings,
+      pictures,
+      imageFiles,
+      detailImageFiles,
+      imageBytes,
+    };
+    if (failures.length) throw new GalleryImageError(result, failures);
+    return result;
+  } finally {
+    db.close();
+  }
+}
+
 async function getDouyinImpl(input: string, formatId: string | null, outDir: string, opts: DownloadOptions = {}) {
   const probe = await probeDouyin(input);
+  const galleryItems = probe.media?.id ? douyinImages().get(probe.media.id) : undefined;
+  if (galleryItems?.length) {
+    return getDouyinGallery(probe, galleryItems, formatId, outDir, opts);
+  }
+  if (opts.imageIndices || opts.detailIndices) {
+    throw new VdlError('bad_input', '该链接是普通视频，不支持按序号选图');
+  }
   const fmt = probe.formats.find((f) => f.id === formatId) ||
     probe.formats.find((f) => f.recommended) || probe.formats[0];
   const label = safeName(fmt.label, 16, fmt.id);
@@ -85,19 +241,8 @@ async function getDouyinImpl(input: string, formatId: string | null, outDir: str
 
   const urls = douyinUrls().get(fmt.id) || [];
   if (!urls.length) throw new VdlError('no_stream', '该档位没有可用地址');
-  const part = dest + '.part';
-  let last: unknown = null;
-  for (const url of urls) {
-    try {
-      await streamTo(url, part, probe.media!.source_url);
-      renameSync(part, dest);
-      return completed(false);
-    } catch (e) {
-      if (e instanceof DownloadCancelled) throw e;
-      last = e;
-    }
-  }
-  throw last instanceof Error ? last : new VdlError('download_failed', '所有候选都失败');
+  await downloadStreamCandidates(urls, dest, probe.media!.source_url);
+  return completed(false);
   } finally {
     releaseDest(dest);
   }

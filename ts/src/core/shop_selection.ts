@@ -41,8 +41,9 @@ export function retryPicture(job: Job, kind: unknown, index: unknown) {
     throw new VdlError('bad_input', '请选择该任务中失败的图片和序号');
   }
   const detail = kind === 'detail_image';
+  const formatId = file.actualFormat || (detail ? 'shop-detail' : 'shop-images');
   return {
-    url: job.url, name: job.name, formatId: detail ? 'shop-detail' : 'shop-images',
+    url: job.url, name: job.name, formatId,
     ...(detail ? { detailIndices: [file.index] } : { imageIndices: [file.index] }),
     imageKeys: { [kind + ':' + file.index]: file.imageKey },
   };
