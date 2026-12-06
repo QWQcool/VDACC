@@ -1,9 +1,8 @@
 /**
- * 网易云 probe/get 的**离线**行为测试（ReversePlan 工作包 2，第二批）。
+ * 网易云 probe/get 的**离线**行为测试。
  *
  * 与 `qq-probe.test.ts` 同一套方法：替换 `globalThis.fetch` 喂合成响应、
  * 用临时 `%LOCALAPPDATA%` 控制登录态、`VDL_FFMPEG` 指向不存在的路径避免真跑进程。
- * 断言口径见 docs/design/netease-capability-baseline.md §4。
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';

@@ -3,7 +3,7 @@
  *
  * 为什么是"列表入口"而不是"批量下载"：用户要的是**自己挑**，不是一键全下。
  * 唧唧Down 也是这个形态——它的 IPC 里只有 `get_favorite_detail` 与单条 `start_video_download`，
- * 列表接口自带 `pn/ps` 分页与 `has_more`（见 docs/design/reference-jijidown-notes.md §5.1）。
+ * 列表接口自带 `pn/ps` 分页与 `has_more`。
  *
  * 接口（2026-11-10 记录，2026-11-17 补实测）：
  *   收藏夹  https://api.bilibili.com/x/v3/fav/resource/list?media_id=<id>&pn=&ps=20&order=mtime&type=0&tid=0&platform=web

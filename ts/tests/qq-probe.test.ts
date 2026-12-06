@@ -1,5 +1,5 @@
 /**
- * QQ 音乐 probe/get 的**离线**行为测试（ReversePlan 工作包 2）。
+ * QQ 音乐 probe/get 的**离线**行为测试。
  *
  * 为什么用合成响应而不是线上：QQ 的档位放行取决于账号权益与风控，拿线上接口当测试基建
  * 会让这套用例随机红；而且我们要断言的是「不确定时如何表述」，不是「平台今天给了什么」。
@@ -7,8 +7,6 @@
  * 做法：替换 globalThis.fetch（`core/http.request` 与引擎的 streamTo 都走它），
  * 用 `%LOCALAPPDATA%` 指向临时目录来控制登录态，再把 ffmpeg 指到不存在的路径
  * （否则 `get` 会真的去 spawn 一个进程做标签写入）。
- *
- * 断言口径来自 docs/design/qq-capability-baseline.md §5。
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';

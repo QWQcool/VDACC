@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 
 import { canHandle, parseSongmid } from '../src/engines/qq';
 
-// 只测纯函数：probe 依赖真实接口，放进手工验收（docs/music-channels.md），
+// 只测纯函数：probe 依赖真实接口，放进手工验收，
 // 否则测试会因为匿名档位/接口策略变化而随机红。
 describe('QQ 音乐 songmid 解析', () => {
   test('裸 mid', () => {

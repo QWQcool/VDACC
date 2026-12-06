@@ -1,5 +1,5 @@
 /**
- * 酷我 probe/get 的**离线**行为测试（ReversePlan 工作包 2，第三批）。
+ * 酷我 probe/get 的**离线**行为测试。
  *
  * 方法与前两批一致：替换 `globalThis.fetch`、临时 `%LOCALAPPDATA%`、
  * `VDL_FFMPEG` 指向不存在的路径（避免真跑标签写入）。

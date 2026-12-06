@@ -6,7 +6,7 @@
  *   实测同一首歌登录前后可能完全一样——档位由**账号会员权限**决定。
  * - 下载：流式落盘 + 限速 + 续传，ffmpeg 写 title/artist/album 与封面，失败降级保留音频。
  *
- * 规格来源：docs/music-channels.md（只取域名/路径/参数/字段，独立实现）。
+ * 仅取公开接口域名/路径/参数/字段，独立实现。
  * 未验证项见文件末尾「未做」。
  */
 import { operationState, scopedOperation } from '../core/operation';
@@ -684,7 +684,7 @@ export async function playlistTracks(
 }
 
 /**
- * 状态口径（2026-10-27，见 docs/design/qq-capability-baseline.md）：
+ * 状态口径（2026-10-27）：
  * - 四个档位**全部**进 probe.formats；接口没放行的档位 `available:false` + `reason` 带真实
  *   `result` 代码或「接口没有返回」，**不推断**是会员、付费还是地区限制。
  * - 有凭据但全档被拒 → `filtered`；没有凭据 → `need_login`；两者文案不同。

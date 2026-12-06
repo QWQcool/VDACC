@@ -1,7 +1,7 @@
 /**
  * 酷我音乐（公开接口，无需登录）。
  *
- * 接口来自 docs/music-channels.md 与参考实现 MediaGrabber 的**规格**（域名/参数/字段），
+ * 仅参考公开接口规格（域名/参数/字段），
  * 代码独立实现：只走公开的 songinfoandlrc + mobi/antiserver 取址，不逆向签名、不伪造会员。
  * 实测（2026-10-23）：mobi 对公开曲目给 128kbps mp3，Range 可取真实总字节；
  * 无损（br=2000kflac）没有放行，档位以接口实际返回为准。

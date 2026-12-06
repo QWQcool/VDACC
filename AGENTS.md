@@ -5,11 +5,11 @@
 定位是「桌面可编程下载内核 + 可选 Web GUI + MCP（给 Agent 用）」。
 > 2026-11-23 起**没有 Skill 了**：SKILL.md 那种「给 Agent 看的说明」会随发版腐化
 > （删之前它把 QQ / 酷我 / 酷狗 都写成不支持），Agent 入口统一走 `ts/src/mcp.ts`（stdio MCP，
-> 五个工具 search / probe / get / album / jobs），支持 stdio MCP 的宿主共用同一入口。
-动手前先读 `Plan.md`（路线图与待决策）。本文只写**不能违反的红线**和**已验证的事实**。
+> 七个工具 search / probe / get / album / jobs / batch / read），支持 stdio MCP 的宿主共用同一入口。
+动手前先读 `Plan.md`（近期开工计划）。本文只写**不能违反的红线**和**已验证的事实**。
 
-> **2026-12-03 决策**：移除内置内容分析，下载器负责解析、保存媒体与平台附属文件，内容解读交给外部 Agent。
-> Agent 侧优先维护通用 MCP，宿主专属插件暂缓。当前计划见 `Plan.md` §2.4。历史风格迁移方案仅供查阅。
+> **2026-12-03 决策**：移除内置内容分析，下载器负责解析、保存媒体、结构化元数据与平台附属文件，内容解读交给外部 Agent。
+> Agent 侧优先维护通用 MCP，宿主专属插件暂缓。当前方向与近期开工计划见 `Plan.md`。
 
 ## 一、红线（踩过的坑，不要再走回头路）
 
@@ -68,10 +68,10 @@
    答不上来就别写。
 
    注意这条禁的是「把外观/手感变成测试与验收」，不是禁「实现 UI 时自己看一眼」。
-   历史产物（`tools/ui_shots.cjs`、`tools/reduced_motion_check.cjs`、`docs/design/ui/shots/`）
+   历史产物（`tools/ui_shots.cjs`、`tools/reduced_motion_check.cjs`）
    保留但不再维护，也不再作为发布门槛。
 
-5. **DRM 研究决策已更新（2026-10-27）。** 取消「不做 DRM」的项目红线，允许把 DRM 和受保护媒体纳入研究计划，见 `Plan.md` §2.6.3 和 `ReversePlan.md`。这是研究范围变更，不表示项目已支持 Widevine 或其他 DRM，也不能把付费点播一概认定为 DRM；当前能力以代码与验证结果为准。
+5. **权限与受保护内容边界。** 只按用户自有合法登录态访问平台放行的档位与附属文件；不宣称支持 Widevine 等 DRM，也不把普通加密或付费限制一概混作 DRM，当前能力以代码与验证结果为准。
 
 ## 二、已验证的事实
 
@@ -117,8 +117,8 @@
 │                    分隔条，落盘前要过滤
 ├─ ts/src/shop/crawl.cjs          商城抓包：node + playwright-core + Edge（Bun 下 CDP 超时，必须走 node）
 ├─ legacy/python/    Python 归档：vdl / skill / tests / tools / dy_* / VDACC.bat（冻结，仅参考）
-├─ docs/             CHANGELOG.md、verified-facts.md（平台事实表）、music-channels.md、
-│                    design/（UI 与能力基线）、archive/（已收口章节）
+├─ docs/             CHANGELOG.md、verified-facts.md（平台事实表）、RELEASE.md、
+│                    release-baseline.json、design/screenshots/
 ├─ mobile/android/   Android 壳：本地引擎模式（引擎 bundle 在 assets）+ 连电脑模式
 │                    engine/ 是引擎打包工程（Bun.build + shims），见同目录 README
 │                    源码入库，build/ 与 .gradle/ 不入库
