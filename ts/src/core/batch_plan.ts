@@ -9,10 +9,11 @@ import { loadBiliParts } from '../engines/bilibili_api';
 import { albumTracks as kugouAlbum, playlistTracks as kugouPlaylist } from '../engines/kugou';
 import { albumTracks as neteaseAlbum, expandShortLink, playlistTracks as neteasePlaylist } from '../engines/netease';
 import { albumTracks as qqAlbum, playlistTracks as qqPlaylist } from '../engines/qq';
-import { normalizeSubtitleOptions } from './bili_options';
+import { findArchivedKeysForBatch, type BatchArchiveCandidate } from './archive';
+import { normalizeSubtitleOptions, requiresBiliOptions, transcribeLanguage } from './bili_options';
 import { VdlError } from './errors';
 import { platformOf } from './platform';
-import { applyPresetOptions } from './presets';
+import { applyPresetOptions, getPreset } from './presets';
 import type { BatchDownloadOptions, BatchKind, BatchPreview, BatchPreviewItem } from './types';
 
 export const MAX_BATCH_ITEMS = 200;
@@ -31,6 +32,93 @@ export interface BatchSourceInput {
   offset?: number;
   limit?: number;
   title?: string;
+  /** 增量同步开关：仅保留本地 `ts-archive.sqlite` 中尚未完好落盘的新增条目。 */
+  onlyNew?: boolean;
+  /** 增量同步比对所用的授权输出目录。 */
+  outDir?: string;
+  /** 供 `onlyNew` 推导目标产物种类（如 `subtitle` / `note` / 默认音视频）。 */
+  formatId?: string;
+  lyricsOnly?: boolean;
+  preset?: string;
+}
+
+/** 推算条目在持久档案中的资源键，让普通多链接批次也能参与 `--only-new` 增量去重。 */
+export function inferBatchItemIdentity(
+  item: Pick<BatchPreviewItem, 'url' | 'platform' | 'sourceId' | 'cid'>,
+): { platform: string; sourceId: string; cid?: number } | null {
+  const platform = item.platform || (item.url ? platformOf(item.url) : '');
+  if (!platform || platform === 'unsupported') return null;
+  if (item.sourceId) {
+    return { platform, sourceId: String(item.sourceId), ...(item.cid ? { cid: item.cid } : {}) };
+  }
+  const url = String(item.url || '');
+  let sourceId = '';
+  if (platform === 'bilibili') {
+    const m = /\b(BV[0-9A-Za-z]{10})\b/.exec(url);
+    if (m) sourceId = m[1];
+  } else if (platform === 'douyin') {
+    const m = /\/(?:video|note|slides)\/(\d{15,22})\b/.exec(url);
+    if (m) sourceId = m[1];
+  } else if (platform === 'xiaohongshu') {
+    const m = /\/(?:explore|discovery\/item)\/([0-9a-f]{24})\b/i.exec(url);
+    if (m) sourceId = m[1];
+  } else if (platform === 'netease') {
+    const m = /(?:[?&#]id=|\/song\/)(\d+)\b/i.exec(url);
+    if (m) sourceId = m[1];
+  } else if (platform === 'qq') {
+    const m = /\/songDetail\/([0-9A-Za-z]+)\b/i.exec(url);
+    if (m) sourceId = m[1];
+  } else if (platform === 'kuwo') {
+    const m = /\/play_detail\/(\d+)\b/i.exec(url);
+    if (m) sourceId = m[1];
+  } else if (platform === 'kugou') {
+    const m = /(?:[?&#]hash=|\/mixsong\/)([0-9A-Za-z]+)\b/i.exec(url);
+    if (m) sourceId = m[1];
+  }
+  if (!sourceId) return null;
+  return { platform, sourceId, ...(item.cid ? { cid: item.cid } : {}) };
+}
+
+function expectedArchiveKinds(input: Pick<BatchSourceInput, 'formatId' | 'lyricsOnly' | 'preset'>): string[] {
+  let formatId = typeof input.formatId === 'string' ? input.formatId.trim() : '';
+  let lyricsOnly = input.lyricsOnly === true;
+  if (typeof input.preset === 'string' && input.preset.trim() && (!formatId || !lyricsOnly)) {
+    try {
+      const preset = getPreset(input.preset.trim());
+      if (preset) {
+        if (!formatId && preset.formatId) formatId = preset.formatId;
+        if (!lyricsOnly && preset.lyricsOnly) lyricsOnly = true;
+      }
+    } catch { /* 预设文件损坏时不阻断增量预览推导 */ }
+  }
+  if (formatId === 'subtitle') return ['subtitle'];
+  if (lyricsOnly) return ['lyrics'];
+  if (formatId === 'note') return ['note'];
+  return ['video', 'audio', 'media'];
+}
+
+function filterArchivedItems(
+  items: BatchPreviewItem[],
+  outDir: string,
+  kinds: string[],
+): { items: BatchPreviewItem[]; archivedSkipped: number } {
+  const candidates: BatchArchiveCandidate[] = [];
+  items.forEach((item, pos) => {
+    if (item.state !== 'ok') return;
+    const identity = inferBatchItemIdentity(item);
+    if (!identity) return;
+    candidates.push({
+      key: String(pos),
+      platform: identity.platform,
+      sourceId: identity.sourceId,
+      cid: identity.cid,
+    });
+  });
+  if (!candidates.length) return { items, archivedSkipped: 0 };
+  const archivedKeys = findArchivedKeysForBatch(candidates, outDir, kinds);
+  if (!archivedKeys.size) return { items, archivedSkipped: 0 };
+  const remaining = items.filter((_, pos) => !archivedKeys.has(String(pos)));
+  return { items: remaining, archivedSkipped: items.length - remaining.length };
 }
 
 /** 解析 1-based 闭区间范围表达（如 `1-5,8,10-12`，兼容中文逗号），保持首次出现顺序并去重。 */
@@ -115,6 +203,7 @@ export function normalizeBatchOptions(raw: Record<string, unknown>, items: Batch
     throw new VdlError('bad_input', 'preset 必须是字符串');
   }
   const subOpts = normalizeSubtitleOptions(raw.subLang, raw.subLangs, raw.subFormats);
+  const transcribeLang = transcribeLanguage(raw.transcribeLang);
   const resolved = applyPresetOptions(
     typeof raw.formatId === 'string' ? raw.formatId.trim() : null,
     {
@@ -129,6 +218,8 @@ export function normalizeBatchOptions(raw: Record<string, unknown>, items: Batch
       ...(raw.lyricsOnly === true ? { lyricsOnly: true } : raw.lyricsOnly === false ? { lyricsOnly: false } : {}),
       ...(raw.lyricsTranslate === true ? { lyricsTranslate: true } : raw.lyricsTranslate === false ? { lyricsTranslate: false } : {}),
       ...(raw.metadata === true ? { metadata: true } : raw.metadata === false ? { metadata: false } : {}),
+      ...(raw.transcribe === true || transcribeLang ? { transcribe: true } : raw.transcribe === false ? { transcribe: false } : {}),
+      ...(transcribeLang ? { transcribeLang } : {}),
       ...(raw.force === true ? { force: true } : {}),
     },
   );
@@ -137,8 +228,7 @@ export function normalizeBatchOptions(raw: Record<string, unknown>, items: Batch
 
   const okItems = items.filter((item) => item.state === 'ok');
   const checkItems = okItems.length ? okItems : items;
-  const biliOnly = formatId === 'subtitle'
-    || !!(merged.subLang || merged.subLangs?.length || merged.subFormats?.length || merged.chapters);
+  const biliOnly = requiresBiliOptions(merged, formatId);
   if (biliOnly && checkItems.some((item) => (item.platform || platformOf(item.url)) !== 'bilibili')) {
     throw new VdlError('bad_input', 'B 站专属选项（subtitle / subLang / subFormats / chapters）仅支持全部为 B 站链接的批次');
   }
@@ -158,6 +248,8 @@ export function normalizeBatchOptions(raw: Record<string, unknown>, items: Batch
     ...(merged.lyricsOnly ? { lyricsOnly: true } : {}),
     ...(merged.lyricsTranslate ? { lyricsTranslate: true } : {}),
     ...(merged.metadata ? { metadata: true } : {}),
+    ...(merged.transcribe ? { transcribe: true } : {}),
+    ...(merged.transcribeLang ? { transcribeLang: merged.transcribeLang } : {}),
     ...(merged.force ? { force: true } : {}),
     ...(merged.preset ? { preset: merged.preset } : {}),
     ...(merged.dirTemplate ? { dirTemplate: merged.dirTemplate } : {}),
@@ -192,12 +284,48 @@ function finalizeBatchPreview(
     limit: number;
     mode: 'preview' | 'submit';
     declaredTotal?: number;
+    onlyNew?: boolean;
+    outDir?: string;
+    archiveKinds?: string[];
   },
 ): BatchPreview {
   const picks = normalizeSelectedParts(allItems.length, opts.partRange, opts.parts);
-  const selected = picks ? picks.map((idx) => allItems[idx - 1]) : allItems;
+  let selected = picks ? picks.map((idx) => allItems[idx - 1]) : allItems;
+  const warnings = [...opts.warnings];
+  let archivedSkipped = 0;
+
+  if (opts.onlyNew && opts.outDir) {
+    const filtered = filterArchivedItems(selected, opts.outDir, opts.archiveKinds || ['video', 'audio', 'media']);
+    selected = filtered.items;
+    archivedSkipped = filtered.archivedSkipped;
+    if (archivedSkipped > 0) {
+      warnings.push(
+        selected.length === 0
+          ? `所有 ${archivedSkipped} 条均已在本地档案中落盘，无新增条目`
+          : `已跳过 ${archivedSkipped} 条本地档案中已落盘的条目`,
+      );
+    }
+  }
+
   const selectedTotal = selected.length;
   if (opts.mode === 'submit' && selectedTotal === 0) {
+    if (opts.onlyNew) {
+      return {
+        kind: opts.kind,
+        title: opts.title,
+        ...(opts.sourceUrl ? { sourceUrl: opts.sourceUrl } : {}),
+        total: opts.declaredTotal ?? allItems.length,
+        selectedTotal: 0,
+        offset: opts.offset,
+        limit: opts.limit,
+        hasMore: false,
+        nextOffset: null,
+        onlyNew: true,
+        archivedSkipped,
+        items: [],
+        warnings,
+      };
+    }
     throw new VdlError('bad_input', '没有可提交的批次条目');
   }
   const sliceEnd = Math.min(selectedTotal, opts.offset + opts.limit);
@@ -206,7 +334,6 @@ function finalizeBatchPreview(
     throw new VdlError('bad_input', `offset (${opts.offset}) 超出当前已选条目数（${selectedTotal}）`);
   }
   const hasMore = sliceEnd < selectedTotal;
-  const warnings = [...opts.warnings];
   if (opts.mode === 'submit' && hasMore) {
     warnings.push(`共 ${selectedTotal} 条，本批选取第 ${opts.offset + 1}–${sliceEnd} 条（单批上限 ${MAX_BATCH_ITEMS} 条，剩余可用 offset=${sliceEnd} 继续）`);
   }
@@ -220,6 +347,7 @@ function finalizeBatchPreview(
     limit: opts.limit,
     hasMore,
     nextOffset: hasMore ? sliceEnd : null,
+    ...(opts.onlyNew ? { onlyNew: true, archivedSkipped } : {}),
     items,
     warnings,
   };
@@ -304,6 +432,10 @@ export async function resolveBatchSource(
 ): Promise<BatchPreview> {
   const { offset, limit } = validateSliceArgs(input, mode);
   const customTitle = cleanDisplayTitle(input.title);
+  const onlyNew = input.onlyNew === true;
+  const outDir = input.outDir ? String(input.outDir) : undefined;
+  const archiveKinds = onlyNew ? expectedArchiveKinds(input) : undefined;
+  const incrementalOpts = onlyNew ? { onlyNew: true, outDir, archiveKinds } : {};
 
   // 1. 直接传入前端/调用方已勾选好的条目数组
   if (input.items !== undefined) {
@@ -339,6 +471,7 @@ export async function resolveBatchSource(
       offset,
       limit,
       mode,
+      ...incrementalOpts,
     });
   }
 
@@ -372,6 +505,7 @@ export async function resolveBatchSource(
       offset,
       limit,
       mode,
+      ...incrementalOpts,
     });
   }
 
@@ -390,7 +524,7 @@ export async function resolveBatchSource(
   if (looksCollection) {
     const colTarget = parseCollectionTarget(url);
     if (!colTarget) throw new VdlError('bad_input', '认不出这是收藏夹还是合集');
-    if (mode === 'preview' && input.partRange === undefined && input.parts === undefined) {
+    if (!onlyNew && mode === 'preview' && input.partRange === undefined && input.parts === undefined) {
       const preview = await resolveCollectionPreview(url, offset, limit);
       if (customTitle) preview.title = customTitle;
       return preview;
@@ -399,6 +533,7 @@ export async function resolveBatchSource(
     const maxPages = 25;
     const neededCount = wantedMax ? Math.min(wantedMax, MAX_BATCH_ITEMS * 2) : offset + limit;
     const collected: BatchPreviewItem[] = [];
+    let unarchivedSoFar = 0;
     let title = '';
     let declaredTotal = 0;
     let lastHasMore = false;
@@ -408,18 +543,23 @@ export async function resolveBatchSource(
       declaredTotal = Math.max(declaredTotal, pg.total || 0);
       lastHasMore = pg.hasMore;
       const base = (pg.page - 1) * pg.pageSize;
-      pg.items.forEach((item, i) => {
-        collected.push({
-          index: base + i + 1,
-          url: item.url,
-          name: item.title || item.bvid || `条目 ${base + i + 1}`,
-          platform: 'bilibili',
-          ...(item.bvid ? { sourceId: item.bvid } : {}),
-          duration_ms: item.duration_ms,
-          state: item.state,
-        });
-      });
-      if (!pg.hasMore || collected.length >= neededCount) break;
+      const pageItems: BatchPreviewItem[] = pg.items.map((item, i) => ({
+        index: base + i + 1,
+        url: item.url,
+        name: item.title || item.bvid || `条目 ${base + i + 1}`,
+        platform: 'bilibili',
+        ...(item.bvid ? { sourceId: item.bvid } : {}),
+        duration_ms: item.duration_ms,
+        state: item.state,
+      }));
+      collected.push(...pageItems);
+      if (onlyNew && outDir && !wantedMax) {
+        const filtered = filterArchivedItems(pageItems, outDir, archiveKinds || ['video', 'audio', 'media']);
+        unarchivedSoFar += filtered.items.length;
+        if (!pg.hasMore || unarchivedSoFar >= neededCount) break;
+      } else if (!pg.hasMore || collected.length >= neededCount) {
+        break;
+      }
     }
     const warnings: string[] = [];
     if (lastHasMore && !wantedMax && declaredTotal > collected.length) {
@@ -436,6 +576,7 @@ export async function resolveBatchSource(
       limit,
       mode,
       declaredTotal: Math.max(declaredTotal, collected.length),
+      ...incrementalOpts,
     });
   }
 
@@ -480,6 +621,7 @@ export async function resolveBatchSource(
       offset,
       limit,
       mode,
+      ...incrementalOpts,
     });
   }
 
@@ -511,6 +653,7 @@ export async function resolveBatchSource(
       offset,
       limit,
       mode,
+      ...incrementalOpts,
     });
   }
 
@@ -528,5 +671,6 @@ export async function resolveBatchSource(
     offset,
     limit,
     mode,
+    ...incrementalOpts,
   });
 }

@@ -104,6 +104,25 @@ export function normalizeSubtitleOptions(
   return out;
 }
 
+/** 校验可选的外置转写语言提示（如 zh / en / auto），阻断空格、斜杠与注入字符。 */
+export function transcribeLanguage(value: unknown): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,31}$/i.test(value.trim())) {
+    throw new VdlError('bad_input', 'transcribeLang 必须是简短语言码（如 zh、en、ja、auto）');
+  }
+  return value.trim();
+}
+
+/** 仅当请求了 B 站专属字幕/章节选项时才拦截非 B 站链接；外置转写场景允许非 B 站传 subFormats。 */
+export function requiresBiliOptions(
+  opts: Pick<DownloadOptions, 'subLang' | 'subLangs' | 'subFormats' | 'chapters' | 'transcribe'>,
+  formatId?: string | null,
+): boolean {
+  return formatId === 'subtitle'
+    || !!(opts.subLang || opts.subLangs?.length || opts.chapters === true)
+    || (!!opts.subFormats?.length && opts.transcribe !== true);
+}
+
 /** 只取字幕时拦住其他平台，避免不识别该档位的引擎下载整条视频。 */
 export function requireBili(url: string) {
   if (platformOf(url) !== 'bilibili') {

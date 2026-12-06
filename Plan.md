@@ -48,14 +48,15 @@
    - 基于 `ts-archive.sqlite` 新增 `asset_meta`、`text_docs` 与 `library_fts`（[core/library_text.ts](ts/src/core/library_text.ts) + [core/library.ts](ts/src/core/library.ts)，CJK 字符级分词 + `unicode61`，纯 SQLite 零模型依赖、写入时增量更新、旧库自动回填）。
    - 在 CLI（`library`）、HTTP（`GET/POST /api/library`、`POST /api/library/reindex`）与 MCP 新增 `library` 查询入口：支持按关键词、平台、作者、产物类型与时间窗口分页检索，返回干净摘要与可直接喂给 `read` 的 `readRef`。
 
-3. **4.4.3 无字幕视频的可选外置转写钩子**
-   - 针对无 CC 字幕的 B 站/抖音/小红书音视频，提供可选的外部 CLI 转写挂钩（如本机 `whisper.cpp` / `faster-whisper`，默认关闭、不内置模型）。
-   - 转写产物按同一格式落盘为 `srt/txt/json` 并登记进 `artifacts` 与档案索引，供 `read` 统一读取。
+3. **4.4.3 无字幕视频的可选外置转写钩子**（已完成）
+   - [core/transcribe.ts](ts/src/core/transcribe.ts) 提供默认关闭、不内置模型的外部 CLI 转写挂钩（如本机 `whisper-cli` / `whisper.cpp` / `faster-whisper`）：仅允许在本机 `config.json` 配置 `transcribe`（HTTP `/api/settings` 拒绝远程改写，防 RCE），直传 argv 数组不经过 shell，支持 `ffmpeg` 16kHz 单声道抽音轨、超时与任务取消终止。
+   - 转写结果统一落盘为 `srt/txt/json`（`actualFormat='transcribe'`）并登记进 `artifacts`、`ts-archive.sqlite` 与 FTS5 `library_fts`，支持档案复用、已有 SRT/JSON 本地衍生缺失格式，跨 CLI `--transcribe` / HTTP / MCP / 预设生效，`doctor` 只读诊断状态。
 
 ---
 
 ### 4.5 · 增量追更、移动端回归与发版收口
 
-1. **列表增量同步**：基于 `ts-archive.sqlite` + `batch`，对 B 站收藏夹/合集与音乐歌单支持「仅预览/入队档案中尚未落盘的新增条目」。
-2. **Android 真机回归与能力同步**：真机验证系统分享、后台恢复与 SAF 目录授权，同步 4.1–4.3 的纯 HTTP 能力（B 站多轨字幕、抖音普通图文）。
-3. **发版收口**：补打 `v4.2.0` 及后续版本标签与 GitHub Release 附件（`vdacc-mcp.zip` / `video-acquire-ts.zip`），持续完善跨宿主 MCP 零摩擦接入体验。
+1. **4.5.1 列表增量同步**（已完成）
+   - 基于 `ts-archive.sqlite` + `batch`（[core/archive.ts](ts/src/core/archive.ts) `findArchivedKeysForBatch` + [core/batch_plan.ts](ts/src/core/batch_plan.ts)），支持 CLI `--only-new`、HTTP `onlyNew` 与 MCP `batch(only_new=true)`：按目标产物种类与 B 站 CID 精确判重、逐条核验磁盘文件仍在（删文件自动补缺）、B 站收藏夹/合集跨页自动扫描，全部已落盘时返回干净的 `upToDate: true`。
+2. **4.5.2 Android 真机回归与能力同步**：真机验证系统分享、后台恢复与 SAF 目录授权，同步 4.1–4.3 的纯 HTTP 能力（B 站多轨字幕、抖音普通图文）。
+3. **4.5.3 发版收口**：补打 `v4.2.0` 及后续版本标签与 GitHub Release 附件（`vdacc-mcp.zip` / `video-acquire-ts.zip`），持续完善跨宿主 MCP 零摩擦接入体验。

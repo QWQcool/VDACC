@@ -10,7 +10,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-import { normalizeSubtitleOptions, wantsSubtitles } from './bili_options';
+import { normalizeSubtitleOptions, transcribeLanguage, wantsSubtitles } from './bili_options';
 import { loadConfig } from './config';
 import { VdlError } from './errors';
 import { assertDirTemplate, assertFileTemplate } from './output_path';
@@ -100,6 +100,8 @@ function validatePreset(raw: unknown): DownloadPreset {
     input.subLangs,
     input.subFormats,
   );
+  const transcribeLang = transcribeLanguage(input.transcribeLang);
+  const transcribe = input.transcribe === true || !!transcribeLang;
   const dirTemplate = input.dirTemplate !== undefined ? assertDirTemplate(input.dirTemplate) : undefined;
   const fileTemplate = input.fileTemplate !== undefined ? assertFileTemplate(input.fileTemplate) : undefined;
 
@@ -107,7 +109,12 @@ function validatePreset(raw: unknown): DownloadPreset {
   if (description) clean.description = description;
   if (formatId) clean.formatId = formatId;
   if (input.cover === true) clean.cover = true;
-  if (wantsSubtitles({ subs: input.subs === true, ...subOpts }, formatId)) clean.subs = true;
+  if (wantsSubtitles({
+    subs: input.subs === true,
+    subLang: subOpts.subLang,
+    subLangs: subOpts.subLangs,
+    subFormats: transcribe ? undefined : subOpts.subFormats,
+  }, formatId)) clean.subs = true;
   if (subOpts.subLang) clean.subLang = subOpts.subLang;
   if (subOpts.subLangs?.length) clean.subLangs = subOpts.subLangs;
   if (subOpts.subFormats?.length) clean.subFormats = subOpts.subFormats as SubtitleFormat[];
@@ -116,6 +123,8 @@ function validatePreset(raw: unknown): DownloadPreset {
   if (input.lyricsOnly === true) clean.lyricsOnly = true;
   if (input.lyricsTranslate === true) clean.lyricsTranslate = true;
   if (input.metadata === true) clean.metadata = true;
+  if (transcribe) clean.transcribe = true;
+  if (transcribeLang) clean.transcribeLang = transcribeLang;
   if (dirTemplate) clean.dirTemplate = dirTemplate;
   if (fileTemplate) clean.fileTemplate = fileTemplate;
   return clean;
@@ -213,11 +222,16 @@ export function applyPresetOptions(
   const dirTemplate = assertDirTemplate(rawDirTemplate) || undefined;
   const fileTemplate = assertFileTemplate(rawFileTemplate) || undefined;
 
+  const mergedTranscribeLang = transcribeLanguage(opts.transcribeLang)
+    ?? (opts.transcribe !== false ? preset?.transcribeLang : undefined);
+  const mergedTranscribe = opts.transcribe === true
+    || (opts.transcribe === undefined && (preset?.transcribe === true || !!mergedTranscribeLang));
+
   const mergedSubs = wantsSubtitles({
     subs: opts.subs === true || (opts.subs === undefined && preset?.subs === true),
     subLang: mergedSubLang,
     subLangs: mergedSubLangs,
-    subFormats: mergedSubFormats,
+    subFormats: mergedTranscribe ? undefined : mergedSubFormats,
   }, formatId);
 
   const options: DownloadOptions = {
@@ -233,6 +247,8 @@ export function applyPresetOptions(
     lyricsOnly: opts.lyricsOnly === true || (opts.lyricsOnly === undefined && preset?.lyricsOnly === true),
     lyricsTranslate: opts.lyricsTranslate === true || (opts.lyricsTranslate === undefined && preset?.lyricsTranslate === true),
     metadata: opts.metadata === true || (opts.metadata === undefined && preset?.metadata === true),
+    ...(mergedTranscribe ? { transcribe: true } : { transcribe: false }),
+    ...(mergedTranscribeLang ? { transcribeLang: mergedTranscribeLang } : { transcribeLang: undefined }),
     ...(dirTemplate ? { dirTemplate } : { dirTemplate: undefined }),
     ...(fileTemplate ? { fileTemplate } : { fileTemplate: undefined }),
   };

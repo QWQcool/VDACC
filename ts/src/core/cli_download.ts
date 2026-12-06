@@ -1,5 +1,5 @@
 import { buildArtifacts, type ArtifactInput } from './artifacts';
-import { normalizeSubtitleOptions, wantsSubtitles } from './bili_options';
+import { normalizeSubtitleOptions, transcribeLanguage, wantsSubtitles } from './bili_options';
 import {
   shopImageFields, type AudioFormat, type BiliChapterResult, type BiliSubtitleFile, type DownloadOptions,
 } from './types';
@@ -9,7 +9,7 @@ export function positionalArgs(argv: string[]): string[] {
   const valued = new Set(['-o', '--format', '--limit', '--offset', '--parts', '--max', '--timeout', '--sub-lang', '--sub-format',
     '--platform', '--page', '--page-size', '--images', '--detail-images',
     '--preset', '--dir-template', '--file-template', '--name', '--desc',
-    '--author', '--kind', '--since', '--until']);
+    '--author', '--kind', '--since', '--until', '--transcribe-lang']);
   const args: string[] = [];
   for (let i = 1; i < argv.length; i++) {
     if (valued.has(argv[i])) i++;
@@ -54,6 +54,7 @@ export function cliOptions(argv: string[]): DownloadOptions {
   const preset = singleFlag(argv, '--preset');
   const dirTemplate = singleFlag(argv, '--dir-template');
   const fileTemplate = singleFlag(argv, '--file-template');
+  const transcribeLang = transcribeLanguage(singleFlag(argv, '--transcribe-lang'));
   const hasExplicitCover = argv.includes('--cover');
   const hasExplicitSubs = argv.includes('--subs');
   const hasExplicitDanmaku = argv.includes('--danmaku');
@@ -61,15 +62,23 @@ export function cliOptions(argv: string[]): DownloadOptions {
   const hasExplicitLyrics = argv.includes('--lyrics');
   const hasExplicitLyricsTrans = argv.includes('--lyrics-translate');
   const hasExplicitMetadata = argv.includes('--metadata');
+  const hasExplicitTranscribe = argv.includes('--transcribe') || !!transcribeLang;
   return {
     ...(hasExplicitCover ? { cover: true } : {}),
-    ...(wantsSubtitles({ subs: hasExplicitSubs, ...subOpts }) ? { subs: true } : {}),
+    ...(wantsSubtitles({
+      subs: hasExplicitSubs,
+      subLang: subOpts.subLang,
+      subLangs: subOpts.subLangs,
+      subFormats: hasExplicitTranscribe ? undefined : subOpts.subFormats,
+    }) ? { subs: true } : {}),
     ...(hasExplicitDanmaku ? { danmaku: true } : {}),
     ...subOpts,
     ...(hasExplicitChapters ? { chapters: true } : {}),
     ...(hasExplicitLyrics ? { lyricsOnly: true } : {}),
     ...(hasExplicitLyricsTrans ? { lyricsTranslate: true } : {}),
     ...(hasExplicitMetadata ? { metadata: true } : {}),
+    ...(hasExplicitTranscribe ? { transcribe: true } : {}),
+    ...(transcribeLang ? { transcribeLang } : {}),
     ...(argv.includes('--force') ? { force: true } : {}),
     ...(preset !== undefined ? { preset } : {}),
     ...(dirTemplate !== undefined ? { dirTemplate } : {}),

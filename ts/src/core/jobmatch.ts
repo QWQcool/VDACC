@@ -6,7 +6,7 @@ import { jailedPath } from './security';
 
 export type JobRequest = Pick<Job, 'url' | 'name'> & { formatId?: string } & DownloadOptions;
 
-const switches = ['cover', 'danmaku', 'lyricsOnly', 'lyricsTranslate', 'chapters', 'metadata'] as const;
+const switches = ['cover', 'danmaku', 'lyricsOnly', 'lyricsTranslate', 'chapters', 'metadata', 'transcribe'] as const;
 
 function sameOptions(a: JobRequest, b: JobRequest): boolean {
   const aSubs = wantsSubtitles(a, a.formatId);
@@ -14,10 +14,11 @@ function sameOptions(a: JobRequest, b: JobRequest): boolean {
   if (!switches.every(key => !!a[key] === !!b[key]) || aSubs !== bSubs) return false;
   const aLangs = [...canonicalSubLangs(a)].sort();
   const bLangs = [...canonicalSubLangs(b)].sort();
-  const aFormats = aSubs ? [...canonicalSubFormats(a)].sort() : [];
-  const bFormats = bSubs ? [...canonicalSubFormats(b)].sort() : [];
+  const aFormats = (aSubs || a.transcribe) ? [...canonicalSubFormats(a)].sort() : [];
+  const bFormats = (bSubs || b.transcribe) ? [...canonicalSubFormats(b)].sort() : [];
   return JSON.stringify(aLangs) === JSON.stringify(bLangs)
     && JSON.stringify(aFormats) === JSON.stringify(bFormats)
+    && (a.transcribeLang || '') === (b.transcribeLang || '')
     && (a.dirTemplate || '') === (b.dirTemplate || '')
     && (a.fileTemplate || '') === (b.fileTemplate || '')
     && JSON.stringify(a.imageIndices) === JSON.stringify(b.imageIndices)
@@ -74,7 +75,7 @@ export function reusableHistory(job: Job, request: JobRequest, outDir: string): 
     || (request.metadata && !has('metadata'))
     || (request.danmaku && (!has('danmaku_xml') || !has('danmaku_ass')))
     || (request.lyricsOnly && !has('lyrics')) || (request.lyricsTranslate && !has('lyrics_translation'))) return false;
-  if (wantsSubtitles(request, request.formatId)) {
+  if (wantsSubtitles(request, request.formatId) || request.transcribe) {
     const reqLangs = canonicalSubLangs(request);
     const reqFormats = canonicalSubFormats(request);
     const savedSubs = artifacts.filter((a) => a.kind === 'subtitle' && a.status === 'saved');

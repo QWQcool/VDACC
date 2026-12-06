@@ -1,3 +1,18 @@
+export interface TranscribeConfig {
+  /** 默认关闭；只有本机 config.json 显式设为 true 才允许调用外部转写 CLI。 */
+  enabled?: boolean;
+  /** 本地转写可执行文件（如 whisper-cli / faster-whisper 或完整路径），不经过 shell。 */
+  command?: string;
+  /** 参数数组模板，支持占位符 {audio} / {input} / {out_dir} / {out_base} / {srt} / {lang}。 */
+  args?: string[];
+  /** 是否先用 ffmpeg 提取 16kHz 单声道 WAV（默认 true）。 */
+  extractAudio?: boolean;
+  /** 默认语言提示（如 zh / en / auto），单次请求 transcribeLang 优先。 */
+  language?: string;
+  /** 转写超时秒数（默认 600，范围 10–3600）。 */
+  timeoutSec?: number;
+}
+
 export interface Config {
   outDir?: string;
   theme?: 'light' | 'dark';
@@ -10,6 +25,8 @@ export interface Config {
   dirTemplate?: string;
   /** 可选默认文件名模板（不含扩展名，如 `{id}_{title}_{format}`）。 */
   fileTemplate?: string;
+  /** 可选外置转写 CLI 配置（仅允许在本机 config.json 配置，不接受 HTTP 远程改写）。 */
+  transcribe?: TranscribeConfig;
 }
 
 export interface DownloadPreset {
@@ -29,6 +46,10 @@ export interface DownloadPreset {
   lyricsTranslate?: boolean;
   /** 同时落盘标准化 `metadata.json` 元数据产物。 */
   metadata?: boolean;
+  /** 无官方字幕时调用本机可选外置转写 CLI 生成字幕（需在 config.json 启用）。 */
+  transcribe?: boolean;
+  /** 外置转写语言提示（如 zh / en / auto）。 */
+  transcribeLang?: string;
   dirTemplate?: string;
   fileTemplate?: string;
 }
@@ -69,6 +90,10 @@ export interface DownloadOptions extends ShopSelection {
   lyricsTranslate?: boolean;
   /** 同时落盘统一标准 `metadata.json` 元数据产物，供外部 Agent 与本地素材库消费。 */
   metadata?: boolean;
+  /** 无官方字幕时调用本机可选外置转写 CLI 生成 `srt/txt/json` 字幕（默认关闭）。 */
+  transcribe?: boolean;
+  /** 外置转写语言提示（如 zh / en / auto）。 */
+  transcribeLang?: string;
   /** 跳过持久档案与历史复用，强制重新拉取与校验。 */
   force?: boolean;
   /** 可选下载预设 ID（内置或自定义）。 */
@@ -143,7 +168,7 @@ export function shopImageFields(result: Partial<ShopImageFiles>): Partial<ShopIm
 }
 
 export type SubtitleStatus = 'not_requested' | 'unsupported' | 'saved' | 'no_tracks' | 'login_required' | 'language_unavailable' | 'request_failed'
-  | 'identity_mismatch' | 'invalid_timeline' | 'invalid_content' | 'write_failed';
+  | 'identity_mismatch' | 'invalid_timeline' | 'invalid_content' | 'write_failed' | 'transcribe_disabled' | 'transcribe_failed';
 
 export const SUBTITLE_FORMATS = ['srt', 'txt', 'json'] as const;
 export type SubtitleFormat = typeof SUBTITLE_FORMATS[number];
@@ -154,6 +179,7 @@ export interface BiliSubtitleFile {
   requestedLang?: string | null;
   label?: string | null;
   ai?: boolean;
+  source?: 'official' | 'transcribe';
   format: SubtitleFormat;
   status: SubtitleStatus;
   path: string | null;
@@ -393,7 +419,7 @@ export type BatchRetryMode = 'incomplete' | 'failed' | 'missing' | 'all';
 
 export interface BatchDownloadOptions extends Pick<
   DownloadOptions,
-  'cover' | 'subs' | 'subLang' | 'subLangs' | 'subFormats' | 'chapters' | 'danmaku' | 'lyricsOnly' | 'lyricsTranslate' | 'metadata' | 'force' | 'preset' | 'dirTemplate' | 'fileTemplate'
+  'cover' | 'subs' | 'subLang' | 'subLangs' | 'subFormats' | 'chapters' | 'danmaku' | 'lyricsOnly' | 'lyricsTranslate' | 'metadata' | 'transcribe' | 'transcribeLang' | 'force' | 'preset' | 'dirTemplate' | 'fileTemplate'
 > {
   formatId: string;
 }
@@ -420,6 +446,10 @@ export interface BatchPreview {
   limit: number;
   hasMore: boolean;
   nextOffset: number | null;
+  /** 仅包含档案中尚未落盘的新增条目时为 true。 */
+  onlyNew?: boolean;
+  /** 因本地档案已完好落盘而跳过的条目数。 */
+  archivedSkipped?: number;
   items: BatchPreviewItem[];
   warnings: string[];
 }

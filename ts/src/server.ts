@@ -7,7 +7,7 @@ import { dirname, join, normalize, resolve } from 'node:path';
 import { claimStore, jobStorePath, waitForBackend } from './core/backend';
 import { bundledPage } from './web_assets';
 import { planAlbum } from './core/album';
-import { normalizeSubtitleOptions, requireBili, wantsSubtitles } from './core/bili_options';
+import { normalizeSubtitleOptions, requireBili, requiresBiliOptions, transcribeLanguage, wantsSubtitles } from './core/bili_options';
 import { DownloadCancelled } from './core/cancel';
 import { loadConfig, saveConfig } from './core/config';
 import { applyPresetOptions, deletePreset, listPresets, savePreset } from './core/presets';
@@ -48,6 +48,7 @@ import { fetchCollection, parseCollectionTarget } from './engines/bilibili_colle
 import { componentPath, genericInstalled, getGeneric, probeGeneric } from './engines/generic';
 import { MUSIC_SITES, shopImageFields, type Batch, type BatchRetryMode, type DownloadOptions, type Job, type ProbeResult } from './core/types';
 import { buildArtifacts, refreshArtifacts } from './core/artifacts';
+import { applyTranscribeHook } from './core/transcribe';
 import { listArchivedArtifacts, recordArtifacts } from './core/archive';
 import { reindexLibrary, searchLibrary } from './core/library';
 import { createBatchManager, sliceBatch, summarizeBatch } from './core/batches';
@@ -244,6 +245,8 @@ function createJob(opts: JobRequest): Job {
     ...(opts.lyricsOnly ? { lyricsOnly: true } : {}),
     ...(opts.lyricsTranslate ? { lyricsTranslate: true } : {}),
     ...(opts.metadata ? { metadata: true } : {}),
+    ...(opts.transcribe ? { transcribe: true } : {}),
+    ...(opts.transcribeLang ? { transcribeLang: opts.transcribeLang } : {}),
     ...(opts.force ? { force: true } : {}),
     ...(opts.preset ? { preset: opts.preset } : {}),
     ...(opts.dirTemplate ? { dirTemplate: opts.dirTemplate } : {}),
@@ -336,6 +339,12 @@ const batchManager = createBatchManager({
       danmaku: options.danmaku,
       lyricsOnly: options.lyricsOnly,
       lyricsTranslate: options.lyricsTranslate,
+      metadata: options.metadata,
+      transcribe: options.transcribe,
+      transcribeLang: options.transcribeLang,
+      preset: options.preset,
+      dirTemplate: options.dirTemplate,
+      fileTemplate: options.fileTemplate,
       force: options.force,
     }], options.force === true);
     return {
@@ -407,13 +416,18 @@ async function runJob(job: Job): Promise<void> {
     emit(job);
     batchManager.onJobUpdate(job, true);
     try {
-      const out = await runOperation(() => downloadUrl(job.url, job.formatId, {
-        cover: job.cover, subs: job.subs, danmaku: job.danmaku,
-        subLang: job.subLang, subLangs: job.subLangs, subFormats: job.subFormats, chapters: job.chapters,
-        lyricsOnly: job.lyricsOnly, lyricsTranslate: job.lyricsTranslate, metadata: job.metadata, force: job.force,
-        preset: job.preset, dirTemplate: job.dirTemplate, fileTemplate: job.fileTemplate,
-        imageIndices: job.imageIndices, detailIndices: job.detailIndices, imageKeys: job.imageKeys,
-      }), {
+      const out = await runOperation(async () => {
+        const dlOpts: DownloadOptions = {
+          cover: job.cover, subs: job.subs, danmaku: job.danmaku,
+          subLang: job.subLang, subLangs: job.subLangs, subFormats: job.subFormats, chapters: job.chapters,
+          lyricsOnly: job.lyricsOnly, lyricsTranslate: job.lyricsTranslate, metadata: job.metadata,
+          transcribe: job.transcribe, transcribeLang: job.transcribeLang, force: job.force,
+          preset: job.preset, dirTemplate: job.dirTemplate, fileTemplate: job.fileTemplate,
+          imageIndices: job.imageIndices, detailIndices: job.detailIndices, imageKeys: job.imageKeys,
+        };
+        const rawOut = await downloadUrl(job.url, job.formatId, dlOpts);
+        return applyTranscribeHook(rawOut, OUT, dlOpts);
+      }, {
         cancelled: () => !!job.cancelRequested,
         progress(written, total) {
           job.bytes = written;
@@ -484,6 +498,8 @@ export interface ServeOptions {
   port?: number;
   token?: string;
   lan?: boolean;
+  /** 可选输出目录覆盖（便于测试和嵌入式启动直接隔离输出目录）。 */
+  outDir?: string;
   /** 直接调用 startServer 时可要求打开页面。 */
   open?: boolean;
   instance?: string;
@@ -499,7 +515,7 @@ export function startServer(opts: ServeOptions = {}) {
   if (!TOKEN) throw new Error('本地服务需要非空令牌');
   // 同进程多次调用 startServer（如隔离测试）时环境变量与配置可能已切换，按最新值解析路径。
   const currentConfig = loadConfig();
-  OUT = resolve(flag('-o', currentConfig.outDir || join(process.cwd(), '下载')));
+  OUT = opts.outDir ? resolve(opts.outDir) : resolve(flag('-o', currentConfig.outDir || join(process.cwd(), '下载')));
   STORE = jobStorePath();
   loadStore();
   batchManager.load();
@@ -1083,6 +1099,7 @@ export function startServer(opts: ServeOptions = {}) {
         throw new VdlError('bad_input', '每次提交 1–20 个有效档位');
       }
       const subOpts = normalizeSubtitleOptions(body.subLang, body.subLangs, body.subFormats);
+      const tLang = transcribeLanguage(body.transcribeLang);
       // 附属产物开关：未传时保持 undefined 以便回退预设，传显式布尔时覆盖预设
       const rawOpts: DownloadOptions = {
         ...(body.cover === true ? { cover: true } : body.cover === false ? { cover: false } : {}),
@@ -1093,6 +1110,8 @@ export function startServer(opts: ServeOptions = {}) {
         ...(body.lyricsOnly === true ? { lyricsOnly: true } : body.lyricsOnly === false ? { lyricsOnly: false } : {}),
         ...(body.lyricsTranslate === true ? { lyricsTranslate: true } : body.lyricsTranslate === false ? { lyricsTranslate: false } : {}),
         ...(body.metadata === true ? { metadata: true } : body.metadata === false ? { metadata: false } : {}),
+        ...(body.transcribe === true || tLang ? { transcribe: true } : body.transcribe === false ? { transcribe: false } : {}),
+        ...(tLang ? { transcribeLang: tLang } : {}),
         ...(body.force === true ? { force: true } : {}),
         ...(typeof body.preset === 'string' && body.preset.trim() ? { preset: body.preset.trim() } : {}),
         ...(body.dirTemplate !== undefined ? { dirTemplate: body.dirTemplate } : {}),
@@ -1102,7 +1121,7 @@ export function startServer(opts: ServeOptions = {}) {
       const resolvedJobs = [...new Set(ids)].map((id) => applyPresetOptions(id || null, rawOpts));
       for (const item of resolvedJobs) {
         const o = item.options;
-        if (o.subLang || o.subLangs?.length || o.subFormats?.length || o.chapters === true || item.formatId === 'subtitle') {
+        if (requiresBiliOptions(o, item.formatId)) {
           requireBili(target);
         }
       }
@@ -1199,8 +1218,10 @@ export function startServer(opts: ServeOptions = {}) {
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         throw new VdlError('bad_input', '请求体必须是 JSON 对象');
       }
+      const raw = body as Record<string, unknown>;
+      const onlyNew = raw.onlyNew === true || raw.only_new === true;
       try {
-        const preview = await resolveBatchSource(body as Record<string, unknown>, 'preview');
+        const preview = await resolveBatchSource({ ...raw, ...(onlyNew ? { onlyNew: true, outDir: OUT } : {}) }, 'preview');
         return json({ ok: true, ...preview });
       } catch (err) {
         if (err instanceof VdlError && ['bad_input', 'unsupported', 'forbidden', 'not_found', 'job_conflict'].includes(err.code)) {
@@ -1217,11 +1238,21 @@ export function startServer(opts: ServeOptions = {}) {
       }
       const raw = body as Record<string, unknown>;
       const windowSize = normalizeBatchWindow(raw.windowSize);
+      const onlyNew = raw.onlyNew === true || raw.only_new === true;
       try {
-        const preview = await resolveBatchSource(raw as any, 'submit');
+        const preview = await resolveBatchSource({ ...(raw as any), ...(onlyNew ? { onlyNew: true, outDir: OUT } : {}) }, 'submit');
+        if (preview.onlyNew && preview.items.length === 0) {
+          return json({
+            ok: true,
+            upToDate: true,
+            archivedSkipped: preview.archivedSkipped ?? 0,
+            preview,
+            batch: null,
+          });
+        }
         const options = normalizeBatchOptions(raw, preview.items);
         const batch = batchManager.create(preview, options, { windowSize, title: displayName(raw.title) });
-        return json({ ok: true, batch }, 202);
+        return json({ ok: true, batch, ...(preview.onlyNew ? { archivedSkipped: preview.archivedSkipped ?? 0 } : {}) }, 202);
       } catch (err) {
         if (err instanceof VdlError && ['bad_input', 'unsupported', 'forbidden', 'not_found', 'job_conflict'].includes(err.code)) {
           throw err;

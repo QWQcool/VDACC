@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { getDouyin, probeDouyin } from './engines/douyin';
 import { getNetease, probeNetease } from './engines/netease';
 import { getBilibiliApi, inspectBilibiliApi, probeBilibiliApi } from './engines/bilibili_api';
-import { requireBili } from './core/bili_options';
+import { requireBili, requiresBiliOptions } from './core/bili_options';
 import { recordArtifacts } from './core/archive';
 import { fail, VdlError } from './core/errors';
 import { GalleryImageError } from './core/gallery';
@@ -55,7 +55,7 @@ async function main() {
       opts = { ...opts, imageIndices: imageIndices(raw.split(',').map(Number)) };
     }
     const inspect = argv.includes('--inspect-only');
-    if (inspect || format === 'subtitle' || opts.subLang || opts.subLangs?.length || opts.subFormats?.length || opts.chapters) requireBili(url);
+    if (inspect || requiresBiliOptions(opts, format)) requireBili(url);
     if (inspect && cmd !== 'probe') throw new VdlError('bad_input', '--inspect-only 只用于 probe，单取字幕请用 get --format subtitle');
     if (cmd === 'probe') {
       const result = inspect ? await inspectBilibiliApi(url) : await probe(url);

@@ -17,7 +17,7 @@ import { spawn } from 'node:child_process';
 import { discoverBackend, waitForBackend, waitForShutdown, type Endpoint } from './core/backend';
 import { createInterface } from 'node:readline';
 import { firstUrl, platformOf } from './core/platform';
-import { normalizeSubtitleOptions, requireBili, wantsSubtitles } from './core/bili_options';
+import { normalizeSubtitleOptions, requireBili, requiresBiliOptions, transcribeLanguage, wantsSubtitles } from './core/bili_options';
 import { fail as failBody, VdlError } from './core/errors';
 import { MUSIC_SITES, shopImageFields, SUBTITLE_FORMATS, type CollectionPage, type Job } from './core/types';
 import { shopSelection } from './core/shop_selection';
@@ -89,13 +89,15 @@ export const TOOLS: ToolDef[] = [
         subs: { type: 'boolean', description: 'B站随视频或音轨下载字幕。只取 SRT 时设置 format_id 为 subtitle' },
         sub_lang: { type: 'string', description: '精确选择当前 P 的 subtitleTracks[].lang，如 zh-CN、en-US 或 ai-zh。指定即取字幕，缺轨时报告原因' },
         sub_langs: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string' }, description: 'B站同一 P 多选字幕语言码，如 ["zh-CN", "en-US"]。逐轨保存，缺失轨不静默改用 AI' },
-        sub_formats: { type: 'array', minItems: 1, maxItems: 3, items: { type: 'string', enum: ['srt', 'txt', 'json'] }, description: 'B站字幕导出格式，默认 ["srt"]，可选 srt、txt 和带时间戳的 json' },
+        sub_formats: { type: 'array', minItems: 1, maxItems: 3, items: { type: 'string', enum: ['srt', 'txt', 'json'] }, description: '字幕导出格式（B站 CC 字幕或外置转写），默认 ["srt"]，可选 srt、txt、json' },
         chapters: { type: 'boolean', description: '将平台提供的当前 P 章节封装进视频，结果见 chapterStatus' },
         danmaku: { type: 'boolean', description: 'B站：同时下载弹幕（.xml + .ass）' },
         cover: { type: 'boolean', description: '抖音/B站：同时下载封面' },
         lyrics_only: { type: 'boolean', description: '网易云：直接取歌词，无需先探测音频档位；完成后读 lyricsFiles' },
         lyrics_translate: { type: 'boolean', description: '网易云：有翻译时同时保存翻译歌词' },
         metadata: { type: 'boolean', description: '同时落盘统一标准 metadata.json（简介/分P/章节/标签/发布时间），可供 read 读取并索引进 library' },
+        transcribe: { type: 'boolean', description: '无官方字幕时调用本机 config.json 配置的可选外置转写 CLI（如 whisper-cli / faster-whisper）生成 srt/txt/json，默认关闭' },
+        transcribe_lang: { type: 'string', description: '外置转写语言提示（如 zh、en、ja、auto）' },
         image_indices: { type: 'array', minItems: 1, items: { type: 'integer', minimum: 1 },
           description: '图集或商城主图序号，从 1 开始。选图只取所选项；商城同时取视频可指定 format_id=shop-video，抖音图文同时取配乐可指定 format_id=audio' },
         detail_indices: { type: 'array', minItems: 1, items: { type: 'integer', minimum: 1 }, description: '商城详情图序号，从 1 开始' },
@@ -145,6 +147,7 @@ export const TOOLS: ToolDef[] = [
     name: 'batch',
     description:
       '统一批量任务工具：支持多链接、B 站分 P 范围（part_range/parts）、收藏夹/合集、专辑/歌单的预览（preview）与分段入队提交（submit）。'
+      + '支持 only_new=true 增量同步（仅预览/提交 ts-archive.sqlite 中尚未完好落盘的新增条目）；'
       + '服务侧按 window_size 滚动入队并独立持久化，list/get 查状态，cancel 取消，retry 按 mode=incomplete/failed/missing/all 重试。',
     inputSchema: {
       type: 'object',
@@ -158,6 +161,7 @@ export const TOOLS: ToolDef[] = [
         parts: { type: 'array', minItems: 1, maxItems: 200, items: { type: 'integer', minimum: 1 } },
         offset: { type: 'integer', minimum: 0, description: '分页起点（默认 0）' },
         limit: { type: 'integer', minimum: 1, maximum: 200, description: '预览默认 20（上限 100），提交默认 200' },
+        only_new: { type: 'boolean', description: '增量同步：仅预览或入队本地 ts-archive.sqlite 中尚未完好落盘的新增条目（适合收藏夹/合集/歌单追更）' },
         title: { type: 'string', description: '自定义批次显示名' },
         window_size: { type: 'integer', minimum: 1, maximum: 20, description: '滚动入队窗口大小（默认 8，上限 20）' },
         format_id: { type: 'string', description: '统一下载档位；纯字幕传 subtitle' },
@@ -171,6 +175,8 @@ export const TOOLS: ToolDef[] = [
         lyrics_only: { type: 'boolean' },
         lyrics_translate: { type: 'boolean' },
         metadata: { type: 'boolean', description: '同时落盘统一标准 metadata.json' },
+        transcribe: { type: 'boolean', description: '无官方字幕时调用本机可选外置转写 CLI 生成 srt/txt/json' },
+        transcribe_lang: { type: 'string', description: '外置转写语言提示（如 zh、en、auto）' },
         preset: { type: 'string', description: '下载预设 ID（内置或自定义）' },
         dir_template: { type: 'string', description: '可选子目录命名模板，如 {platform}/{author}' },
         file_template: { type: 'string', description: '可选文件名模板（不含扩展名与斜杠）' },
@@ -229,6 +235,8 @@ export const TOOLS: ToolDef[] = [
         lyrics_only: { type: 'boolean' },
         lyrics_translate: { type: 'boolean' },
         metadata: { type: 'boolean' },
+        transcribe: { type: 'boolean' },
+        transcribe_lang: { type: 'string' },
         dir_template: { type: 'string', description: '相对子目录模板，如 {platform}/{author}' },
         file_template: { type: 'string', description: '文件名模板（不含扩展名与斜杠）' },
       },
@@ -517,19 +525,24 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
         throw new VdlError('bad_input', '歌词选项仅支持网易云');
       }
       const subOpts = normalizeSubtitleOptions(args?.sub_lang, args?.sub_langs, args?.sub_formats);
-      if (subOpts.subLang || subOpts.subLangs?.length || subOpts.subFormats?.length
-        || args?.chapters === true || args?.format_id === 'subtitle') requireBili(url);
+      const tLang = transcribeLanguage(args?.transcribe_lang);
+      const wantsTranscribe = args?.transcribe === true || !!tLang;
+      if (requiresBiliOptions({ ...subOpts, chapters: args?.chapters === true, transcribe: wantsTranscribe }, args?.format_id)) requireBili(url);
       const body: Record<string, unknown> = {
         url,
         formatIds: [String(args?.format_id || '')],
         ...subOpts,
-        ...(args?.subs !== undefined ? { subs: args.subs === true } : (wantsSubtitles(subOpts, args?.format_id) ? { subs: true } : {})),
+        ...(args?.subs !== undefined
+          ? { subs: args.subs === true }
+          : (wantsSubtitles({ ...subOpts, subFormats: wantsTranscribe ? undefined : subOpts.subFormats }, args?.format_id) ? { subs: true } : {})),
         ...(args?.chapters !== undefined ? { chapters: args.chapters === true } : {}),
         ...(args?.danmaku !== undefined ? { danmaku: args.danmaku === true } : {}),
         ...(args?.cover !== undefined ? { cover: args.cover === true } : {}),
         ...(args?.lyrics_only !== undefined ? { lyricsOnly: args.lyrics_only === true } : {}),
         ...(args?.lyrics_translate !== undefined ? { lyricsTranslate: args.lyrics_translate === true } : {}),
         ...(args?.metadata !== undefined ? { metadata: args.metadata === true } : {}),
+        ...(args?.transcribe !== undefined || tLang ? { transcribe: wantsTranscribe } : {}),
+        ...(tLang ? { transcribeLang: tLang } : {}),
         ...(typeof args?.preset === 'string' && args.preset.trim() ? { preset: args.preset.trim() } : {}),
         ...(args?.dir_template !== undefined ? { dirTemplate: args.dir_template } : {}),
         ...(args?.file_template !== undefined ? { fileTemplate: args.file_template } : {}),
@@ -630,20 +643,28 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
           ...(args?.parts !== undefined ? { parts: args.parts } : {}),
           ...(args?.offset !== undefined ? { offset: args.offset } : {}),
           ...(args?.limit !== undefined ? { limit: args.limit } : {}),
+          ...(args?.only_new === true ? { onlyNew: true } : {}),
           ...(args?.title !== undefined ? { title: args.title } : {}),
         };
         if (action === 'preview') {
-          const { status, data } = await deps.call('/api/batches/preview', { method: 'POST', body: sourceBody });
+          const previewBody: Record<string, unknown> = {
+            ...sourceBody,
+            ...(args?.only_new === true && typeof args?.format_id === 'string' && args.format_id.trim() ? { formatId: args.format_id.trim() } : {}),
+            ...(args?.only_new === true && args?.lyrics_only === true ? { lyricsOnly: true } : {}),
+            ...(args?.only_new === true && typeof args?.preset === 'string' && args.preset.trim() ? { preset: args.preset.trim() } : {}),
+          };
+          const { status, data } = await deps.call('/api/batches/preview', { method: 'POST', body: previewBody });
           checkJobResponse(status, data);
           return okText(data);
         }
         const subOpts = normalizeSubtitleOptions(args?.sub_lang, args?.sub_langs, args?.sub_formats);
+        const tLang = transcribeLanguage(args?.transcribe_lang);
+        const wantsTranscribe = args?.transcribe === true || !!tLang;
         if (typeof args?.url === 'string' && args.url.trim() && args?.urls === undefined) {
           if ((args?.lyrics_only || args?.lyrics_translate) && platformOf(args.url) !== 'netease') {
             throw new VdlError('bad_input', '歌词选项仅支持网易云');
           }
-          if (subOpts.subLang || subOpts.subLangs?.length || subOpts.subFormats?.length
-            || args?.chapters === true || args?.format_id === 'subtitle') {
+          if (requiresBiliOptions({ ...subOpts, chapters: args?.chapters === true, transcribe: wantsTranscribe }, args?.format_id)) {
             requireBili(args.url);
           }
         }
@@ -652,13 +673,17 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
           ...(args?.window_size !== undefined ? { windowSize: args.window_size } : {}),
           formatId: String(args?.format_id || ''),
           ...subOpts,
-          ...(args?.subs !== undefined ? { subs: args.subs === true } : (wantsSubtitles(subOpts, args?.format_id) ? { subs: true } : {})),
+          ...(args?.subs !== undefined
+            ? { subs: args.subs === true }
+            : (wantsSubtitles({ ...subOpts, subFormats: wantsTranscribe ? undefined : subOpts.subFormats }, args?.format_id) ? { subs: true } : {})),
           ...(args?.chapters !== undefined ? { chapters: args.chapters === true } : {}),
           ...(args?.danmaku !== undefined ? { danmaku: args.danmaku === true } : {}),
           ...(args?.cover !== undefined ? { cover: args.cover === true } : {}),
           ...(args?.lyrics_only !== undefined ? { lyricsOnly: args.lyrics_only === true } : {}),
           ...(args?.lyrics_translate !== undefined ? { lyricsTranslate: args.lyrics_translate === true } : {}),
           ...(args?.metadata !== undefined ? { metadata: args.metadata === true } : {}),
+          ...(args?.transcribe !== undefined || tLang ? { transcribe: wantsTranscribe } : {}),
+          ...(tLang ? { transcribeLang: tLang } : {}),
           ...(typeof args?.preset === 'string' && args.preset.trim() ? { preset: args.preset.trim() } : {}),
           ...(args?.dir_template !== undefined ? { dirTemplate: args.dir_template } : {}),
           ...(args?.file_template !== undefined ? { fileTemplate: args.file_template } : {}),
@@ -666,6 +691,15 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
         };
         const { status, data } = await deps.call('/api/batches', { method: 'POST', body: submitBody });
         checkJobResponse(status, data);
+        if (data.upToDate === true) {
+          return okText({
+            upToDate: true,
+            archivedSkipped: data.archivedSkipped ?? 0,
+            title: data.preview?.title || '',
+            warnings: data.preview?.warnings || [],
+            message: '已是最新，本地档案中所有条目均已完好落盘，无新增任务',
+          });
+        }
         if (!data.batch?.id) throw new VdlError('unexpected', '创建批次没有返回 id');
         batchId = data.batch.id;
         if (!waitMs) {
@@ -677,6 +711,7 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
             batch_id: data.batch.id,
             status: data.batch.status,
             counts: data.batch.counts,
+            ...(data.archivedSkipped !== undefined ? { archivedSkipped: data.archivedSkipped } : {}),
             hint: '用 batch(action="get", id=...) 查进度',
           });
         }
@@ -802,19 +837,28 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
       }
       if (action === 'save') {
         const subOpts = normalizeSubtitleOptions(args?.sub_lang, args?.sub_langs, args?.sub_formats);
+        const tLang = transcribeLanguage(args?.transcribe_lang);
+        const wantsTranscribe = args?.transcribe === true || !!tLang;
         const body = {
           id: args?.id,
           name: args?.name || args?.id,
           description: args?.description,
           formatId: args?.format_id,
           cover: args?.cover === true,
-          subs: wantsSubtitles({ subs: args?.subs === true, ...subOpts }, args?.format_id),
+          subs: wantsSubtitles({
+            subs: args?.subs === true,
+            subLang: subOpts.subLang,
+            subLangs: subOpts.subLangs,
+            subFormats: wantsTranscribe ? undefined : subOpts.subFormats,
+          }, args?.format_id),
           ...subOpts,
           chapters: args?.chapters === true,
           danmaku: args?.danmaku === true,
           lyricsOnly: args?.lyrics_only === true,
           lyricsTranslate: args?.lyrics_translate === true,
           metadata: args?.metadata === true,
+          transcribe: wantsTranscribe,
+          ...(tLang ? { transcribeLang: tLang } : {}),
           dirTemplate: args?.dir_template,
           fileTemplate: args?.file_template,
         };

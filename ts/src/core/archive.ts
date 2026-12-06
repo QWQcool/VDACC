@@ -470,3 +470,74 @@ export function listArchivedArtifacts(
     return rows.map(rowToRecord);
   });
 }
+
+export interface BatchArchiveCandidate {
+  key: string;
+  platform: string;
+  sourceId: string;
+  cid?: number | null;
+}
+
+/**
+ * 批量检查一组资源在指定输出目录下是否已有完好落盘的目标产物（供列表增量同步 `--only-new` 使用）。
+ *
+ * 一次只打开 SQLite 只读连接并逐条调用 `verifyArchivedFile` 核验磁盘文件仍在且未被篡改；
+ * B 站收藏夹/合集条目列表不含 `cid`，此时按 `(platform='bilibili', source_id)` 匹配任意已落盘分 P，
+ * 而多 P 列表带明确 `cid` 时按精确 `cid` 匹配，避免 P1 已下导致 P2 被跳过。
+ */
+export function findArchivedKeysForBatch(
+  items: BatchArchiveCandidate[],
+  outDir: string,
+  kinds: string[] = ['video', 'audio', 'media'],
+): Set<string> {
+  const archived = new Set<string>();
+  if (!items.length || !outDir) return archived;
+  const cleanKinds = kinds.filter(Boolean);
+  if (!cleanKinds.length) return archived;
+  const outKey = normalizePathKey(outDir);
+
+  return withDb(false, archived, (db) => {
+    const kindPlaceholders = cleanKinds.map(() => '?').join(', ');
+    const stmtWithCid = db.query(
+      `SELECT * FROM artifacts WHERE platform = ? AND source_id = ? AND cid = ? AND out_dir = ? AND kind IN (${kindPlaceholders}) ORDER BY recorded_at DESC`,
+    );
+    const stmtAnyBiliCid = db.query(
+      `SELECT * FROM artifacts WHERE platform = 'bilibili' AND source_id = ? AND cid > 0 AND out_dir = ? AND kind IN (${kindPlaceholders}) ORDER BY recorded_at DESC`,
+    );
+
+    for (const item of items) {
+      if (!item.platform || !item.sourceId) continue;
+      let rows: any[];
+      if (item.platform === 'bilibili' && !(Number(item.cid) > 0)) {
+        rows = stmtAnyBiliCid.all(item.sourceId, outKey, ...cleanKinds) as any[];
+      } else {
+        const cid = item.platform === 'bilibili' ? Number(item.cid) : 0;
+        rows = stmtWithCid.all(item.platform, item.sourceId, cid, outKey, ...cleanKinds) as any[];
+      }
+      for (const raw of rows) {
+        const record = rowToRecord(raw);
+        if (verifyArchivedFile(record, outDir)) {
+          archived.add(item.key);
+          break;
+        }
+      }
+    }
+    return archived;
+  });
+}
+
+/** 检查单个资源在指定输出目录下是否已有完好落盘的目标产物。 */
+export function hasArchivedItem(query: {
+  platform: string;
+  sourceId: string;
+  cid?: number | null;
+  kinds?: string[];
+  outDir: string;
+}): boolean {
+  const found = findArchivedKeysForBatch(
+    [{ key: 'single', platform: query.platform, sourceId: query.sourceId, cid: query.cid }],
+    query.outDir,
+    query.kinds,
+  );
+  return found.has('single');
+}

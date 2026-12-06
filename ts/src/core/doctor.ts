@@ -9,6 +9,7 @@ import { join } from 'node:path';
 
 import { SITES } from '../auth';
 import { configPath, loadConfig } from './config';
+import { checkTranscribeConfig } from './transcribe';
 import { componentPath, genericInstalled } from '../engines/generic';
 
 export type CheckLevel = 'ok' | 'warn' | 'fail';
@@ -163,6 +164,21 @@ function checkAuth(): Check[] {
   });
 }
 
+function checkTranscribe(): Check {
+  let cfg: ReturnType<typeof loadConfig>['transcribe'];
+  try {
+    cfg = loadConfig().transcribe;
+  } catch {
+    return {
+      id: 'transcribe', label: '外置转写钩子', level: 'warn',
+      detail: '配置文件损坏，无法读取 transcribe 设置',
+      action: '先修复 config.json 后重试',
+    };
+  }
+  const status = checkTranscribeConfig(cfg);
+  return { id: 'transcribe', label: '外置转写钩子', ...status };
+}
+
 export async function runDoctor(): Promise<DoctorReport> {
   const checks: Check[] = [
     {
@@ -171,6 +187,7 @@ export async function runDoctor(): Promise<DoctorReport> {
     },
     checkFfmpeg(),
     checkComponent(),
+    checkTranscribe(),
     checkConfig(),
     checkOutDir(),
     ...checkAuth(),

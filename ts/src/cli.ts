@@ -11,7 +11,7 @@ import {
   expandShortLink, getNetease, probeNetease,
 } from './engines/netease';
 import { getBilibiliApi, inspectBilibiliApi, probeBilibiliApi } from './engines/bilibili_api';
-import { requireBili, wantsSubtitles } from './core/bili_options';
+import { requireBili, requiresBiliOptions, wantsSubtitles } from './core/bili_options';
 import { albumTracks as qqAlbum, playlistTracks as qqPlaylist, getQQ, probeQQ } from './engines/qq';
 import { getKuwo, probeKuwo } from './engines/kuwo';
 import { searchMusic } from './engines/music_search';
@@ -22,6 +22,7 @@ import { loadConfig } from './core/config';
 import { applyPresetOptions, deletePreset, getPreset, listPresets, savePreset } from './core/presets';
 import { recordArtifacts } from './core/archive';
 import { buildArtifacts } from './core/artifacts';
+import { applyTranscribeHook } from './core/transcribe';
 import { searchLibrary } from './core/library';
 import { exitCodeFor, runDoctor } from './core/doctor';
 import { VdlError, fail } from './core/errors';
@@ -47,7 +48,8 @@ const formatId = flag('--format');
 /** 参数拼错时给出提示，避免把下载文件写到用户没预期的默认目录。 */
 const KNOWN_FLAGS = new Set([
   '--inspect-only', '--sub-lang', '--sub-format', '--chapters', '--force', '--metadata',
-  '--parts', '--preview', '--max',
+  '--transcribe', '--transcribe-lang',
+  '--parts', '--preview', '--max', '--only-new',
   '--images', '--detail-images',
   '--preset', '--dir-template', '--file-template', '--name', '--desc',
   '--author', '--kind', '--since', '--until', '--reindex',
@@ -198,6 +200,8 @@ async function main() {
           lyricsOnly: base.lyricsOnly,
           lyricsTranslate: base.lyricsTranslate,
           metadata: base.metadata,
+          transcribe: base.transcribe,
+          transcribeLang: base.transcribeLang,
           dirTemplate: base.dirTemplate,
           fileTemplate: base.fileTemplate,
         });
@@ -411,7 +415,7 @@ if (cmd === 'auth') {
 
   try {
     const opts = cliOptions(argv);
-    if (has('--inspect-only') || formatId === 'subtitle' || opts.subLang || opts.subLangs?.length || opts.subFormats?.length || opts.chapters) requireBili(url);
+    if (has('--inspect-only') || requiresBiliOptions(opts, formatId)) requireBili(url);
     if (has('--inspect-only') && cmd !== 'probe') throw new VdlError('bad_input', '--inspect-only 只用于 probe，单取字幕请用 get --format subtitle');
     if (cmd === 'probe') {
       const res = has('--inspect-only') ? await inspectBilibiliApi(url) : await probe(url);
@@ -430,7 +434,7 @@ if (cmd === 'auth') {
       const resolvedPreset = applyPresetOptions(reqFormat, dlOpts);
       const activeFormat = resolvedPreset.formatId;
       const activeOpts = resolvedPreset.options;
-      if (activeFormat === 'subtitle' || activeOpts.subLang || activeOpts.subLangs?.length || activeOpts.subFormats?.length || activeOpts.chapters) {
+      if (requiresBiliOptions(activeOpts, activeFormat)) {
         requireBili(targetUrl);
       }
       const resolvedTarget = await resolveTarget(targetUrl);
@@ -453,7 +457,7 @@ if (cmd === 'auth') {
         if (warnSidecarScope && (activeOpts.lyricsOnly || activeOpts.lyricsTranslate) && platform !== 'netease') {
           console.error(`--lyrics / --lyrics-translate 目前只支持网易云，${platform} 会忽略`);
         }
-        const out = platform === 'douyin'
+        const rawOut = platform === 'douyin'
           ? await getDouyin(target, activeFormat, outDir, { ...activeOpts, ...selection })
           : platform === 'douyin-shop'
             ? await getShop(target, activeFormat, outDir, { ...selection, dirTemplate: activeOpts.dirTemplate, metadata: activeOpts.metadata, force: activeOpts.force })
@@ -468,6 +472,7 @@ if (cmd === 'auth') {
                   : platform === 'kugou'
                     ? await getKugou(targetUrl, activeFormat, outDir, tplOpts)
                     : await getBilibiliApi(targetUrl, activeFormat, outDir, activeOpts);
+        const out = await applyTranscribeHook(rawOut, outDir, activeOpts);
         const payload = downloadJson(out, activeFormat, activeOpts);
         recordArtifacts(payload.artifacts, outDir, {
           subtitles: (out as any).subtitles,
@@ -480,15 +485,21 @@ if (cmd === 'auth') {
         if (warnSidecarScope && (activeOpts.subs || activeOpts.danmaku)) {
           console.error('--subs / --danmaku 只支持 B站，嗅探会忽略这些参数');
         }
-        const out = await getSniff(targetUrl, activeFormat, outDir, tplOpts);
+        const out = await applyTranscribeHook(await getSniff(targetUrl, activeFormat, outDir, tplOpts), outDir, activeOpts);
         const payload = downloadJson(out, activeFormat, activeOpts);
-        recordArtifacts(payload.artifacts, outDir, { item: (out as any).itemMeta });
+        recordArtifacts(payload.artifacts, outDir, {
+          subtitles: (out as any).subtitles,
+          item: (out as any).itemMeta,
+        });
         return { platform, out, payload, activeFormat, activeOpts };
       }
       if (platform === 'unsupported' && loadConfig().allowGeneric && genericInstalled()) {
-        const out = await getGeneric(targetUrl, activeFormat, outDir, tplOpts);
+        const out = await applyTranscribeHook(await getGeneric(targetUrl, activeFormat, outDir, tplOpts), outDir, activeOpts);
         const payload = downloadJson(out, activeFormat, activeOpts);
-        recordArtifacts(payload.artifacts, outDir, { item: (out as any).itemMeta });
+        recordArtifacts(payload.artifacts, outDir, {
+          subtitles: (out as any).subtitles,
+          item: (out as any).itemMeta,
+        });
         return { platform, out, payload, activeFormat, activeOpts };
       }
       throw new VdlError('engine_unavailable', `不支持的站点：${targetUrl}（可在设置里启用通用解析）`);
@@ -498,14 +509,26 @@ if (cmd === 'auth') {
       const partRange = has('--parts') ? flag('--parts') || '' : undefined;
       const offset = has('--offset') ? Number(flag('--offset')) : undefined;
       const max = has('--max') ? Number(flag('--max')) : undefined;
-      const sourceInput = positional.length > 1
-        ? { urls: positional, partRange, offset, limit: max }
-        : { url: positional[0], partRange, offset, limit: max };
+      const onlyNew = has('--only-new');
+      const sourceInput = {
+        ...(positional.length > 1 ? { urls: positional } : { url: positional[0] }),
+        partRange,
+        offset,
+        limit: max,
+        ...(onlyNew ? {
+          onlyNew: true,
+          outDir,
+          formatId: formatId || undefined,
+          lyricsOnly: opts.lyricsOnly,
+          preset: opts.preset,
+        } : {}),
+      };
       if (has('--preview')) {
         const preview = await resolveBatchSource(sourceInput, 'preview');
         if (has('--json')) console.log(JSON.stringify({ schema: 2, ok: true, ...preview }, null, 2));
         else {
-          console.log(`${preview.title}（${preview.kind} · 共 ${preview.total} 条，已选 ${preview.selectedTotal} 条，本页 ${preview.items.length} 条）`);
+          const skipInfo = preview.onlyNew ? `，已跳过归档 ${preview.archivedSkipped || 0} 条` : '';
+          console.log(`${preview.title}（${preview.kind} · 共 ${preview.total} 条，已选 ${preview.selectedTotal} 条，本页 ${preview.items.length} 条${skipInfo}）`);
           for (const w of preview.warnings) console.error(`  提示：${w}`);
           for (const item of preview.items) {
             console.log(`  ${item.index}. ${item.name}${item.state !== 'ok' ? ` [${item.state}]` : ''}`);
@@ -515,8 +538,20 @@ if (cmd === 'auth') {
         process.exit(0);
       }
       const preview = await resolveBatchSource(sourceInput, 'submit');
-      const batchOpts = normalizeBatchOptions({ ...opts, formatId: formatId || '' }, preview.items);
       const jsonMode = has('--json');
+      if (preview.onlyNew && preview.items.length === 0) {
+        const counts = computeBatchCounts([]);
+        if (jsonMode) {
+          console.log(JSON.stringify({
+            schema: 2, ok: true, upToDate: true, kind: preview.kind, title: preview.title,
+            archivedSkipped: preview.archivedSkipped || 0, counts, items: [], warnings: preview.warnings,
+          }, null, 2));
+        } else {
+          console.log(`${preview.title}：已是最新（已跳过 ${preview.archivedSkipped || 0} 条本地档案已落盘条目，无新增下载）`);
+        }
+        process.exit(0);
+      }
+      const batchOpts = normalizeBatchOptions({ ...opts, formatId: formatId || '' }, preview.items);
       const results: any[] = [];
       for (let i = 0; i < preview.items.length; i++) {
         const item = preview.items[i];
@@ -683,7 +718,7 @@ if (cmd === 'auth') {
           }
           if ('actualFormat' in out && out.actualFormat) console.log(`音质 ${out.actualFormat.label}（${out.actualFormat.ext}）`);
           if ('warnings' in out) for (const warning of out.warnings) console.error(`提示：${warning}`);
-          if (wantsSubtitles(activeOpts, activeFormat) && 'srtStatus' in out && (out as any).srtStatus !== 'unsupported') {
+          if ((wantsSubtitles(activeOpts, activeFormat) || activeOpts.transcribe) && 'srtStatus' in out && (out as any).srtStatus !== 'unsupported') {
             if ('subtitles' in out && Array.isArray((out as any).subtitles) && (out as any).subtitles.length > 1) {
               for (const sub of (out as any).subtitles) {
                 if (sub.status === 'saved') {

@@ -58,14 +58,15 @@ function recorder(source: ArtifactSource, requested: string | null, cid?: number
 function addSidecars(add: ReturnType<typeof recorder>['add'], out: Sidecars, opts: DownloadOptions) {
   if (out.subtitles?.length) {
     for (const entry of out.subtitles) {
-      const item = add('subtitle', entry.path, entry.reason);
+      const actual = entry.source === 'transcribe' ? 'transcribe' : undefined;
+      const item = add('subtitle', entry.path, entry.reason, actual);
       item.language = entry.lang ?? entry.requestedLang ?? null;
       item.subtitleFormat = entry.format;
       if (entry.cid != null && item.cid == null) item.cid = entry.cid;
       if (entry.skipped === true) item.skipped = true;
       if (item.status === 'missing') item.code = entry.status;
     }
-  } else if (wantsSubtitles(opts)) {
+  } else if (wantsSubtitles(opts) && !opts.transcribe) {
     add('subtitle', out.srt, out.srtReason).language = out.srtLang ?? opts.subLang ?? null;
   }
   if (opts.danmaku) {

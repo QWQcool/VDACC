@@ -4,13 +4,64 @@ import { homedir } from 'node:os';
 import { VdlError } from './errors';
 import { checkDirTemplate, checkFileTemplate } from './naming';
 import { writeJsonAtomic } from './storage';
-import type { Config } from './types';
-export type { Config } from './types';
+import type { Config, TranscribeConfig } from './types';
+export type { Config, TranscribeConfig } from './types';
 
 export const configPath = () => join(process.env.LOCALAPPDATA || join(homedir(), '.local', 'share'), 'vdl', 'config.json');
 
+function validateTranscribe(value: unknown, allowTranscribe: boolean): TranscribeConfig {
+  if (!allowTranscribe) {
+    throw new VdlError(
+      'bad_input',
+      '安全边界：外置转写命令仅允许在本机 config.json 中手动配置，不能通过 HTTP 接口修改',
+      '请直接编辑用户目录下的 config.json（transcribe 字段）',
+    );
+  }
+  const bad = () => {
+    throw new VdlError('bad_input', '外置转写配置字段或取值无效', '检查 transcribe.enabled / command / args / extractAudio / language / timeoutSec');
+  };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return bad();
+  const raw = value as Record<string, unknown>;
+  const clean: TranscribeConfig = {};
+  if (raw.enabled !== undefined) {
+    if (typeof raw.enabled !== 'boolean') return bad();
+    clean.enabled = raw.enabled;
+  }
+  if (raw.command !== undefined) {
+    if (typeof raw.command !== 'string' || raw.command.length > 1024 || /[\0\r\n]/.test(raw.command)) return bad();
+    const trimmed = raw.command.trim();
+    if (trimmed) clean.command = trimmed;
+  }
+  if (raw.args !== undefined) {
+    if (!Array.isArray(raw.args) || raw.args.length > 32) return bad();
+    const cleanedArgs: string[] = [];
+    for (const item of raw.args) {
+      if (typeof item !== 'string' || item.length > 1024 || /[\0\r\n]/.test(item)) return bad();
+      cleanedArgs.push(item);
+    }
+    clean.args = cleanedArgs;
+  }
+  if (raw.extractAudio !== undefined) {
+    if (typeof raw.extractAudio !== 'boolean') return bad();
+    clean.extractAudio = raw.extractAudio;
+  }
+  if (raw.language !== undefined) {
+    if (typeof raw.language !== 'string') return bad();
+    const lang = raw.language.trim();
+    if (lang) {
+      if (!/^[a-z0-9][a-z0-9_-]{0,31}$/i.test(lang)) return bad();
+      clean.language = lang;
+    }
+  }
+  if (raw.timeoutSec !== undefined) {
+    if (!Number.isInteger(raw.timeoutSec) || (raw.timeoutSec as number) < 10 || (raw.timeoutSec as number) > 3600) return bad();
+    clean.timeoutSec = raw.timeoutSec as number;
+  }
+  return clean;
+}
+
 /** API 和磁盘都做类型检查，防止假值、非法限速或未实现的并发悄悄生效。 */
-function validate(value: unknown, fromDisk = false): Config {
+function validate(value: unknown, allowTranscribe = false): Config {
   const bad = () => { throw new VdlError('bad_input', '设置字段或取值无效', '检查目录、主题、限速和通用组件开关；当前并发固定为 1'); };
   if (!value || typeof value !== 'object' || Array.isArray(value)) return bad();
   const v = value as Config;
@@ -38,6 +89,7 @@ function validate(value: unknown, fromDisk = false): Config {
   }
   // 1–4 个 worker；具体取值由服务端 workerLimit() 再夹一次
   if (v.concurrency !== undefined) clean.concurrency = v.concurrency;
+  if (v.transcribe !== undefined) clean.transcribe = validateTranscribe(v.transcribe, allowTranscribe);
   return clean;
 }
 
@@ -50,8 +102,12 @@ export function loadConfig(file = configPath()): Config {
   }
 }
 
-export function saveConfig(patch: Config, file = configPath()): Config {
-  const next = { ...loadConfig(file), ...validate(patch) };
+export function saveConfig(
+  patch: Config,
+  file = configPath(),
+  opts: { allowTranscribe?: boolean } = {},
+): Config {
+  const next = { ...loadConfig(file), ...validate(patch, opts.allowTranscribe === true) };
   writeJsonAtomic(file, next);
   return next;
 }
