@@ -1,17 +1,20 @@
 package com.vdacc.app.bridge
 
-import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.media.MediaScannerConnection
+import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.io.RandomAccessFile
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /**
  * 文件能力：**先写私有 staging 的 `.part`，完成后 publish 到 Download/VDACC**。
@@ -164,57 +167,57 @@ class Fs(private val ctx: Context, private val paths: Paths) {
         return result.put("bytes", bytes)
     }
 
+    private fun copyComplete(source: File, output: OutputStream) {
+        val expected = source.length()
+        val written = output.use { out -> source.inputStream().use { it.copyTo(out, 64 * 1024) } }
+        if (written != expected) throw BridgeException("EIO", "复制不完整：应写入 $expected 字节，实际 $written")
+    }
+
+    private fun publishedDocument(uri: Uri, source: File, name: String, dir: String, kind: String): JSONObject {
+        // 云端提供方可能暂时无法报告大小或名字。缺少名字时保留实际 URI，避免猜测重名后缀。
+        val row = try {
+            ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+                ?.use { cursor ->
+                    if (!cursor.moveToFirst()) return@use null
+                    val size = if (cursor.isNull(1)) null else cursor.getLong(1)
+                    cursor.getString(0) to size
+                }
+        } catch (_: Exception) {
+            null
+        }
+        val actual = row?.first?.takeIf { it.isNotBlank() }
+        val size = row?.second
+        if (size != null && size >= 0 && size != source.length()) {
+            throw BridgeException("EIO", "发布后长度不符：暂存 ${source.length()} 字节，成品 $size")
+        }
+        return JSONObject()
+            .put("path", actual?.let { "$dir/$it" } ?: uri.toString())
+            .put("name", actual ?: name)
+            .put("outKind", kind)
+            .put("size", source.length())
+    }
+
     /**
      * 写到用户通过 SAF 选的目录。
      *
-     * 三步都是 SAF 的硬要求：同名先删（`createDocument` 遇到同名会给 `xxx (1).mp4`，
-     * 用户重下同一首会攒一堆）、按 MIME 建文档、写入后再查一次真实大小。
+     * SAF 没有跨提供方的原子替换操作。同名时让提供方分配新名字，
+     * 成功后读取实际名称；失败只清理本次创建的文档。
      */
-    private fun publishViaSaf(tree: android.net.Uri, name: String, source: File): JSONObject {
+    private fun publishViaSaf(tree: Uri, name: String, source: File): JSONObject {
         val resolver = ctx.contentResolver
         val treeDocId = DocumentsContract.getTreeDocumentId(tree)
         val treeDoc = DocumentsContract.buildDocumentUriUsingTree(tree, treeDocId)
-        val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, treeDocId)
-
-        resolver.query(
-            children,
-            arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME),
-            null, null, null,
-        )?.use { cursor ->
-            while (cursor.moveToNext()) {
-                if (cursor.getString(1) == name) {
-                    DocumentsContract.deleteDocument(
-                        resolver,
-                        DocumentsContract.buildDocumentUriUsingTree(tree, cursor.getString(0)),
-                    )
-                }
-            }
-        }
 
         val created = DocumentsContract.createDocument(resolver, treeDoc, mimeOf(name), name)
             ?: throw BridgeException("EIO", "SAF 拒绝创建文档（目录可能只读）")
         try {
-            resolver.openOutputStream(created)?.use { out ->
-                source.inputStream().use { input -> input.copyTo(out, 64 * 1024) }
-            } ?: throw BridgeException("EIO", "SAF 没有给出可写流")
+            copyComplete(source, resolver.openOutputStream(created) ?: throw BridgeException("EIO", "SAF 没有给出可写流"))
+            return publishedDocument(created, source, name, OutDir.label(ctx, tree), "saf")
         } catch (error: Exception) {
             try { DocumentsContract.deleteDocument(resolver, created) } catch (_: Exception) { }
             throw if (error is BridgeException) error
             else BridgeException("EIO", "写入自选目录失败：${error.message}", error)
         }
-
-        val size = try {
-            resolver.query(
-                created, arrayOf(DocumentsContract.Document.COLUMN_SIZE), null, null, null,
-            )?.use { cursor -> if (cursor.moveToFirst()) cursor.getLong(0) else source.length() } ?: source.length()
-        } catch (_: Exception) {
-            source.length()
-        }
-        return JSONObject()
-            .put("path", "${OutDir.label(ctx, tree)}/$name")
-            .put("name", name)
-            .put("outKind", "saf")
-            .put("size", size)
     }
 
     private fun publishViaMediaStore(name: String, source: File): JSONObject {
@@ -222,19 +225,7 @@ class Fs(private val ctx: Context, private val paths: Paths) {
         val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
         val relative = "Download/VDACC/"
 
-        // 同名先删，保证重复跑探针时文件名稳定（MediaStore 默认会给重名加 (1)）
-        resolver.query(
-            collection,
-            arrayOf(MediaStore.MediaColumns._ID),
-            "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DISPLAY_NAME}=?",
-            arrayOf(relative, name),
-            null,
-        )?.use { cursor ->
-            while (cursor.moveToNext()) {
-                resolver.delete(ContentUris.withAppendedId(collection, cursor.getLong(0)), null, null)
-            }
-        }
-
+        // 让 MediaStore 处理重名，旧条目在新文件复制、关闭和发布期间保持可用。
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, mimeOf(name))
@@ -245,35 +236,18 @@ class Fs(private val ctx: Context, private val paths: Paths) {
             ?: throw BridgeException("EIO", "MediaStore 拒绝创建条目（可能是同名冲突或存储不可用）")
 
         try {
-            resolver.openOutputStream(uri)?.use { out ->
-                source.inputStream().use { input -> input.copyTo(out, 64 * 1024) }
-            } ?: throw BridgeException("EIO", "MediaStore 没有给出可写流")
+            copyComplete(source, resolver.openOutputStream(uri) ?: throw BridgeException("EIO", "MediaStore 没有给出可写流"))
             // IS_PENDING=0 之后文件才对其它 App 可见（「文件」App 里能看到）
             val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-            resolver.update(uri, done, null, null)
+            if (resolver.update(uri, done, null, null) != 1) {
+                throw BridgeException("EIO", "MediaStore 未发布新条目")
+            }
+            return publishedDocument(uri, source, name, "Download/VDACC", "mediastore")
         } catch (error: Exception) {
             resolver.delete(uri, null, null) // 失败不留半截条目
             throw if (error is BridgeException) error
             else BridgeException("EIO", "写入 Download/VDACC 失败：${error.message}", error)
         }
-
-        var actual = name
-        var size = source.length()
-        resolver.query(
-            uri,
-            arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.SIZE),
-            null, null, null,
-        )?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                actual = cursor.getString(0) ?: name
-                size = cursor.getLong(1)
-            }
-        }
-        return JSONObject()
-            .put("path", "Download/VDACC/$actual")
-            .put("name", actual)
-            .put("outKind", "mediastore")
-            .put("size", size)
     }
 
     @Suppress("DEPRECATION")
@@ -286,13 +260,14 @@ class Fs(private val ctx: Context, private val paths: Paths) {
             )
         }
         val target = File(dir, name)
-        if (target.exists() && !target.delete()) {
-            throw BridgeException("EACCES", "无法覆盖已存在的 ${target.absolutePath}")
-        }
+        val temp = File.createTempFile(".vdacc-", ".part", dir)
         try {
-            source.inputStream().use { input -> target.outputStream().use { out -> input.copyTo(out, 64 * 1024) } }
+            copyComplete(source, temp.outputStream())
+            Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         } catch (error: Exception) {
             throw BridgeException("EIO", "写入 ${target.absolutePath} 失败：${error.message}", error)
+        } finally {
+            temp.delete()
         }
         // 让「文件」/相册立刻看到它，否则要等下一次全盘扫描
         MediaScannerConnection.scanFile(ctx, arrayOf(target.absolutePath), null, null)

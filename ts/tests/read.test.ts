@@ -231,6 +231,15 @@ test('POST /api/artifacts/read 支持 job_id（含热历史挤出后）、batch_
     });
     expect(byBatch.data.cues[0]).toMatchObject({ from_ms: 2000, content: 'En-222' });
 
+    const sparse = await req('/api/batches', {
+      url: `https://www.bilibili.com/video/${BV}/`, partRange: '2', formatId: 'subtitle',
+      subLangs: ['zh-CN', 'en-US'], subFormats: ['srt', 'json'],
+    });
+    expect(sparse.data.batch.items.map((item: any) => item.index)).toEqual([2]);
+    const ref = { batch_id: sparse.data.batch.id, language: 'en-US', subtitle_format: 'srt' };
+    expect((await req('/api/artifacts/read', { ...ref, item_index: 1 })).status).toBe(404);
+    expect((await req('/api/artifacts/read', { ...ref, item_index: 2 })).data.artifact.cid).toBe(222);
+
     // 3. source_id + cid 从持久档案读取
     const bySource = await req('/api/artifacts/read', {
       source_id: BV, cid: 111, language: 'zh-CN', subtitle_format: 'json',

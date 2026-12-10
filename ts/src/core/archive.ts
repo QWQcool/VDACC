@@ -7,8 +7,9 @@
 import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
-import { basename, dirname, resolve } from 'node:path';
+import { basename, dirname, extname, resolve } from 'node:path';
 import { jobStorePath } from './backend';
+import { releaseDest, reserveDest } from './dest';
 import { docKeyOf, extractArtifactIndexText, tokenizeForFts } from './library_text';
 import { jailedPath } from './security';
 import type { ArchiveItemMeta, BiliSubtitleFile, DownloadArtifact } from './types';
@@ -91,6 +92,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
   PRIMARY KEY (platform, source_id, cid, kind, language, ext, actual_format, out_dir)
 );
 CREATE INDEX IF NOT EXISTS idx_archive_lookup ON artifacts (platform, source_id, cid, out_dir);
+CREATE INDEX IF NOT EXISTS idx_archive_path ON artifacts (path_norm, recorded_at DESC);
 CREATE INDEX IF NOT EXISTS idx_archive_path ON artifacts (path_norm);
 CREATE TABLE IF NOT EXISTS asset_meta (
   platform     TEXT NOT NULL,
@@ -394,6 +396,10 @@ export function recordArtifacts(
 
 /** 按稳定资源标识查找并核验磁盘上仍完好的历史产物。 */
 export function findArchivedArtifact(query: ArchiveQuery): ArchiveRecord | null {
+  return findArchiveTarget(query, false);
+}
+
+function findArchiveTarget(query: ArchiveQuery, allowRepair: boolean): ArchiveRecord | null {
   if (!query.sourceId || !query.outDir) return null;
   if (query.platform === 'bilibili' && !(Number(query.cid) > 0)) return null;
   const outKey = normalizePathKey(query.outDir);
@@ -428,29 +434,64 @@ export function findArchivedArtifact(query: ArchiveQuery): ArchiveRecord | null 
       clauses.push('chapters_embedded = 1');
     }
     const rows = db.query(`SELECT * FROM artifacts WHERE ${clauses.join(' AND ')} ORDER BY recorded_at DESC`).all(params);
+    let repairTarget: ArchiveRecord | null = null;
     for (const raw of rows) {
       const record = rowToRecord(raw);
       if (verifyArchivedFile(record, query.outDir)) return record;
+      // 旧模板下的主文件损坏时仍在原位修复，避免新路径下载成功而旧路径继续损坏。
+      if (allowRepair && !repairTarget && jailedPath(query.outDir, record.path)) repairTarget = record;
     }
-    return null;
+    return repairTarget;
   });
 }
 
 /** 按磁盘路径反查档案登记归属，避免分 P 换序后误覆盖或误复用其他 CID 的文件。 */
-export function findArchiveOwnerByPath(
-  filePath: string,
-): { platform: string; sourceId: string; cid: number; kind: string } | null {
+export function findArchiveOwnerByPath(filePath: string): ArchiveRecord | null {
   const norm = normalizePathKey(filePath);
   return withDb(false, null, (db) => {
-    const row = db.query('SELECT platform, source_id, cid, kind FROM artifacts WHERE path_norm = ? ORDER BY recorded_at DESC LIMIT 1').get(norm) as any;
-    if (!row) return null;
-    return {
-      platform: String(row.platform),
-      sourceId: String(row.source_id),
-      cid: Number(row.cid || 0),
-      kind: String(row.kind),
-    };
+    const row = db.query('SELECT * FROM artifacts WHERE path_norm = ? ORDER BY recorded_at DESC LIMIT 1').get(norm);
+    return row ? rowToRecord(row) : null;
   });
+}
+
+/** 热历史与批次缺件检查也要遵守同一份主媒体档案，防止同大小的损坏绕过引擎核验。 */
+export function matchesMediaArchive(file: DownloadArtifact, outDir: string): boolean {
+  if (!file.path || !['audio', 'video', 'media'].includes(file.kind)) return true;
+  const owner = findArchiveOwnerByPath(file.path);
+  if (!owner) return true;
+  return owner.platform === file.platform && owner.sourceId === file.sourceId
+    && owner.cid === (file.cid || 0) && owner.kind === file.kind
+    && owner.actualFormat === (file.actualFormat || '') && verifyArchivedFile(owner, outDir);
+}
+
+/** 已登记的主媒体只凭档案核验复用；旧版未登记的非空文件保留原有兼容行为。 */
+export function reserveMediaDestination(query: ArchiveQuery, defaultPath: string, force = false, allowUnarchived = true) {
+  const archived = force ? null : findArchiveTarget(query, true);
+  const target = archived?.path || defaultPath;
+  const dir = dirname(target);
+  const ext = extname(target);
+  const stem = basename(target, ext);
+  for (let n = 1; ; n++) {
+    const dest = reserveDest(dir, n === 1 ? basename(target) : `${stem} (${n})${ext}`);
+    try {
+      if (!existsSync(dest)) return { dest, reuse: false };
+      const owner = findArchiveOwnerByPath(dest);
+      const foreign = owner && (owner.platform !== query.platform || owner.sourceId !== query.sourceId
+        || owner.cid !== (query.cid || 0) || owner.kind !== query.kind || owner.actualFormat !== query.actualFormat);
+      if (foreign || (!owner && !allowUnarchived)) {
+        // 文件名模板可能让不同资源或档位同名，继续找空闲目标，避免覆盖别的素材。
+        releaseDest(dest);
+        continue;
+      }
+      const stat = lstatSync(dest);
+      const intact = !force && (owner ? verifyArchivedFile(owner, query.outDir)
+        : stat.isFile() && stat.size > 0 && !!jailedPath(query.outDir, dest));
+      return { dest, reuse: intact };
+    } catch (err) {
+      releaseDest(dest);
+      throw err;
+    }
+  }
 }
 
 /** 列出归档产物，供诊断和后续批次核对。 */

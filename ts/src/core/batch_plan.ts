@@ -6,6 +6,7 @@
  */
 import { COLLECTION_PAGE_SIZE, fetchCollection, parseCollectionTarget } from '../engines/bilibili_collection';
 import { loadBiliParts } from '../engines/bilibili_api';
+import { parseTarget } from '../engines/bilibili_target';
 import { albumTracks as kugouAlbum, playlistTracks as kugouPlaylist } from '../engines/kugou';
 import { albumTracks as neteaseAlbum, expandShortLink, playlistTracks as neteasePlaylist } from '../engines/netease';
 import { albumTracks as qqAlbum, playlistTracks as qqPlaylist } from '../engines/qq';
@@ -97,11 +98,12 @@ function expectedArchiveKinds(input: Pick<BatchSourceInput, 'formatId' | 'lyrics
   return ['video', 'audio', 'media'];
 }
 
-function filterArchivedItems(
+async function filterArchivedItems(
   items: BatchPreviewItem[],
   outDir: string,
   kinds: string[],
-): { items: BatchPreviewItem[]; archivedSkipped: number } {
+  batchKind: BatchKind,
+) {
   const candidates: BatchArchiveCandidate[] = [];
   items.forEach((item, pos) => {
     if (item.state !== 'ok') return;
@@ -117,6 +119,32 @@ function filterArchivedItems(
   if (!candidates.length) return { items, archivedSkipped: 0 };
   const archivedKeys = findArchivedKeysForBatch(candidates, outDir, kinds);
   if (!archivedKeys.size) return { items, archivedSkipped: 0 };
+  // 列表中的单稿可复用任一已存分 P；普通视频链接对应指定 P，省略参数时对应 P1。
+  // 仅在档案已命中同稿时确认实时 CID，同一 BV 的多个链接共用一次分集查询。
+  const pagesByBv = new Map<string, Map<number, number>>();
+  const exact: BatchArchiveCandidate[] = [];
+  for (const candidate of candidates) {
+    const item = items[Number(candidate.key)];
+    if (batchKind === 'collection' || !archivedKeys.has(candidate.key) || candidate.platform !== 'bilibili' || candidate.cid) continue;
+    archivedKeys.delete(candidate.key);
+    try {
+      const target = parseTarget(item.url);
+      if (target.kind !== 'video' || target.bvid !== candidate.sourceId) continue;
+      let pages = pagesByBv.get(target.bvid);
+      if (!pages) {
+        pages = new Map();
+        pagesByBv.set(target.bvid, pages);
+        const { probe } = await loadBiliParts(target.bvid);
+        for (const part of probe.media?.parts || []) {
+          if (part.cid) pages.set(part.index, part.cid);
+        }
+      }
+      if (item.partIndex && item.partIndex !== target.page) continue;
+      const cid = pages.get(target.page);
+      if (cid) exact.push({ ...candidate, cid });
+    } catch { /* 无法确认当前 CID 时保留候选，交给正常下载流程处理。 */ }
+  }
+  for (const key of findArchivedKeysForBatch(exact, outDir, kinds)) archivedKeys.add(key);
   const remaining = items.filter((_, pos) => !archivedKeys.has(String(pos)));
   return { items: remaining, archivedSkipped: items.length - remaining.length };
 }
@@ -271,7 +299,7 @@ function validateSliceArgs(input: BatchSourceInput, mode: 'preview' | 'submit') 
   return { offset, limit };
 }
 
-function finalizeBatchPreview(
+async function finalizeBatchPreview(
   allItems: BatchPreviewItem[],
   opts: {
     kind: BatchKind;
@@ -288,14 +316,14 @@ function finalizeBatchPreview(
     outDir?: string;
     archiveKinds?: string[];
   },
-): BatchPreview {
+): Promise<BatchPreview> {
   const picks = normalizeSelectedParts(allItems.length, opts.partRange, opts.parts);
   let selected = picks ? picks.map((idx) => allItems[idx - 1]) : allItems;
   const warnings = [...opts.warnings];
   let archivedSkipped = 0;
 
   if (opts.onlyNew && opts.outDir) {
-    const filtered = filterArchivedItems(selected, opts.outDir, opts.archiveKinds || ['video', 'audio', 'media']);
+    const filtered = await filterArchivedItems(selected, opts.outDir, opts.archiveKinds || ['video', 'audio', 'media'], opts.kind);
     selected = filtered.items;
     archivedSkipped = filtered.archivedSkipped;
     if (archivedSkipped > 0) {
@@ -554,7 +582,7 @@ export async function resolveBatchSource(
       }));
       collected.push(...pageItems);
       if (onlyNew && outDir && !wantedMax) {
-        const filtered = filterArchivedItems(pageItems, outDir, archiveKinds || ['video', 'audio', 'media']);
+        const filtered = await filterArchivedItems(pageItems, outDir, archiveKinds || ['video', 'audio', 'media'], 'collection');
         unarchivedSoFar += filtered.items.length;
         if (!pg.hasMore || unarchivedSoFar >= neededCount) break;
       } else if (!pg.hasMore || collected.length >= neededCount) {

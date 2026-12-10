@@ -429,12 +429,11 @@ export function searchLibrary(opts: LibrarySearchOptions = {}): LibrarySearchRes
       matchedKind: string;
       matchedLanguage: string;
       matchedExt: string;
-      matchedText: string;
+      docId?: number;
       recordedAt: number;
     };
 
     const orderedGroups: CandidateGroup[] = [];
-    const seenGroups = new Set<string>();
 
     if (match) {
       const clauses = ['library_fts MATCH $match'];
@@ -449,13 +448,13 @@ export function searchLibrary(opts: LibrarySearchOptions = {}): LibrarySearchRes
       }
 
       const rows = db.query(`
-        SELECT d.*, bm25(library_fts, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 4.0, 3.0, 2.5, 1.0) AS rank
+        SELECT d.rowid AS doc_id, d.platform, d.source_id, d.cid, d.out_dir, d.kind, d.language, d.ext, d.recorded_at,
+               bm25(library_fts, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 4.0, 3.0, 2.5, 1.0) AS rank
         FROM library_fts
         JOIN text_docs d ON d.doc_key = library_fts.doc_key
         WHERE ${clauses.join(' AND ')}
-        ORDER BY rank ASC, d.recorded_at DESC
-        LIMIT 500
-      `).all(params) as any[];
+        ORDER BY rank ASC, d.recorded_at DESC, d.doc_key
+      `).iterate(params) as Iterable<any>;
 
       const kindRank = (k: string) => {
         const idx = READ_PRIORITY.indexOf(k);
@@ -472,13 +471,12 @@ export function searchLibrary(opts: LibrarySearchOptions = {}): LibrarySearchRes
           matchedKind: String(r.kind),
           matchedLanguage: String(r.language || ''),
           matchedExt: String(r.ext || ''),
-          matchedText: String(r.body || r.title || ''),
+          docId: Number(r.doc_id),
           recordedAt: Number(r.recorded_at || 0),
         };
         const prev = byGroup.get(gKey);
         const score = kindRank(entry.matchedKind);
         if (!prev) {
-          seenGroups.add(gKey);
           byGroup.set(gKey, { idx: orderedGroups.length, kindScore: score });
           orderedGroups.push(entry);
         } else if (score < prev.kindScore) {
@@ -492,7 +490,7 @@ export function searchLibrary(opts: LibrarySearchOptions = {}): LibrarySearchRes
       const params: Record<string, string | number> = {};
       if (platformFilter) { clauses.push('platform = $platform'); params.$platform = platformFilter; }
       if (outKey) { clauses.push('out_dir = $out_dir'); params.$out_dir = outKey; }
-      if (kindFilter) { clauses.push('kind = $kind'); params.$kind = kindFilter; }
+      if (kindFilter && kindFilter !== 'asset') { clauses.push('kind = $kind'); params.$kind = kindFilter; }
       if (sinceMs !== null) { clauses.push('recorded_at >= $since'); params.$since = sinceMs; }
       if (untilMs !== null) { clauses.push('recorded_at <= $until'); params.$until = untilMs; }
       const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -501,14 +499,10 @@ export function searchLibrary(opts: LibrarySearchOptions = {}): LibrarySearchRes
         FROM artifacts
         ${where}
         GROUP BY platform, source_id, cid, out_dir
-        ORDER BY recorded_at DESC
-        LIMIT 500
-      `).all(params) as any[];
+        ORDER BY recorded_at DESC, platform, source_id, cid, out_dir
+      `).iterate(params) as Iterable<any>;
 
       for (const r of rows) {
-        const gKey = assetGroupKey(r.platform, r.source_id, Number(r.cid || 0), r.out_dir);
-        if (seenGroups.has(gKey)) continue;
-        seenGroups.add(gKey);
         orderedGroups.push({
           platform: String(r.platform),
           sourceId: String(r.source_id),
@@ -517,7 +511,6 @@ export function searchLibrary(opts: LibrarySearchOptions = {}): LibrarySearchRes
           matchedKind: kindFilter || String(r.kind || 'asset'),
           matchedLanguage: '',
           matchedExt: '',
-          matchedText: '',
           recordedAt: Number(r.recorded_at || 0),
         });
       }
@@ -530,8 +523,13 @@ export function searchLibrary(opts: LibrarySearchOptions = {}): LibrarySearchRes
       'SELECT * FROM asset_meta WHERE platform = ? AND source_id = ? AND cid = ? AND out_dir = ?',
     );
 
-    const matchedItems: LibraryItem[] = [];
+    const docStmt = db.query('SELECT body, title FROM text_docs WHERE rowid = ?');
+    const page: LibraryItem[] = [];
+    let total = 0;
     for (const grp of orderedGroups) {
+      const meta = metaStmt.get(grp.platform, grp.sourceId, grp.cid, grp.outDirNorm) as any;
+      const author = String(meta?.author || '').trim() || null;
+      if (authorFilter && !(author || '').toLowerCase().includes(authorFilter)) continue;
       const artRows = (artStmt.all(grp.platform, grp.sourceId, grp.cid, grp.outDirNorm) as any[])
         .map(rowToArchiveRecord);
       const validArts: LibraryArtifactHit[] = [];
@@ -555,15 +553,16 @@ export function searchLibrary(opts: LibrarySearchOptions = {}): LibrarySearchRes
       if (!validArts.length) continue;
       if (kindFilter && kindFilter !== 'asset' && !validArts.some((a) => a.kind === kindFilter)) continue;
 
-      const meta = metaStmt.get(grp.platform, grp.sourceId, grp.cid, grp.outDirNorm) as any;
+      // 核验通过才计入总数；当前页以外的命中无需装载正文或构建摘要。
+      total++;
+      if (total <= offset || page.length >= limit) continue;
       const title = String(meta?.title || '').trim() || basename(validArts[0].path).replace(/\.[^.]+$/, '');
-      const author = String(meta?.author || '').trim() || null;
-      if (authorFilter && !(author || '').toLowerCase().includes(authorFilter)) continue;
 
       const tags = String(meta?.tags || '').trim()
         ? String(meta.tags).trim().split(/\s+/).filter(Boolean)
         : [];
-      const snippetSource = grp.matchedText || String(meta?.desc || '').trim() || title;
+      const doc = grp.docId ? docStmt.get(grp.docId) as { body: string; title: string } | null : null;
+      const snippetSource = doc?.body || doc?.title || String(meta?.desc || '').trim() || title;
       const snippet = buildSnippet(snippetSource, terms);
       const readRef = buildReadRef(
         grp.platform,
@@ -573,7 +572,7 @@ export function searchLibrary(opts: LibrarySearchOptions = {}): LibrarySearchRes
         match ? { kind: grp.matchedKind, language: grp.matchedLanguage, ext: grp.matchedExt } : null,
       );
 
-      matchedItems.push({
+      page.push({
         platform: grp.platform,
         sourceId: grp.sourceId,
         cid: grp.platform === 'bilibili' && grp.cid > 0 ? grp.cid : null,
@@ -590,8 +589,6 @@ export function searchLibrary(opts: LibrarySearchOptions = {}): LibrarySearchRes
       });
     }
 
-    const total = matchedItems.length;
-    const page = matchedItems.slice(offset, offset + limit);
     const next = offset + page.length;
     const hasMore = next < total;
 

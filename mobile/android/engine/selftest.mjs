@@ -10,6 +10,7 @@
  */
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import assert from 'node:assert/strict';
 
 const here = import.meta.dir;
 const bundlePath = path.resolve(here, '../app/src/main/assets/engine/engine.bundle.js');
@@ -573,6 +574,40 @@ for (const [name, actual, expected] of syncChecks) {
   console.log(`  ${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : `  期望=${JSON.stringify(expected)} 实际=${JSON.stringify(actual)}`}`);
   if (!ok) report.ok = false;
 }
+
+// 从 APK 使用的 local-api 入口提交，覆盖健康能力与重试队列的连接处。
+const mobileApiCode = await Bun.file(path.resolve(here, '../app/src/main/assets/ui/app/local-api.js')).text();
+const saved = new Map();
+const downloaded = [];
+let finishFirst;
+const firstDownload = new Promise(resolve => { finishFirst = resolve; });
+const host = { VDACC_ENGINE: { ...engine, paths: async () => ({}), notifyDone: async () => true,
+  async downloadAny(url, format, hooks, options) {
+    downloaded.push({ url, options });
+    if (url === 'A') await firstDownload;
+    return { path: url, bytes: 1 };
+  },
+} };
+const storage = { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value) };
+new Function('window', 'globalThis', 'localStorage', mobileApiCode)(host, host, storage);
+const api = async (route, method = 'GET', body = {}) =>
+  (await host.VDACC_API.request('', route, { method, body })).data;
+const create = async (url, options = {}) => (await api('/api/jobs', 'POST', { url, ...options })).job.id;
+const health = await api('/api/health');
+assert.deepEqual(health.capabilities.musicSearch, ['netease', 'qq', 'kuwo', 'kugou']);
+const found = await api('/api/search', 'POST', { query: '晴天', platform: health.capabilities.musicSearch[0] });
+assert.equal(found.groups[0].tracks[0].title, '晴天');
+const firstId = await create('A');
+const cancelledId = await create('B', { subs: true, subLangs: ['zh-CN'] });
+await api('/api/jobs/' + cancelledId + '/cancel', 'POST');
+const retriedId = (await api('/api/jobs/' + cancelledId + '/retry', 'POST')).job.id;
+finishFirst();
+await new Promise(resolve => setTimeout(resolve, 0));
+const states = new Map((await api('/api/jobs')).jobs.map(job => [job.id, job.status]));
+assert.deepEqual([states.get(firstId), states.get(cancelledId), states.get(retriedId)], ['done', 'cancelled', 'done']);
+assert.deepEqual(downloaded.map(job => job.url), ['A', 'B']);
+assert.deepEqual(downloaded[1].options.subLangs, ['zh-CN']);
+console.log('[selftest] PASS  本地界面音乐搜索与排队取消后重试');
 
 /* ─────────────────────────── 3. 汇总 ─────────────────────────── */
 

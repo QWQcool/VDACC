@@ -256,7 +256,7 @@ function createJob(opts: JobRequest): Job {
 }
 
 /** 整批先检查冲突（包括批次内部），统一持久化后再启动，避免失败时已有部分任务在下载。 */
-function submitJobs(requests: JobRequest[], force = false): { created: Job[]; reused: Job[] } {
+function enqueueJobs(requests: JobRequest[], force = false): { created: Job[]; reused: Job[] } {
   const created: Job[] = [];
   const reused: Job[] = [];
   const candidates = [...jobs.values()];
@@ -303,6 +303,12 @@ function submitJobs(requests: JobRequest[], force = false): { created: Job[]; re
   return { created, reused };
 }
 
+function submitJobs(requests: JobRequest[], force = false) {
+  const result = enqueueJobs(requests, force);
+  for (const job of result.reused) batchManager.retainForDirectRequest(job.id);
+  return result;
+}
+
 function cancelJobById(id: string): Job {
   const job = jobs.get(id);
   if (!job) throw new VdlError('not_found', '任务不存在');
@@ -326,7 +332,7 @@ function cancelJobById(id: string): Job {
 
 const batchManager = createBatchManager({
   enqueueItem(item, options) {
-    const res = submitJobs([{
+    const res = enqueueJobs([{
       url: item.url,
       formatId: options.formatId,
       name: item.name,
@@ -1345,7 +1351,9 @@ export function startServer(opts: ServeOptions = {}) {
         }
         const batch = batchManager.get(batchId);
         if (!batch) throw new VdlError('not_found', '批次不存在');
-        const item = batch.items.find((it) => it.index === itemIndex) || batch.items[itemIndex - 1];
+        // 只有旧记录未保存序号时才按位置查找。筛选后的批次仍使用原始条目序号。
+        const legacy = batch.items[itemIndex - 1];
+        const item = batch.items.find((it) => it.index === itemIndex) ?? (legacy?.index == null ? legacy : undefined);
         if (!item) throw new VdlError('not_found', `批次 ${batchId} 中不存在第 ${itemIndex} 项`);
         candidates = item.artifacts || [];
       } else {

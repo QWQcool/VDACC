@@ -2,7 +2,8 @@ import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { findArchivedArtifact, listArchivedArtifacts, recordArtifacts } from '../src/core/archive';
+import { findArchivedArtifact, listArchivedArtifacts, recordArtifacts, reserveMediaDestination } from '../src/core/archive';
+import { releaseDest } from '../src/core/dest';
 import { buildArtifacts } from '../src/core/artifacts';
 import { saveConfig } from '../src/core/config';
 import { getBilibiliApi } from '../src/engines/bilibili_api';
@@ -173,6 +174,70 @@ test('文件同长度篡改被 SHA256 检出并自动重拉修复', async () => 
   expect(calls).toContain('/en-111');
   expect(readFileSync(enSrt, 'utf8')).toBe(origEn);
   expect(statSync(zhSrt).mtimeMs).toBe(zhMtime);
+});
+
+test('主媒体档案验坏时实际修复，下载失败保留旧文件与档案', async () => {
+  const outDir = join(dir, 'damaged-media');
+  mkdirSync(outDir, { recursive: true });
+  const path = join(outDir, 'sample.m4a');
+  const original = Buffer.from('mock-audio-source');
+  const opts = { fileTemplate: 'new-name' };
+  const query = { platform: 'bilibili', sourceId: BV, cid: 111, kind: 'audio', actualFormat: 'audio', outDir };
+  writeFileSync(path, original);
+  recordArtifacts([{
+    ...query, kind: 'audio', requestedFormat: 'audio', ext: 'm4a', status: 'saved',
+    path, bytes: original.length, reason: null,
+  }], outDir);
+  writeFileSync(path, 'x');
+  let available = false;
+  mockBili((url) => {
+    if (url.pathname === '/x/player/playurl') {
+      return Response.json({ code: 0, data: { dash: { audio: [{ bandwidth: 128000, baseUrl: 'https://media.invalid/audio' }] } } });
+    }
+    if (url.pathname === '/audio') return available ? new Response(original) : new Response(null, { status: 503 });
+    return null;
+  });
+  expect(findArchivedArtifact(query)).toBeNull();
+  await expect(getBilibiliApi(BV, 'audio', outDir, opts)).rejects.toThrow();
+  expect(calls).toContain('/audio');
+  expect(readFileSync(path, 'utf8')).toBe('x');
+  expect(findArchivedArtifact(query)).toBeNull();
+
+  available = true;
+  const repaired = await getBilibiliApi(BV, 'audio', outDir, opts);
+  expect(repaired.skipped).toBe(false);
+  expect(repaired.path).toBe(path);
+  expect(readFileSync(path)).toEqual(original);
+  expect(findArchivedArtifact(query)?.bytes).toBe(original.length);
+  expect((await getBilibiliApi(BV, 'audio', outDir, opts)).skipped).toBe(true);
+});
+
+test('主媒体预留只复用实际核对的目标，并兼容旧版未入档文件', () => {
+  const outDir = join(dir, 'reservation');
+  mkdirSync(outDir);
+  const path = join(outDir, 'sample.mp4');
+  const identity = { platform: 'douyin', sourceId: '123', kind: 'video', actualFormat: 'hd', outDir };
+  writeFileSync(path, 'legacy-media');
+  const legacy = reserveMediaDestination(identity, path);
+  try { expect(legacy.reuse).toBe(true); }
+  finally { releaseDest(legacy.dest); }
+  recordArtifacts([{
+    ...identity, kind: 'video', requestedFormat: 'hd', ext: 'mp4', status: 'saved',
+    path, bytes: 12, reason: null,
+  }], outDir);
+  const first = reserveMediaDestination(identity, path);
+  try {
+    const second = reserveMediaDestination(identity, path);
+    try {
+      expect(second.dest).not.toBe(first.dest);
+      expect(second.reuse).toBe(false);
+    } finally { releaseDest(second.dest); }
+  } finally { releaseDest(first.dest); }
+  const foreign = reserveMediaDestination({ ...identity, sourceId: '456' }, path);
+  try {
+    expect(foreign.dest).not.toBe(path);
+    expect(foreign.reuse).toBe(false);
+  } finally { releaseDest(foreign.dest); }
 });
 
 test.skipIf(!FFMPEG_PATH)('B 站分 P 调换顺序后按 CID 精准匹配与避让，不误复用也不覆盖旧 P 文件', async () => {

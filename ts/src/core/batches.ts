@@ -9,6 +9,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { jobStorePath } from './backend';
+import { matchesMediaArchive } from './archive';
 import { fail as failBody, VdlError } from './errors';
 import { jailedPath } from './security';
 import { writeJsonAtomic } from './storage';
@@ -137,6 +138,8 @@ function recompute(batch: Batch) {
 export function createBatchManager(deps: BatchManagerDeps) {
   const batches = new Map<string, Batch>();
   const order: string[] = [];
+  // 只追踪本进程中仅由批次持有的活跃任务。重启会把旧活跃项标记为中断。
+  const batchOnlyJobs = new Set<string>();
 
   function save() {
     const active = order.filter((id) => batches.get(id)?.status === 'running');
@@ -150,6 +153,7 @@ export function createBatchManager(deps: BatchManagerDeps) {
   function load() {
     batches.clear();
     order.length = 0;
+    batchOnlyJobs.clear();
     const storeFile = batchStorePath();
     if (!existsSync(storeFile)) return;
     let interrupted = false;
@@ -194,7 +198,10 @@ export function createBatchManager(deps: BatchManagerDeps) {
         try {
           const { job, reused } = deps.enqueueItem(next, batch.options);
           syncItemFromJob(next, job, reused);
-          if (next.status === 'queued' || next.status === 'running') active += 1;
+          if (next.status === 'queued' || next.status === 'running') {
+            if (!reused) batchOnlyJobs.add(job.id);
+            active += 1;
+          }
         } catch (err) {
           next.status = 'failed';
           next.error = failBody('ts', err).error;
@@ -261,6 +268,7 @@ export function createBatchManager(deps: BatchManagerDeps) {
   }
 
   function onJobUpdate(job: Job, persist: boolean) {
+    if (job.status !== 'queued' && job.status !== 'running') batchOnlyJobs.delete(job.id);
     let anyTerminal = false;
     for (const id of order) {
       const batch = batches.get(id);
@@ -297,15 +305,25 @@ export function createBatchManager(deps: BatchManagerDeps) {
     }
     batch.cancelRequested = true;
     const now = Date.now();
-    const toCancelJobs: string[] = [];
-    for (const item of batch.items) {
-      if (item.status === 'pending') {
-        item.status = 'cancelled';
-        item.error = { code: 'cancelled', message: '用户取消' };
-        item.finishedAt = now;
-      } else if ((item.status === 'queued' || item.status === 'running') && item.jobId) {
-        toCancelJobs.push(item.jobId);
+    const sharedJobs = new Set<string>();
+    for (const other of batches.values()) {
+      if (other === batch || other.status !== 'running' || other.cancelRequested) continue;
+      for (const item of other.items) {
+        if (item.jobId && (item.status === 'queued' || item.status === 'running')) sharedJobs.add(item.jobId);
       }
+    }
+    const toCancelJobs = new Set<string>();
+    for (const item of batch.items) {
+      if (item.status !== 'pending' && item.status !== 'queued' && item.status !== 'running') continue;
+      if (item.jobId && batchOnlyJobs.has(item.jobId) && !sharedJobs.has(item.jobId)) {
+        toCancelJobs.add(item.jobId);
+        continue;
+      }
+      // 共享下载继续为其他请求服务。解除关联后，它的进度与终态不能再改写本项。
+      delete item.jobId;
+      item.status = 'cancelled';
+      item.error = { code: 'cancelled', message: '用户取消' };
+      item.finishedAt = now;
     }
     recompute(batch);
     save();
@@ -335,7 +353,8 @@ export function createBatchManager(deps: BatchManagerDeps) {
       const hasMissingArtifact = item.status === 'done' && (
         (item.artifacts?.length && (
           item.artifacts.some((a) => a.status === 'missing')
-          || item.artifacts.some((a) => a.status === 'saved' && !artifactIntact(outDir, a.path, a.bytes))
+          || item.artifacts.some((a) => a.status === 'saved'
+            && (!artifactIntact(outDir, a.path, a.bytes) || !matchesMediaArchive(a, outDir)))
         ))
         || (!item.artifacts?.length && item.path && !artifactIntact(outDir, item.path, item.bytes))
       );
@@ -384,6 +403,7 @@ export function createBatchManager(deps: BatchManagerDeps) {
     create,
     pump,
     onJobUpdate,
+    retainForDirectRequest(jobId: string) { batchOnlyJobs.delete(jobId); },
     cancel,
     retry,
   };

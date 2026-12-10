@@ -448,6 +448,71 @@ test('重启恢复与跨端续查：中断后不自动开跑，retry(incomplete/
   }
 });
 
+test('取消批次只终止独占下载，保留其他批次或单项请求复用的任务', async () => {
+  const { startServer } = await import('../src/server');
+  const server = startServer({ port: 0, token: 'shared-batch', outDir: join(dir, 'out') });
+  const post = async (path: string, body: unknown) => {
+    const res = await originalFetch(new URL(path, server.url), {
+      method: 'POST', headers: { 'x-vdl-token': 'shared-batch' }, body: JSON.stringify(body),
+    });
+    const data = await res.json() as any;
+    expect(data.ok).toBe(true);
+    return data;
+  };
+  const get = async (path: string) => {
+    const res = await originalFetch(new URL(path, server.url), { headers: { 'x-vdl-token': 'shared-batch' } });
+    return await res.json() as any;
+  };
+  const payload = Buffer.alloc(24 * 1024, 7);
+  let release!: () => void;
+  let gate: Promise<void>;
+  globalThis.fetch = (async (_url, init) => {
+    await gate;
+    return new Response(init?.method === 'HEAD' ? null : payload, {
+      headers: { 'content-type': 'video/mp4', 'content-length': String(payload.length) },
+    });
+  }) as typeof fetch;
+  try {
+    for (const scenario of ['cancel-original', 'cancel-reuser', 'direct-first', 'direct-last', 'cancel-both']) {
+      gate = new Promise<void>(resolve => { release = resolve; });
+      const url = 'https://media.invalid/' + scenario + '.mp4';
+      const batch = async () => (await post('/api/batches', { items: [{ url }] })).batch;
+      const direct = async () => (await post('/api/jobs', { url })).job.id;
+      const directId = scenario === 'direct-first' ? await direct() : null;
+      const first = await batch();
+      const jobId = first.items[0].jobId;
+      let toCancel = first;
+      let survivor;
+      if (scenario.startsWith('cancel-')) {
+        const second = await batch();
+        expect(second.items[0].jobId).toBe(jobId);
+        toCancel = scenario === 'cancel-original' ? first : second;
+        survivor = toCancel === first ? second : first;
+      } else {
+        expect(directId ?? await direct()).toBe(jobId);
+      }
+      const cancelPath = '/api/batches/' + toCancel.id;
+      expect((await post(cancelPath + '/cancel', {})).batch.status).toBe('cancelled');
+      if (scenario === 'cancel-both') await post('/api/batches/' + survivor.id + '/cancel', {});
+      release();
+      let job;
+      for (let attempt = 0; attempt < 100; attempt++) {
+        job = (await get('/api/jobs/' + jobId)).job;
+        if (job.status !== 'running' && job.status !== 'queued') break;
+        await Bun.sleep(10);
+      }
+      expect(job.status).toBe(scenario === 'cancel-both' ? 'cancelled' : 'done');
+      expect((await get(cancelPath)).batch.status).toBe('cancelled');
+      if (survivor) {
+        expect((await get('/api/batches/' + survivor.id)).batch.status).toBe(job.status);
+      }
+    }
+  } finally {
+    release?.();
+    await server.stop(true);
+  }
+});
+
 test('CLI batch --preview --json 解析多链接（离线零网络）', async () => {
   const proc = Bun.spawn([
     process.execPath,

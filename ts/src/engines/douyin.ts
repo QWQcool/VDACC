@@ -3,11 +3,11 @@
  */
 import { existsSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { join } from 'node:path';
 
-import { findArchivedArtifact } from '../core/archive';
+import { findArchivedArtifact, reserveMediaDestination } from '../core/archive';
 import { DownloadCancelled, throwIfCancelled } from '../core/cancel';
-import { releaseDest, reserveDest } from '../core/dest';
+import { releaseDest } from '../core/dest';
 import { VdlError } from '../core/errors';
 import {
   digest, GalleryImageError, openGalleryDir, saveGalleryPictures,
@@ -113,12 +113,9 @@ async function getDouyinGallery(
     };
     const targetDir = resolveTemplateDir(outDir, opts.dirTemplate, audioVars);
     const stem = resolveTemplateStem(opts.fileTemplate, audioVars, `${probe.media!.id}_${safeName(probe.media!.title)}_audio`);
-    const archived = !opts.force
-      ? findArchivedArtifact({ platform: 'douyin', sourceId: probe.media!.id, kind: 'audio', actualFormat: 'audio', outDir })
-      : null;
-    const dest = archived
-      ? reserveDest(dirname(archived.path), basename(archived.path))
-      : reserveDest(targetDir, `${stem}.${audioFmt.ext}`);
+    const { dest, reuse } = reserveMediaDestination({
+      platform: 'douyin', sourceId: probe.media!.id, kind: 'audio', actualFormat: 'audio', outDir,
+    }, join(targetDir, `${stem}.${audioFmt.ext}`), opts.force);
     try {
       const saveMeta = (base: string) => (opts.metadata ? saveMetadataArtifact(
         base.replace(/\.(mp3|m4a|mp4|wav|aac)$/i, ''),
@@ -131,7 +128,7 @@ async function getDouyinGallery(
         }) as unknown as Record<string, unknown>,
         { archive: { outDir, platform: 'douyin', sourceId: probe.media!.id, force: opts.force } },
       ).path : null);
-      if (archived || (!opts.force && existsSync(dest))) {
+      if (reuse) {
         const metadataFile = saveMeta(dest);
         return {
           source: mediaSource(probe, audioFmt, 'audio'),
@@ -260,13 +257,9 @@ async function getDouyinImpl(input: string, formatId: string | null, outDir: str
   };
   const targetDir = resolveTemplateDir(outDir, opts.dirTemplate, videoVars);
   const stem = resolveTemplateStem(opts.fileTemplate, videoVars, `${probe.media!.id}_${safeName(probe.media!.title)}_${label}`);
-  const archived = !opts.force
-    ? findArchivedArtifact({ platform: 'douyin', sourceId: probe.media!.id, kind: 'video', actualFormat: fmt.id, outDir })
-    : null;
-  // 并发时同标题会撞名：预留一个只在「同时写」时加后缀的路径
-  const dest = archived
-    ? reserveDest(dirname(archived.path), basename(archived.path))
-    : reserveDest(targetDir, `${stem}.mp4`);
+  const { dest, reuse } = reserveMediaDestination({
+    platform: 'douyin', sourceId: probe.media!.id, kind: 'video', actualFormat: fmt.id, outDir,
+  }, join(targetDir, `${stem}.mp4`), opts.force);
   try {
   const completed = async (skipped: boolean) => {
     const archivedCover = opts.cover && !opts.force
@@ -295,7 +288,7 @@ async function getDouyinImpl(input: string, formatId: string | null, outDir: str
       itemMeta: mediaItemMeta(probe.media),
     };
   };
-  if (archived || (!opts.force && existsSync(dest))) return completed(true);
+  if (reuse) return completed(true);
 
   const urls = douyinUrls().get(fmt.id) || [];
   if (!urls.length) throw new VdlError('no_stream', '该档位没有可用地址');

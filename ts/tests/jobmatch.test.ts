@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { matchActiveJob, reusableHistory } from '../src/core/jobmatch';
+import { sniffSourceId } from '../src/engines/sniff';
 import type { Job } from '../src/core/types';
 
 const job = (status: string, url = 'u', formatId = 'f') => ({ url, formatId, status });
@@ -76,6 +77,13 @@ describe('任务去重判定', () => {
         ],
       };
       expect(reusableHistory(done, request, root)).toBe(true);
+      const directRequest = { url: 'https://media.invalid/course-b/video.mp4' };
+      const directJob = { ...done, ...directRequest, cover: false, artifacts: [
+        { ...done.artifacts![0], platform: 'sniff', sourceId: 'video' },
+      ] };
+      expect(reusableHistory(directJob, directRequest, root)).toBe(false);
+      directJob.artifacts[0].sourceId = sniffSourceId(directRequest.url);
+      expect(reusableHistory(directJob, directRequest, root)).toBe(true);
       expect(reusableHistory(done, request, tmpdir())).toBe(false);
       expect(reusableHistory(done, { ...request, subs: true }, root)).toBe(false);
       expect(reusableHistory({ ...done, artifacts: undefined }, request, root)).toBe(false);

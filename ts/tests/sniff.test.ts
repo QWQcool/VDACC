@@ -5,9 +5,16 @@
  * 网络全部走 `globalThis.fetch` 打桩：`core/http.request` 就是包装它。
  */
 import { describe, expect, test } from 'bun:test';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { recordArtifacts } from '../src/core/archive';
+import { buildArtifacts } from '../src/core/artifacts';
+import { mediaPartPath } from '../src/core/media_part';
+import { FFMPEG_PATH } from './env';
 
 import {
-  canHandle, parseMasterPlaylist, parseMediaDuration, probeSniff, sniffExt,
+  canHandle, getSniff, parseMasterPlaylist, parseMediaDuration, probeSniff, sniffExt,
 } from '../src/engines/sniff';
 
 const withFetch = async (handler: (url: string, init: any) => Response, fn: () => Promise<void>) => {
@@ -159,4 +166,76 @@ describe('probe：直链', () => {
   test('非 http(s) 直接 bad_input', async () => {
     await expect(probeSniff('ftp://x/a.mp4')).rejects.toThrow(/需要完整的 http/);
   });
+});
+
+test('同名模板区分来源，强制重下忽略旧分片，失败保留成品', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vdacc-sniff-files-'));
+  let fill = 2;
+  let fail = false;
+  const a = 'https://cdn.example.test/a/clip.mp4';
+  const b = 'https://cdn.example.test/b/clip.mp4';
+  const opts = { fileTemplate: '{title}' };
+  try {
+    await withFetch((url, init) => {
+      if (init?.method === 'HEAD') return new Response(null, { headers: { 'content-length': '16384' } });
+      expect(new Headers(init?.headers).has('range')).toBe(false);
+      if (fail) return new Response(null, { status: 503 });
+      return new Response(Buffer.alloc(16384, url === a ? 1 : fill));
+    }, async () => {
+      const first = await getSniff(a, null, dir, opts);
+      recordArtifacts(buildArtifacts(first, null, {}), dir);
+      const second = await getSniff(b, null, dir, opts);
+      recordArtifacts(buildArtifacts(second, null, {}), dir);
+      expect(second.source.sourceId).not.toBe(first.source.sourceId);
+      expect(second.path).not.toBe(first.path);
+      expect(readFileSync(second.path)[0]).toBe(2);
+      expect((await getSniff(b, null, dir, opts)).skipped).toBe(true);
+      fill = 3;
+      writeFileSync(mediaPartPath(second.path, second.source.sourceId!, 'file', false), Buffer.alloc(2000));
+      const refreshed = await getSniff(b, null, dir, { ...opts, force: true });
+      expect(refreshed.skipped).toBe(false);
+      expect(refreshed.path).toBe(second.path);
+      expect(readFileSync(second.path)[0]).toBe(3);
+      fail = true;
+      await expect(getSniff(b, null, dir, { ...opts, force: true })).rejects.toThrow();
+      expect(readFileSync(second.path)[0]).toBe(3);
+      expect(readFileSync(first.path)[0]).toBe(1);
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(!FFMPEG_PATH)('HLS master 的独立默认音轨与所选视频一起封装', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vdacc-hls-audio-'));
+  const ff = (...args: string[]) => {
+    const r = Bun.spawnSync([FFMPEG_PATH!, '-v', 'error', ...args], { cwd: dir });
+    if (r.exitCode) throw new Error(r.stderr.toString());
+  };
+  const requested: string[] = [];
+  const server = Bun.serve({
+    hostname: '127.0.0.1', port: 0,
+    fetch(req) {
+      const name = new URL(req.url).pathname.slice(1);
+      requested.push(name);
+      if (!/^(master|video|audio)\.m3u8$|^(audio|video)\d+\.ts$/.test(name)) return new Response(null, { status: 404 });
+      return new Response(Bun.file(join(dir, name)));
+    },
+  });
+  try {
+    ff('-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=20:duration=1', '-c:v', 'mpeg2video', '-f', 'hls', 'video.m3u8');
+    ff('-f', 'lavfi', '-i', 'sine=frequency=440:duration=1', '-c:a', 'aac', '-f', 'hls', 'audio.m3u8');
+    writeFileSync(join(dir, 'master.m3u8'), [
+      '#EXTM3U', '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="alt",URI="other.m3u8"',
+      '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="main",DEFAULT=YES,URI="audio.m3u8"',
+      '#EXT-X-STREAM-INF:BANDWIDTH=500000,RESOLUTION=320x240,AUDIO="a"', 'video.m3u8',
+    ].join('\n'));
+    const out = await getSniff(server.url.href + 'master.m3u8', null, dir);
+    ff('-i', out.path, '-map', '0:v:0', '-map', '0:a:0', '-f', 'null', '-');
+    expect(requested).toContain('audio0.ts');
+    expect(requested).not.toContain('other.m3u8');
+  } finally {
+    server.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

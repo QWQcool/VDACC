@@ -5,6 +5,7 @@
  */
 import { existsSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
+import { extname } from 'node:path';
 
 import { assertFlacHeader } from './audio_quality';
 import { throwIfCancelled } from './cancel';
@@ -65,6 +66,7 @@ export async function streamToFile(url: string, part: string, referer: string): 
 
 export interface TagOptions {
   dest: string;
+  part: string;
   title: string;
   artist: string;
   album: string;
@@ -78,7 +80,7 @@ export interface TagOptions {
  */
 export async function tagAudio(opts: TagOptions): Promise<string[]> {
   const warnings: string[] = [];
-  const coverPath = opts.dest + '.cover.img';
+  const coverPath = opts.part + '.cover.img';
   let hasCover = false;
   if (opts.coverUrl) {
     try {
@@ -92,8 +94,8 @@ export async function tagAudio(opts: TagOptions): Promise<string[]> {
     }
   }
 
-  const out = opts.dest.replace(/(\.\w+)$/, '.mux$1');
-  const args = ['-y', '-hide_banner', '-loglevel', 'error', '-i', opts.dest];
+  const out = opts.part + '.mux' + extname(opts.dest);
+  const args = ['-y', '-hide_banner', '-loglevel', 'error', '-i', opts.part];
   if (hasCover) args.push('-i', coverPath);
   args.push('-map', '0:a');
   if (hasCover) args.push('-map', '1:v', '-c:v', 'copy', '-disposition:v', 'attached_pic');
@@ -106,21 +108,18 @@ export async function tagAudio(opts: TagOptions): Promise<string[]> {
   if (opts.dest.toLowerCase().endsWith('.mp3')) args.push('-id3v2_version', '3');
   args.push(out);
 
-  const run = await runFfmpeg(args);
-  try { unlinkSync(coverPath); } catch { /* 没下到封面 */ }
-
-  if (run.code === 0 && existsSync(out)) {
-    try {
-      unlinkSync(opts.dest);
+  try {
+    const run = await runFfmpeg(args);
+    if (run.code === 0 && existsSync(out) && statSync(out).size > 0) {
       renameSync(out, opts.dest);
-    } catch {
-      // 替换失败也别把原文件弄丢
-      warnings.push('写入标签后替换原文件失败，已保留原始音频');
-      try { unlinkSync(out); } catch { /* ignore */ }
+      unlinkSync(opts.part);
+    } else {
+      renameSync(opts.part, opts.dest);
+      warnings.push('写入标签失败，已保留音频');
     }
-  } else {
-    if (existsSync(out)) { try { unlinkSync(out); } catch { /* ignore */ } }
-    warnings.push('写入标签失败，已保留音频');
+  } finally {
+    try { unlinkSync(coverPath); } catch { /* 没下到封面 */ }
+    try { unlinkSync(out); } catch { /* 已发布或没有生成 */ }
   }
   return warnings;
 }

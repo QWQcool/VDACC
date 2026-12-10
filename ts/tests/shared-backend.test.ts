@@ -1,9 +1,10 @@
 import { expect, test } from 'bun:test';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { sniffSourceId } from '../src/engines/sniff';
 
 const entry = join(import.meta.dir, '../src/mcp.ts');
 
@@ -54,7 +55,8 @@ test('共享队列支持断开接手、拒绝忙时关闭、重启后重连并�
   const b = client(dir, env);
   try {
     await Promise.all([a.call('jobs'), b.call('jobs')]);
-    const { job_id: id } = await a.call('get', { url: new URL('/sample.mp4', media.url).href });
+    const url = new URL('/sample.mp4', media.url).href;
+    const { job_id: id } = await a.call('get', { url });
     await a.close();
     expect((await b.call('jobs', { id })).status).toBe('running');
     const pending = await b.call('get', { url: new URL('/queued.mp4', media.url).href });
@@ -82,18 +84,17 @@ test('共享队列支持断开接手、拒绝忙时关闭、重启后重连并�
     expect((await b.call('jobs', { id: retry.job_id })).status).toBe('done');
     expect(readFileSync(job.path).equals(Buffer.from(payload))).toBe(true);
     expect(job.artifacts).toEqual([{
-      kind: 'video', platform: 'sniff', sourceId: 'sample', requestedFormat: null, actualFormat: 'file',
+      kind: 'video', platform: 'sniff', sourceId: sniffSourceId(url), requestedFormat: null, actualFormat: 'file',
       path: job.path, bytes: payload.length, ext: 'mp4', status: 'saved', reason: null,
     }]);
     const saved = await fetch(base + '/api/jobs/' + id, { headers: { 'X-VDL-Token': record.token } });
     expect((await saved.json() as any).job.artifacts).toEqual(job.artifacts);
     const cli = Bun.spawn([process.execPath, join(import.meta.dir, '../src/cli.ts'), 'get',
-      new URL('/sample.mp4', media.url).href, '-o', dirname(job.path), '--json'], { cwd: dir, env, stdout: 'pipe' });
+      url, '-o', dirname(job.path), '--json'], { cwd: dir, env, stdout: 'pipe' });
     expect((await new Response(cli.stdout).json() as any).artifacts).toEqual(job.artifacts);
     expect(await cli.exited).toBe(0);
     expect(await stop()).toBe(0);
     expect(await b.call('jobs', { id })).toMatchObject({ path: job.path, artifacts: job.artifacts });
-    const url = new URL('/sample.mp4', media.url).href;
     expect(await b.call('get', { url })).toMatchObject({ job_id: id, status: 'done', reused: true });
     const forced = await b.call('get', { url, force: true, wait_ms: 3000 });
     expect(forced).toMatchObject({ status: 'done', reused: false });
@@ -101,6 +102,20 @@ test('共享队列支持断开接手、拒绝忙时关闭、重启后重连并�
     rmSync(job.path);
     const restored = await b.call('get', { url, wait_ms: 3000 });
     expect(restored).toMatchObject({ status: 'done', reused: false });
+    expect(readFileSync(job.path).equals(Buffer.from(payload))).toBe(true);
+
+    // 恢复旧备份可能连 mtime 一并恢复，大小和时间都相同仍需核对已登记的摘要。
+    const damage = () => {
+      writeFileSync(job.path, Buffer.alloc(payload.length, 8));
+      utimesSync(job.path, 1, 1);
+    };
+    damage();
+    expect(await b.call('get', { url, wait_ms: 3000 })).toMatchObject({ status: 'done', reused: false });
+    expect(readFileSync(job.path).equals(Buffer.from(payload))).toBe(true);
+    const batch = await b.call('batch', { action: 'submit', urls: [url], wait_ms: 3000 });
+    damage();
+    expect(await b.call('batch', { action: 'retry', id: batch.id, mode: 'missing', wait_ms: 3000 }))
+      .toMatchObject({ status: 'done', retried: 1 });
     expect(readFileSync(job.path).equals(Buffer.from(payload))).toBe(true);
   } finally {
     gate.resolve();

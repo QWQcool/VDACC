@@ -388,12 +388,20 @@ export function xhsItemMeta(info: XhsNoteInfo): ArchiveItemMeta {
   };
 }
 
-function hostOf(raw: string): string {
-  try { return new URL(raw).hostname.toLowerCase(); } catch { return ''; }
+function notePageUrl(raw: string, base?: URL): URL {
+  let url: URL;
+  try { url = new URL(raw, base); }
+  catch { throw new VdlError('bad_input', '小红书笔记链接无效'); }
+  if (!base && url.protocol === 'http:') url.protocol = 'https:';
+  if (url.protocol !== 'https:' || url.username || url.password || url.port ||
+      (!XHS_SITE_HOST.test(url.hostname) && !XHS_SHORT_HOST.test(url.hostname))) {
+    throw new VdlError('bad_input', '笔记链接必须指向小红书的 HTTPS 页面');
+  }
+  return url;
 }
 
-/** 请求笔记 SSR 页面（自动跟短链重定向，可选携带调用方传入的 cookie）。 */
-export async function fetchXhsNoteInfo(input: string, cookie = ''): Promise<XhsNoteInfo> {
+/** 短链和主站是不同的 Cookie 域，每一跳都重新按目标选择凭据。 */
+export async function fetchXhsNoteInfo(input: string, cookieFor?: (url: URL) => string): Promise<XhsNoteInfo> {
   const target = firstUrl(input) || (input || '').trim();
   if (!/^https?:\/\//i.test(target)) {
     throw new VdlError('bad_input', '请提供小红书笔记链接或分享文案');
@@ -403,20 +411,25 @@ export async function fetchXhsNoteInfo(input: string, cookie = ''): Promise<XhsN
     'Accept-Language': 'zh-CN,zh;q=0.9',
     Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     Referer: XHS_REFERER,
-    ...(cookie ? { Cookie: cookie } : {}),
   };
 
-  const res = await fetch(target, { headers: baseHeaders, redirect: 'follow' });
-  const finalUrl = res.url || target;
+  let page = notePageUrl(target);
+  let res: Response;
+  for (let hops = 0; ; hops++) {
+    const cookie = XHS_SITE_HOST.test(page.hostname) ? cookieFor?.(page) : '';
+    res = await fetch(page.href, { headers: cookie ? { ...baseHeaders, Cookie: cookie } : baseHeaders, redirect: 'manual' });
+    if (![301, 302, 303, 307, 308].includes(res.status)) break;
+    const location = res.headers.get('location');
+    await res.body?.cancel();
+    if (!location || hops >= 5) throw new VdlError('bad_input', '小红书页面跳转无效或次数过多');
+    page = notePageUrl(location, page);
+  }
+  const finalUrl = res.url ? notePageUrl(res.url, page).href : page.href;
   const html = await res.text();
   if (!res.ok) {
     throw new VdlError(`http_${res.status}`, `小红书页面请求失败 HTTP ${res.status}`);
   }
 
-  const finalHost = hostOf(finalUrl);
-  if (!XHS_SITE_HOST.test(finalHost) && !XHS_SHORT_HOST.test(finalHost)) {
-    throw new VdlError('bad_input', `跳转后的地址不是小红书页面：${finalUrl}`);
-  }
   if (/\/website-login\/captcha|\/captcha\b/i.test(finalUrl)) {
     throw new VdlError(
       'blocked',
@@ -538,8 +551,8 @@ export function buildXhsProbeFromInfo(info: XhsNoteInfo): ProbeResult {
   };
 }
 
-export async function probeXiaohongshuWithCookie(input: string, cookie = ''): Promise<ProbeResult> {
-  const info = await fetchXhsNoteInfo(input, cookie);
+export async function probeXiaohongshuWithCookie(input: string, cookieFor?: (url: URL) => string): Promise<ProbeResult> {
+  const info = await fetchXhsNoteInfo(input, cookieFor);
   return buildXhsProbeFromInfo(info);
 }
 

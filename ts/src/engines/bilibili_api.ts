@@ -1,10 +1,10 @@
 import { operationState, scopedOperation } from '../core/operation';
-import { findArchivedArtifact, findArchiveOwnerByPath, recordArtifacts } from '../core/archive';
+import { findArchivedArtifact, findArchiveOwnerByPath, recordArtifacts, reserveMediaDestination } from '../core/archive';
 import { buildArtifacts } from '../core/artifacts';
 import { saveCover } from '../core/sidecar';
 import { canonicalSubFormats, canonicalSubLangs, wantsSubtitles } from '../core/bili_options';
 import type { BiliChapterResult, BiliSidecarStatus, BiliSubtitleFile, DownloadOptions, SubtitleFormat } from '../core/types';
-import { releaseDest, reserveDest } from '../core/dest';
+import { isDestReserved, releaseDest, reserveDest } from '../core/dest';
 import { runFfmpeg } from '../core/ffmpeg';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
@@ -910,7 +910,7 @@ async function getBilibiliApiImpl(
         outDir,
       })
       : null;
-    if (fastHit) {
+    if (fastHit && !isDestReserved(fastHit.path)) {
       mkdirSync(outDir, { recursive: true });
       const source = {
         platform: 'bilibili',
@@ -992,17 +992,12 @@ async function getBilibiliApiImpl(
   const archive: ArchiveCtx = { outDir, sourceId: probe.media!.id, actualFormat: fmt.id, force: opts.force };
   // 音轨是无损/环绕时容器必须是 mkv（flac-in-mp4 与 ec-3-in-mp4 的播放器支持都很差）
   const destExt = isAudioOnly ? fmt.ext : containerFor(fmt.acodec);
-  const archivedMedia = !opts.force && sub.cid
-    ? findArchivedArtifact({
-      platform: 'bilibili', sourceId: probe.media!.id, cid: sub.cid,
-      kind: primaryKind, actualFormat: fmt.id, outDir,
-    })
-    : null;
   const rawDestName = `${stem}.${destExt}`;
   const altDestName = `${stem}_cid${sub.cid || 0}.${destExt}`;
-  const dest = archivedMedia
-    ? reserveDest(dirname(archivedMedia.path), basename(archivedMedia.path))
-    : reserveDest(targetDir, avoidArchiveCollision(targetDir, rawDestName, altDestName, probe.media!.id, sub.cid));
+  const name = avoidArchiveCollision(targetDir, rawDestName, altDestName, probe.media!.id, sub.cid);
+  const { dest, reuse } = reserveMediaDestination({
+    platform: 'bilibili', sourceId: probe.media!.id, cid: sub.cid, kind: primaryKind, actualFormat: fmt.id, outDir,
+  }, join(targetDir, name), opts.force);
   try {
   // 两种仅音频档都只下音轨。显式要求附属时让 CLI、Web、MCP 得到同一提示。
   if (isAudioOnly) {
@@ -1024,7 +1019,7 @@ async function getBilibiliApiImpl(
       recordArtifacts(buildArtifacts(out, formatId, opts), outDir, { subtitles: sidecars.subtitles, item: itemMeta });
       return out;
     };
-    if (archivedMedia || (!opts.force && existsSync(dest))) return await finishAudio(true);
+    if (reuse) return await finishAudio(true);
 
     const aPart = dest + '.audio.m4s';
     const planned = await probeStreamSize(audioUrl);
@@ -1097,7 +1092,7 @@ async function getBilibiliApiImpl(
     });
     return out;
   };
-  if (archivedMedia || (!opts.force && existsSync(dest))) return await completed();
+  if (reuse) return await completed();
 
   const vPart = dest + '.video.m4s';
   const aPart = dest + '.audio.m4s';

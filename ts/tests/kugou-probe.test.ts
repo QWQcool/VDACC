@@ -6,7 +6,9 @@
  * 2. 把「搜索接口失败」说成「付费曲或账号未登录」——原因不明时不能下结论。
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { recordArtifacts } from '../src/core/archive';
+import { buildArtifacts } from '../src/core/artifacts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -205,5 +207,17 @@ describe('酷狗 get', () => {
     const out: any = await getKugou(HASH, 'kg-128', outDir);
     expect(out.bytes).toBe(TOTAL);
     expect(out.warnings.join(' ')).toContain('标签');
+    recordArtifacts(buildArtifacts(out, 'kg-128', {}), outDir);
+    writeFileSync(out.path, 'damaged');
+    writeFileSync(out.path + '.part', 'stale bytes');
+    const refreshed = await getKugou(HASH, 'kg-128', outDir, { force: true });
+    expect(refreshed.skipped).toBe(false);
+    expect(refreshed.path).toBe(out.path);
+    const good = readFileSync(out.path);
+    expect(good.length).toBe(TOTAL);
+    routes = routes.filter(r => r.name !== 'audio');
+    stubAudio(1);
+    expect(await codeOf(() => getKugou(HASH, 'kg-128', outDir, { force: true }))).toBe('bad_payload');
+    expect(readFileSync(out.path).equals(good)).toBe(true);
   });
 });

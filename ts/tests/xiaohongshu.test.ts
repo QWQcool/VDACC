@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -190,6 +190,33 @@ describe('小红书离线端到端采集与文本读取', () => {
     if (origArchive === undefined) delete process.env.VDL_ARCHIVE; else process.env.VDL_ARCHIVE = origArchive;
     server.stop(true);
     rmSync(root, { recursive: true, force: true });
+  });
+
+  test('分享短链逐跳按域、路径和有效期选择主站凭据', async () => {
+    const auth = process.env.VDL_AUTH_DIR!;
+    mkdirSync(auth, { recursive: true });
+    const cookies = [
+      { name: 'site', domain: '.xiaohongshu.com', path: '/' },
+      { name: 'host', domain: 'www.xiaohongshu.com', path: '/explore' },
+      { name: 'path', domain: '.xiaohongshu.com', path: '/discovery' },
+      { name: 'expired', domain: '.xiaohongshu.com', path: '/', expires: 1 },
+    ].map(c => ({ value: 'fixture', ...c }));
+    writeFileSync(join(auth, 'xiaohongshu.json'), JSON.stringify({ cookies }));
+    const seen: Array<[string, string | null]> = [];
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      seen.push([url, new Headers(init?.headers).get('cookie')]);
+      expect(init?.redirect).toBe('manual');
+      if (seen.length === 1) return Response.redirect('https://xiaohongshu.com/explore/start', 302);
+      if (seen.length === 2) return Response.redirect('https://www.xiaohongshu.com/explore/' + NOTE_ID, 302);
+      return new Response(pageResponse(url).html);
+    }) as typeof fetch;
+    await probeXiaohongshu('http://xhslink.com/a/note');
+    expect(seen).toEqual([
+      ['https://xhslink.com/a/note', null],
+      ['https://xiaohongshu.com/explore/start', 'site=fixture'],
+      ['https://www.xiaohongshu.com/explore/' + NOTE_ID, 'host=fixture; site=fixture'],
+    ]);
   });
 
   test('图文笔记：全量下载图片+正文+元数据，支持 read 读取与二次零请求复用', async () => {

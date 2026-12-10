@@ -12,7 +12,7 @@
 import { safeName } from '../../../../ts/src/core/naming';
 import { firstUrl, platformOf } from '../../../../ts/src/core/platform';
 import { normalizeSubtitleOptions, requireBili } from '../../../../ts/src/core/bili_options';
-import type { AudioFormat, BiliSidecarStatus, SubtitleFormat } from '../../../../ts/src/core/types';
+import { MUSIC_SITES, type AudioFormat, type BiliSidecarStatus, type SubtitleFormat } from '../../../../ts/src/core/types';
 import { currentLimitBytesPerSec, parseLimit, setLimitBytesPerSec } from '../../../../ts/src/core/rate';
 import { activeDestCount, releaseDest, reserveDest } from '../../../../ts/src/core/dest';
 import { CookieJar, request } from '../../../../ts/src/core/http';
@@ -464,6 +464,7 @@ export async function writeProbe(text?: string): Promise<ProbeResult> {
 export function engineInfo() {
   return {
     version: '4.2.0-testing',
+    musicSearch: MUSIC_SITES,
     builtAt: typeof BUILD_STAMP === 'string' ? BUILD_STAMP : 'unknown',
     randomProbe: toHex(randomBytes(4)),
     md5Available: typeof createHash === 'function',

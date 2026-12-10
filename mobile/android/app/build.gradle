@@ -18,6 +18,7 @@ if (hasReleaseKey) {
 android {
     namespace 'com.vdacc.app'
     compileSdk 34
+    testBuildType 'preview'
 
     defaultConfig {
         applicationId 'com.vdacc.app'
@@ -68,7 +69,10 @@ android {
 
 // 仍然刻意不引第三方运行时依赖：壳子只做 WebView 包装 + 一条桥。
 // kotlin-stdlib 由 Kotlin 插件自动加入（它是语言运行库，不是业务框架）。
-dependencies {}
+dependencies {
+    // 原生发布回归使用系统自带的 InstrumentationTestCase，测试库只在测试编译时引用。
+    androidTestCompileOnly files(new File(android.sdkDirectory, "platforms/android-${android.compileSdk}/optional/android.test.base.jar"))
+}
 
 // 没有密钥就别悄悄产出未签名包：`assembleRelease` 直接失败并说清怎么补。
 gradle.taskGraph.whenReady { graph ->

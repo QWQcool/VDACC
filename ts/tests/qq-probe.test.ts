@@ -9,7 +9,9 @@
  * （否则 `get` 会真的去 spawn 一个进程做标签写入）。
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { recordArtifacts } from '../src/core/archive';
+import { buildArtifacts } from '../src/core/artifacts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -326,5 +328,17 @@ describe('QQ 音乐 get：不静默降级、不把片段当完整', () => {
     const out: any = await getQQ(MID, 'm500', outDir);
     expect(out.bytes).toBe(3_840_000);
     expect(out.warnings.join(' ')).toContain('标签');
+    recordArtifacts(buildArtifacts(out, 'm500', {}), outDir);
+    writeFileSync(out.path, 'damaged');
+    writeFileSync(out.path + '.part', 'stale bytes');
+    const refreshed = await getQQ(MID, 'm500', outDir, { force: true });
+    expect(refreshed.skipped).toBe(false);
+    expect(refreshed.path).toBe(out.path);
+    const good = readFileSync(out.path);
+    expect(good.length).toBe(3_840_000);
+    routes = routes.filter(r => r.name !== 'download');
+    stubDownload(1);
+    expect(await codeOf(() => getQQ(MID, 'm500', outDir, { force: true }))).toBe('bad_payload');
+    expect(readFileSync(out.path).equals(good)).toBe(true);
   });
 });

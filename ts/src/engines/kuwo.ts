@@ -7,10 +7,13 @@
  * 无损（br=2000kflac）没有放行，档位以接口实际返回为准。
  */
 import { operationState, scopedOperation } from '../core/operation';
-import { closeSync, existsSync, mkdirSync, openSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, openSync, readSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 import { streamToFile, tagAudio, verifyFlacFile } from '../core/audio';
-import { releaseDest, reserveDest } from '../core/dest';
+import { reserveMediaDestination } from '../core/archive';
+import { releaseDest } from '../core/dest';
+import { mediaPartPath } from '../core/media_part';
 import { VdlError } from '../core/errors';
 import { httpHint } from '../core/hints';
 import { UA, request } from '../core/http';
@@ -367,7 +370,10 @@ async function getKuwoImpl(
     kuwoVars,
     `${probe.media!.id}_${safeName(info.title || probe.media!.id)}_${safeName(fmt.label, 16, fmt.id)}`,
   );
-  let dest = reserveDest(targetDir, `${stem}.${cached.ext}`);
+  const identity = { platform: 'kuwo', sourceId: probe.media!.id, actualFormat: fmt.id, kind: 'audio', outDir };
+  const reserved = reserveMediaDestination(identity, join(targetDir, `${stem}.${cached.ext}`), opts.force, !opts.fileTemplate);
+  let dest = reserved.dest;
+  const part = mediaPartPath(dest, probe.media!.id, fmt.id, !opts.fileTemplate, opts.force);
   const warnings: string[] = [];
   const saveMeta = (targetPath: string) => (opts.metadata ? saveMetadataArtifact(
     targetPath.replace(/\.\w+$/, ''),
@@ -380,7 +386,7 @@ async function getKuwoImpl(
     { archive: { outDir, platform: 'kuwo', sourceId: probe.media!.id, force: opts.force } },
   ).path : null);
   try {
-  if (existsSync(dest)) {
+  if (reserved.reuse) {
     await verifyFlacFile(dest, fmt.ext);
     const metadataFile = saveMeta(dest);
     return {
@@ -392,7 +398,6 @@ async function getKuwoImpl(
     };
   }
 
-  const part = dest + '.part';
   const actual = await streamToFile(cached.url, part, REFERER);
   if (actual < 100 * 1024) {
     unlinkSync(part);
@@ -425,9 +430,12 @@ async function getKuwoImpl(
           refinedVars,
           `${probe.media!.id}_${safeName(info.title)}_${safeName(fmt.label, 16, fmt.id)}`,
         );
-        const better = reserveDest(refinedDir, `${stem}.${cached.ext}`);
-        releaseDest(dest);
-        dest = better;
+        const refinedPath = join(refinedDir, `${stem}.${cached.ext}`);
+        if (refinedPath !== dest) {
+          const better = reserveMediaDestination(identity, refinedPath, opts.force, !opts.fileTemplate);
+          releaseDest(dest);
+          dest = better.dest;
+        }
         warnings.push(`接口没给元数据，标题/歌手取自文件内嵌标签：${info.title}`);
       }
     } catch {
@@ -435,7 +443,10 @@ async function getKuwoImpl(
     }
   }
   await verifyFlacFile(part, fmt.ext, true);
-  renameSync(part, dest);
+  warnings.push(...await tagAudio({
+    dest, part, title: info.title, artist: info.artist, album: info.album,
+    coverUrl: info.cover, referer: REFERER,
+  }));
 
   const lyrics: LyricOutputs = {};
   if (info.lrc) {
@@ -448,10 +459,6 @@ async function getKuwoImpl(
       warnings.push(lyrics.reason);
     }
   } else lyrics.reason = '没有取到可用歌词';
-  warnings.push(...await tagAudio({
-    dest, title: info.title, artist: info.artist, album: info.album,
-    coverUrl: info.cover, referer: REFERER,
-  }));
   const metadataFile = saveMeta(dest);
   return {
     source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size,
@@ -462,6 +469,7 @@ async function getKuwoImpl(
   };
   } finally {
     releaseDest(dest);
+    if (opts.force) rmSync(part, { force: true });
   }
 }
 

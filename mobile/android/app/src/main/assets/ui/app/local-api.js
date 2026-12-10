@@ -37,10 +37,13 @@
         // 上次没跑完的：进程已经没了。这里不再直接标死，而是「自动续传」
         // ——.part 还在 staging 里，引擎重算的同一个文件名会让 startTransfer 带上 Range 续上。
         if (job.status === 'running' || job.status === 'queued') {
+          if (job.status === 'running' && job.cancelRequested) {
+            return { ...job, status: 'cancelled', finishedAt: Date.now(), transferId: undefined };
+          }
           const attempts = (job.attempts || 0) + 1;
           if (attempts <= RESUME_MAX) {
             return { ...job, status: 'queued', attempts, percent: 0, bytes: 0, total: 0,
-              error: undefined, finishedAt: undefined };
+              error: undefined, finishedAt: undefined, cancelRequested: undefined, transferId: undefined };
           }
           return { ...job, status: 'failed', attempts, finishedAt: job.finishedAt || Date.now(),
             error: { code: 'interrupted',
@@ -92,6 +95,25 @@
   function enqueue(job) {
     chain = chain.then(() => download(job)).catch(() => undefined);
     return chain;
+  }
+
+  // 新提交和重试都只继承请求参数。取消标记、传输句柄与旧结果只属于原任务。
+  function queueRequest(url, formatId, options) {
+    const name = String(options.name || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const job = {
+      id: nowId(), url, formatId, ...(name ? { name } : {}),
+      subs: !!options.subs, danmaku: !!options.danmaku, cover: !!options.cover,
+      subLang: options.subLang, subLangs: options.subLangs, subFormats: options.subFormats,
+      chapters: options.chapters === true,
+      ...(options.lyricsOnly ? { lyricsOnly: true } : {}),
+      ...(options.lyricsTranslate ? { lyricsTranslate: true } : {}),
+      ...(Array.isArray(options.imageIndices) ? { imageIndices: options.imageIndices } : {}),
+      ...(options.imageKeys && typeof options.imageKeys === 'object' ? { imageKeys: options.imageKeys } : {}),
+      status: 'queued', percent: 0, bytes: 0, total: 0, createdAt: Date.now(),
+    };
+    jobs.unshift(job);
+    enqueue(job);
+    return job;
   }
 
   async function download(job) {
@@ -207,15 +229,16 @@
       } catch {
         /* 取不到就显示默认，不让健康检查失败 */
       }
+      const info = engine().engineInfo();
       return ok({
-        version: engine().engineInfo().version,
+        version: info.version,
         schema: 2,
         outDir,
         jobs: jobs.length,
         engine: 'mobile',
         theme: localStorage.getItem('vdl-theme') || 'light',
         limitRate: 0,
-        capabilities: { qrSites: [] },
+        capabilities: { qrSites: [], musicSearch: info.musicSearch },
         warnings: [],
       });
     }
@@ -291,26 +314,7 @@
       const ids = Array.isArray(body.formatIds) && body.formatIds.length
         ? body.formatIds.filter((one) => typeof one === 'string')
         : [String(body.formatId || '')];
-      // 显示名：批量入口（专辑/歌单/分P）已经知道标题，带上它任务卡才不是一串 id
-      // （2026-11-23 真机回归：20 条失败任务全显示 `mmwt04ayr20` 这种内部 id）
-      const nameText = String(body.name || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-      const created = ids.map((formatId) => {
-        const job = {
-          id: nowId(), url: target, formatId,
-          ...(nameText ? { name: nameText } : {}),
-          // 附属产物开关与桌面 /api/jobs 同名字段；端上目前只有 B站 认它们
-          subs: !!body.subs, danmaku: !!body.danmaku, cover: !!body.cover,
-          subLang: body.subLang, subLangs: body.subLangs, subFormats: body.subFormats, chapters: body.chapters === true,
-          ...(body.lyricsOnly ? { lyricsOnly: true } : {}),
-          ...(body.lyricsTranslate ? { lyricsTranslate: true } : {}),
-          ...(Array.isArray(body.imageIndices) ? { imageIndices: body.imageIndices } : {}),
-          ...(body.imageKeys && typeof body.imageKeys === 'object' ? { imageKeys: body.imageKeys } : {}),
-          status: 'queued', percent: 0, bytes: 0, total: 0, createdAt: Date.now(),
-        };
-        jobs.unshift(job);
-        enqueue(job);
-        return job;
-      });
+      const created = ids.map((formatId) => queueRequest(target, formatId, body));
       save();
       return { status: 202, data: { ok: true, jobs: created, reused: [], job: created[0] } };
     }
@@ -325,12 +329,7 @@
 
     if (path === '/api/jobs/retry-failed' && method === 'POST') {
       const failed = jobs.filter((one) => one.status === 'failed');
-      for (const job of failed) {
-        const next = { ...job, id: nowId(), status: 'queued', percent: 0, bytes: 0, total: 0,
-          createdAt: Date.now(), error: undefined, finishedAt: undefined };
-        jobs.unshift(next);
-        enqueue(next);
-      }
+      for (const job of failed) queueRequest(job.url, job.formatId, job);
       save();
       return ok({ created: failed.length });
     }
@@ -354,12 +353,8 @@
     if (retry && method === 'POST') {
       const job = find(retry[1]);
       if (!job) return { status: 404, data: { ok: false, error: { code: 'not_found', message: '任务不存在' } } };
-      const next = { ...job, id: nowId(), status: 'queued', percent: 0, bytes: 0, total: 0,
-        createdAt: Date.now(), error: undefined, finishedAt: undefined, path: undefined };
-      for (const key of sidecarFields) delete next[key];
-      jobs.unshift(next);
+      const next = queueRequest(job.url, job.formatId, job);
       save();
-      enqueue(next);
       return { status: 202, data: { ok: true, job: next } };
     }
 

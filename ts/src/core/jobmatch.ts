@@ -3,6 +3,8 @@ import { dirname, resolve } from 'node:path';
 import { canonicalSubFormats, canonicalSubLangs, wantsSubtitles } from './bili_options';
 import type { DownloadArtifact, DownloadOptions, Job, SubtitleFormat } from './types';
 import { jailedPath } from './security';
+import { sniffSourceId } from '../engines/sniff';
+import { matchesMediaArchive } from './archive';
 
 export type JobRequest = Pick<Job, 'url' | 'name'> & { formatId?: string } & DownloadOptions;
 
@@ -67,6 +69,9 @@ export function reusableHistory(job: Job, request: JobRequest, outDir: string): 
   const { artifacts, finishedAt } = job;
   const inDir = job.dirTemplate ? !!jailedPath(outDir, path) : dirname(path) === resolve(outDir);
   if (!inDir || !artifacts.some(a => a.path === path)) return false;
+  // 旧直链任务按 basename 登记，历史中的同名文件也可能来自另一个 URL。
+  const directMedia = artifacts.find(a => a.platform === 'sniff' && a.kind === 'video');
+  if (directMedia && (!URL.canParse(request.url) || directMedia.sourceId !== sniffSourceId(request.url))) return false;
   // 图集/商城的素材顺序或单张文件可能变化，每次仍由引擎按来源和摘要逐张确认。
   if (artifacts.some(a => a.platform === 'douyin-shop' || a.kind === 'image' || a.kind === 'detail_image')) return false;
   const has = (kind: string) => artifacts.some(a => a.kind === kind);
@@ -95,7 +100,8 @@ export function reusableHistory(job: Job, request: JobRequest, outDir: string): 
     if (file.status !== 'saved' || !file.path || !file.bytes || !jailedPath(outDir, file.path)) return false;
     try {
       const stat = lstatSync(file.path);
-      return stat.isFile() && stat.size === file.bytes && stat.mtimeMs <= finishedAt + 1;
+      return stat.isFile() && stat.size === file.bytes && stat.mtimeMs <= finishedAt + 1
+        && matchesMediaArchive(file, outDir);
     } catch { return false; }
   });
 }

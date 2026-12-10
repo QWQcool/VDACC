@@ -11,7 +11,7 @@
  */
 import { operationState, scopedOperation } from '../core/operation';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync,
+import { existsSync, readFileSync, rmSync, statSync, unlinkSync,
   writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -20,8 +20,9 @@ import type { AlbumInfo, AlbumTrack } from '../core/album';
 import { bareNumericId, emptyCollection } from '../core/collection';
 import { LIST_MAX, collectPages } from '../core/paging';
 import { throwIfCancelled } from '../core/cancel';
-import { releaseDest, reserveDest } from '../core/dest';
-import { runFfmpeg } from '../core/ffmpeg';
+import { reserveMediaDestination } from '../core/archive';
+import { releaseDest } from '../core/dest';
+import { mediaPartPath } from '../core/media_part';
 import { VdlError } from '../core/errors';
 import { httpHint, platformCodeHint } from '../core/hints';
 import { UA, request } from '../core/http';
@@ -30,7 +31,7 @@ import { buildMediaMetadata, mediaItemMeta, saveMetadataArtifact } from '../core
 import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import { report } from '../core/progress';
 import { throttle } from '../core/rate';
-import { verifyFlacFile } from '../core/audio';
+import { tagAudio, verifyFlacFile } from '../core/audio';
 import { mediaSource, type LyricOutputs, audioFormat, format, type Format, type ProbeResult } from '../core/types';
 
 const DETAIL = 'https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg';
@@ -433,7 +434,10 @@ async function getQQImpl(
     songVars,
     `${probe.media!.id}_${safeName(probe.media!.title)}_${safeName(fmt.label, 16, fmt.id)}`,
   );
-  const dest = reserveDest(targetDir, `${stem}.${cached.ext}`);
+  const { dest, reuse } = reserveMediaDestination({
+    platform: 'qq', sourceId: probe.media!.id, actualFormat: fmt.id, kind: 'audio', outDir,
+  }, join(targetDir, `${stem}.${cached.ext}`), opts.force, !opts.fileTemplate);
+  const part = mediaPartPath(dest, probe.media!.id, fmt.id, !opts.fileTemplate, opts.force);
   const saveMeta = () => (opts.metadata ? saveMetadataArtifact(
     dest.replace(/\.\w+$/, ''),
     buildMediaMetadata({
@@ -447,7 +451,7 @@ async function getQQImpl(
   ).path : null);
   const itemMeta = mediaItemMeta(probe.media);
   try {
-  if (existsSync(dest)) {
+  if (reuse) {
     await verifyFlacFile(dest, fmt.ext);
     const metadataFile = saveMeta();
     return {
@@ -459,7 +463,6 @@ async function getQQImpl(
     };
   }
 
-  const part = dest + '.part';
   const actual = await streamTo(cached.url, part);
   if (actual < 100 * 1024) {
     unlinkSync(part);
@@ -477,7 +480,10 @@ async function getQQImpl(
   await verifyFlacFile(part, fmt.ext, true);
   // 歌词是附属产物：失败了也照样出音频，不往上抛
   const lyric = await fetchLyric(probe.media!.id);
-  const warnings: string[] = [];
+  const warnings = await tagAudio({
+    dest, part, title: probe.media!.title, artist: probe.media!.author, album: detailState().lastDetail?.albumName || '',
+    coverUrl: probe.media!.thumbnail || '', referer: 'https://y.qq.com/',
+  });
   const lyrics: LyricOutputs = {};
   if (lyric) {
     const path = dest.replace(/\.\w+$/, '.lrc');
@@ -489,55 +495,6 @@ async function getQQImpl(
       warnings.push(lyrics.reason);
     }
   } else lyrics.reason = '没有取到可用歌词';
-  // 临时封面跟着目标文件走，避免并发下载互相覆盖
-  const rawCover = dest + '.cover.img';
-  const coverUrl = probe.media!.thumbnail || '';
-  let coverPath = '';
-  if (coverUrl) {
-    try {
-      const res = await fetch(coverUrl, { headers: { 'User-Agent': UA, Referer: 'https://y.qq.com/' } });
-      if (res.ok) {
-        writeFileSync(rawCover, Buffer.from(await res.arrayBuffer()));
-        coverPath = rawCover;
-      }
-    } catch {
-      coverPath = '';
-    }
-  }
-
-  const out = dest.replace(/(\.\w+)$/, '.mux$1');
-  const args = ['-y', '-hide_banner', '-loglevel', 'error', '-i', part];
-  if (coverPath) args.push('-i', coverPath);
-  args.push('-map', '0:a');
-  if (coverPath) {
-    args.push('-map', '1:v', '-c:v', 'copy', '-disposition:v', 'attached_pic');
-  }
-  args.push('-c:a', 'copy');
-
-  const tags: Record<string, string> = {
-    title: probe.media!.title || '',
-    artist: probe.media!.author || '',
-    album: detailState().lastDetail?.albumName || '',
-    comment: 'downloaded by vdl',
-  };
-  for (const [key, value] of Object.entries(tags)) {
-    if (value) args.push('-metadata', `${key}=${value}`);
-  }
-  if (dest.toLowerCase().endsWith('.mp3')) args.push('-id3v2_version', '3');
-  args.push(out);
-
-  const run = await runFfmpeg(args);
-  try { unlinkSync(rawCover); } catch { /* 没有封面 */ }
-
-  if (run.code === 0 && existsSync(out)) {
-    renameSync(out, dest);
-    try { unlinkSync(part); } catch { /* ignore */ }
-  } else {
-    if (existsSync(out)) { try { unlinkSync(out); } catch { /* ignore */ } }
-    renameSync(part, dest);
-    warnings.push('写入标签失败，已保留音频');
-  }
-
   const metadataFile = saveMeta();
   return {
     source: mediaSource(probe, fmt, 'audio'), path: dest, bytes: statSync(dest).size,
@@ -548,6 +505,7 @@ async function getQQImpl(
   };
   } finally {
     releaseDest(dest);
+    if (opts.force) rmSync(part, { force: true });
   }
 }
 

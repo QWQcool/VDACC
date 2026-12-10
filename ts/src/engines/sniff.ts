@@ -7,7 +7,8 @@
  */
 import { operationState, scopedOperation } from '../core/operation';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, renameSync, rmSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { streamToFile } from '../core/audio';
@@ -15,7 +16,9 @@ import { DownloadCancelled, throwIfCancelled } from '../core/cancel';
 import { VdlError } from '../core/errors';
 import { httpHint } from '../core/hints';
 import { UA, request } from '../core/http';
-import { releaseDest, reserveDest } from '../core/dest';
+import { reserveMediaDestination } from '../core/archive';
+import { releaseDest } from '../core/dest';
+import { mediaPartPath } from '../core/media_part';
 import { safeName } from '../core/naming';
 import { buildMediaMetadata, mediaItemMeta, saveMetadataArtifact } from '../core/metadata';
 import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
@@ -25,7 +28,7 @@ import { mediaSource, format, type Format, type ProbeResult } from '../core/type
 const DIRECT_EXT = new Set(['mp4', 'webm', 'mov', 'mkv', 'm4v', 'flv', 'm3u8']);
 const MEDIA_TYPE = /^(?:video\/|audio\/(?:mpeg|mp4|aac)|application\/vnd\.apple\.mpegurl|application\/octet-stream)/i;
 
-const urlCache = operationState(() => new Map<string, { url: string; hls: boolean }>());
+const urlCache = operationState(() => new Map<string, { url: string; hls: boolean; audioUrl?: string }>());
 
 export function sniffExt(url: string): string {
   try {
@@ -41,7 +44,7 @@ export function canHandle(url: string): boolean {
   return DIRECT_EXT.has(sniffExt(url));
 }
 
-interface Variant { url: string; bandwidth: number; width: number; height: number; name: string }
+interface Variant { url: string; bandwidth: number; width: number; height: number; name: string; audioUrl?: string }
 
 /** 解析 `#EXT-X-STREAM-INF` 的属性；CODECS 里带逗号，不能直接按逗号切。 */
 function attrsOf(line: string): Record<string, string> {
@@ -57,6 +60,15 @@ function attrsOf(line: string): Record<string, string> {
 /** master playlist → 变体列表（按高度/带宽从高到低）。 */
 export function parseMasterPlaylist(text: string, baseUrl: string): Variant[] {
   const lines = text.split(/\r?\n/);
+  const audioGroups = new Map<string, Record<string, string>>();
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line.startsWith('#EXT-X-MEDIA:')) continue;
+    const attrs = attrsOf(line);
+    if (attrs.TYPE === 'AUDIO' && (!audioGroups.has(attrs['GROUP-ID']) || attrs.DEFAULT === 'YES')) {
+      audioGroups.set(attrs['GROUP-ID'], attrs);
+    }
+  }
   const out: Variant[] = [];
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i].trim();
@@ -68,8 +80,13 @@ export function parseMasterPlaylist(text: string, baseUrl: string): Variant[] {
     if (!uri) continue;
     const res = /^(\d+)x(\d+)$/.exec(attrs.RESOLUTION || '');
     try {
+      const video = new URL(uri, baseUrl);
+      const audioUri = audioGroups.get(attrs.AUDIO)?.URI;
+      const audio = audioUri ? new URL(audioUri, baseUrl) : null;
+      if (!/^https?:$/.test(video.protocol) || (audio && !/^https?:$/.test(audio.protocol))) continue;
       out.push({
-        url: new URL(uri, baseUrl).toString(),
+        url: video.href,
+        ...(audio ? { audioUrl: audio.href } : {}),
         bandwidth: Number(attrs.BANDWIDTH || 0),
         width: res ? Number(res[1]) : 0,
         height: res ? Number(res[2]) : 0,
@@ -107,17 +124,24 @@ function originOf(url: string): string {
   }
 }
 
+export function sniffSourceId(url: string): string {
+  const u = new URL(url);
+  u.hash = '';
+  return createHash('sha256').update(u.href).digest('hex');
+}
+
 function titleOf(url: string): { id: string; title: string; author: string } {
+  const u = new URL(url);
+  const id = sniffSourceId(url);
   try {
-    const u = new URL(url);
     const stem = decodeURIComponent((u.pathname.split('/').pop() || '').replace(/\.[a-z0-9]{2,5}$/i, ''));
     return {
-      id: stem || u.hostname,
+      id,
       title: stem ? stem.replace(/[_+]+/g, ' ').trim() : u.hostname,
       author: u.hostname,
     };
   } catch {
-    return { id: 'media', title: 'media', author: '' };
+    return { id, title: u.hostname, author: u.hostname };
   }
 }
 
@@ -142,8 +166,10 @@ async function probeSniffImpl(input: string): Promise<ProbeResult> {
       // 同一内容的各变体时长一致，取最高档的媒体列表算一次就够
       durationMs = await playlist(variants[0].url).then(parseMediaDuration).catch(() => 0) * 1000;
       for (const v of variants) {
-        const id = v.height ? `hls-${v.height}` : `hls-${Math.round(v.bandwidth / 1000)}k`;
-        urlCache().set(id, { url: v.url, hls: true });
+        const baseId = v.height ? `hls-${v.height}` : `hls-${Math.round(v.bandwidth / 1000)}k`;
+        let id = baseId;
+        for (let i = 2; urlCache().has(id); i++) id = `${baseId}-${i}`;
+        urlCache().set(id, { url: v.url, hls: true, audioUrl: v.audioUrl });
         formats.push(format({
           id,
           label: v.height ? `${v.height}P` : v.name || `${Math.round(v.bandwidth / 1000)}kbps`,
@@ -214,13 +240,15 @@ async function probeSniffImpl(input: string): Promise<ProbeResult> {
 }
 
 /** ffmpeg 拉 HLS：解析 `-progress pipe:1` 的 out_time_us 报进度，取消时 kill。 */
-async function hlsDownload(url: string, dest: string, durationMs: number): Promise<void> {
+async function hlsDownload(url: string, dest: string, durationMs: number, audioUrl?: string): Promise<void> {
   const ff = process.env.VDL_FFMPEG || 'ffmpeg';
   const args = [
     '-y', '-hide_banner', '-loglevel', 'error', '-nostats', '-progress', 'pipe:1',
     '-user_agent', UA, '-referer', originOf(url),
-    '-i', url, '-c', 'copy', '-bsf:a', 'aac_adtstoasc', '-f', 'mp4', dest,
+    '-i', url,
   ];
+  if (audioUrl) args.push('-user_agent', UA, '-referer', originOf(audioUrl), '-i', audioUrl, '-map', '0:v:0', '-map', '1:a:0');
+  args.push('-c', 'copy', '-f', 'mp4', dest);
   await new Promise<void>((resolve, reject) => {
     const child = spawn(ff, args, { windowsHide: true });
     let cancelled = false;
@@ -270,9 +298,12 @@ async function getSniffImpl(
   const vars = { platform: 'sniff', author: probe.media!.author, title: probe.media!.title, id: probe.media!.id, format: fmt.label };
   const targetDir = resolveTemplateDir(outDir, opts.dirTemplate, vars);
   const stem = resolveTemplateStem(
-    opts.fileTemplate, vars, `${safeName(probe.media!.id, 40)}_${safeName(fmt.label, 16, fmt.id)}`,
+    opts.fileTemplate, vars, `${safeName(probe.media!.title, 40)}_${probe.media!.id.slice(0, 16)}_${fmt.id}`,
   );
-  const dest = reserveDest(targetDir, `${stem}.${ext}`);
+  const { dest, reuse } = reserveMediaDestination({
+    platform: 'sniff', sourceId: probe.media!.id, actualFormat: fmt.id, kind: 'video', outDir,
+  }, join(targetDir, `${stem}.${ext}`), opts.force, !opts.fileTemplate);
+  const part = mediaPartPath(dest, probe.media!.id, fmt.id, !opts.fileTemplate, opts.force);
   const saveMeta = () => (opts.metadata ? saveMetadataArtifact(
     dest.replace(/\.\w+$/, ''),
     buildMediaMetadata({
@@ -284,7 +315,7 @@ async function getSniffImpl(
   ).path : null);
   const itemMeta = mediaItemMeta(probe.media);
   try {
-  if (existsSync(dest)) {
+  if (reuse) {
     const metadataFile = saveMeta();
     return {
       source, path: dest, bytes: statSync(dest).size, skipped: true, warnings: [],
@@ -294,15 +325,13 @@ async function getSniffImpl(
   }
 
   if (cached.hls) {
-    const tmp = dest + '.part';
-    try { unlinkSync(tmp); } catch { /* 不存在 */ }
-    await hlsDownload(cached.url, tmp, probe.media!.duration_ms || 0);
+    await hlsDownload(cached.url, part, probe.media!.duration_ms || 0, cached.audioUrl);
     // 短视频/测试片段可能只有几十 KB，别用音频那套 100KB 门槛把正常产物判死
-    if (!existsSync(tmp) || statSync(tmp).size < 10 * 1024) {
-      try { unlinkSync(tmp); } catch { /* ignore */ }
+    if (!existsSync(part) || statSync(part).size < 10 * 1024) {
+      rmSync(part, { force: true });
       throw new VdlError('bad_payload', 'HLS 合成产物过小，可能没有真实分片');
     }
-    renameSync(tmp, dest);
+    renameSync(part, dest);
     const metadataFile = saveMeta();
     return {
       source, path: dest, bytes: statSync(dest).size, skipped: false, warnings: [],
@@ -311,7 +340,6 @@ async function getSniffImpl(
     };
   }
 
-  const part = dest + '.part';
   await streamToFile(cached.url, part, originOf(cached.url));
   if (statSync(part).size < 10 * 1024) {
     unlinkSync(part);
@@ -326,6 +354,7 @@ async function getSniffImpl(
   };
   } finally {
     releaseDest(dest);
+    if (opts.force) rmSync(part, { force: true });
   }
 }
 

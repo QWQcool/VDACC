@@ -50,15 +50,23 @@ function authDir(): string {
 }
 
 /** 读取本地可选小红书 cookie（仅域名匹配且未过期），没有时按匿名访问。 */
-function xhsCookieHeader(): string {
+function xhsCookieHeader(url: URL): string {
   const file = join(authDir(), 'xiaohongshu.json');
   if (!existsSync(file)) return '';
   try {
     const state = JSON.parse(readFileSync(file, 'utf8'));
     const now = Date.now() / 1000;
     return (state.cookies || [])
-      .filter((c: any) => String(c.domain || '').toLowerCase().includes('xiaohongshu.com'))
+      .filter((c: any) => {
+        const raw = String(c.domain || '').toLowerCase();
+        const domain = raw.replace(/^\./, '');
+        if (!/(^|\.)xiaohongshu\.com$/.test(domain)) return false;
+        if (url.hostname !== domain && !(raw.startsWith('.') && url.hostname.endsWith('.' + domain))) return false;
+        const path = String(c.path || '/');
+        return url.pathname === path || url.pathname.startsWith(path.endsWith('/') ? path : path + '/');
+      })
       .filter((c: any) => !c.expires || c.expires < 0 || c.expires > now)
+      .sort((a: any, b: any) => String(b.path || '/').length - String(a.path || '/').length)
       .map((c: any) => `${c.name}=${c.value}`)
       .join('; ');
   } catch {
@@ -67,7 +75,7 @@ function xhsCookieHeader(): string {
 }
 
 async function probeXiaohongshuImpl(input: string): Promise<ProbeResult> {
-  return probeXiaohongshuWithCookie(input, xhsCookieHeader());
+  return probeXiaohongshuWithCookie(input, xhsCookieHeader);
 }
 
 async function streamVideoTo(url: string, part: string): Promise<number> {

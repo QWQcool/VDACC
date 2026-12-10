@@ -1,13 +1,13 @@
 import { operationState, scopedOperation } from '../core/operation';
-import { findArchivedArtifact } from '../core/archive';
+import { findArchivedArtifact, reserveMediaDestination } from '../core/archive';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { join } from 'node:path';
 
 import type { AlbumInfo, AlbumTrack } from '../core/album';
 import { throwIfCancelled } from '../core/cancel';
 import { bareNumericId, detailsByIds, emptyCollection } from '../core/collection';
-import { releaseDest, reserveDest } from '../core/dest';
+import { releaseDest } from '../core/dest';
 import { VdlError } from '../core/errors';
 import { runFfmpeg } from '../core/ffmpeg';
 import { UA } from '../core/http';
@@ -589,12 +589,9 @@ async function getNeteaseImpl(input: string, formatId: string | null, outDir: st
   };
   const targetDir = resolveTemplateDir(outDir, opts.dirTemplate, songVars);
   const stem = resolveTemplateStem(opts.fileTemplate, songVars, `${probe.media!.id}_${safeName(probe.media!.title)}_${label}`);
-  const archived = !opts.force
-    ? findArchivedArtifact({ platform: 'netease', sourceId: probe.media!.id, kind: 'audio', actualFormat: fmt.id, outDir })
-    : null;
-  const dest = archived
-    ? reserveDest(dirname(archived.path), basename(archived.path))
-    : reserveDest(targetDir, `${stem}.${fmt.ext}`);
+  const { dest, reuse } = reserveMediaDestination({
+    platform: 'netease', sourceId: probe.media!.id, kind: 'audio', actualFormat: fmt.id, outDir,
+  }, join(targetDir, `${stem}.${fmt.ext}`), opts.force);
   const saveSongMeta = (audioPath: string, hasTrans: boolean) => (opts.metadata ? saveMetadataArtifact(
     audioPath.replace(/\.\w+$/, ''),
     buildMediaMetadata({
@@ -612,7 +609,7 @@ async function getNeteaseImpl(input: string, formatId: string | null, outDir: st
     publishedAt: Number(song.publishTime || 0) || null,
   };
   try {
-  if (archived || (!opts.force && existsSync(dest))) {
+  if (reuse) {
     await verifyFlacFile(dest, fmt.ext);
     // 音频已存在时**补写缺失的歌词**：老版本只在下音频时顺带写，
     // 用户重跑一次不该因为「音频已在」而永远拿不到 .lrc

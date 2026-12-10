@@ -5,6 +5,7 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import org.json.JSONObject
@@ -45,18 +46,26 @@ class Open(private val ctx: Context) {
         if (name.isEmpty()) return null
 
         val resolver = ctx.contentResolver
-        val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
-        resolver.query(
-            collection,
-            arrayOf(MediaStore.MediaColumns._ID),
-            "${MediaStore.MediaColumns.DISPLAY_NAME}=?",
-            arrayOf(name),
-            "${MediaStore.MediaColumns._ID} DESC",
-        )?.use { cursor ->
-            if (cursor.moveToFirst()) return ContentUris.withAppendedId(collection, cursor.getLong(0))
+        // SAF 自选目录与默认目录可以有同名文档；按发布返回的目录查找，避免打开另一份。
+        if (raw.startsWith("Download/VDACC/") || raw == name) {
+            val collection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            } else MediaStore.Files.getContentUri("external")
+            val (filter, args) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DISPLAY_NAME}=?" to
+                    arrayOf("Download/VDACC/", name)
+            } else {
+                @Suppress("DEPRECATION")
+                MediaStore.MediaColumns.DATA + "=?" to arrayOf(java.io.File(Paths(ctx).publicDir(), name).absolutePath)
+            }
+            resolver.query(collection, arrayOf(MediaStore.MediaColumns._ID), filter, args,
+                "${MediaStore.MediaColumns._ID} DESC")?.use { cursor ->
+                if (cursor.moveToFirst()) return ContentUris.withAppendedId(collection, cursor.getLong(0))
+            }
         }
 
         val tree = OutDir.tree(ctx) ?: return null
+        if (raw != name && !raw.startsWith(OutDir.label(ctx, tree) + "/")) return null
         val treeDocId = DocumentsContract.getTreeDocumentId(tree)
         val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, treeDocId)
         resolver.query(

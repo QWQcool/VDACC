@@ -9,6 +9,10 @@ const active = new Set<string>();
 
 const keyOf = (path: string) => path.replace(/\\/g, '/').toLowerCase();
 
+export function isDestReserved(path: string): boolean {
+  return active.has(keyOf(path));
+}
+
 export function reserveDest(dir: string, filename: string): string {
   const ext = /\.[^.\\/]+$/.exec(filename)?.[0] || '';
   const base = ext ? filename.slice(0, -ext.length) : filename;

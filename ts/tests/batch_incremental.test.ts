@@ -119,7 +119,7 @@ describe('4.5.1 列表增量同步（ts-archive.sqlite + batch --only-new）', (
     expect(mediaPreview.items).toHaveLength(1);
 
     const subsPreview = await resolveBatchSource({
-      urls: ['https://www.bilibili.com/video/BV1subOnly01'],
+      items: [{ url: 'https://www.bilibili.com/video/BV1subOnly01', cid: 9001 }],
       onlyNew: true,
       outDir: OUT,
       preset: 'bili-subs',
@@ -140,6 +140,47 @@ describe('4.5.1 列表增量同步（ts-archive.sqlite + batch --only-new）', (
     expect(partsPreview.archivedSkipped).toBe(1);
     expect(partsPreview.items).toHaveLength(1);
     expect(partsPreview.items[0].cid).toBe(2002);
+
+    // 普通多链接没有实时 CID；P1 的归档不足以跳过明确请求的 P2。
+    const p1 = 'https://www.bilibili.com/video/BV1multiP001?p=1';
+    const p2 = 'https://www.bilibili.com/video/BV1multiP001?p=2';
+    const source = { urls: [p1, p2], onlyNew: true, outDir: OUT };
+    const fetchBefore = globalThis.fetch;
+    let views = 0;
+    let offline = false;
+    try {
+      globalThis.fetch = (async (input) => {
+        expect(new URL(String(input)).pathname).toBe('/x/web-interface/view');
+        views++;
+        if (offline) throw new Error('offline');
+        return Response.json({ code: 0, data: {
+          bvid: 'BV1multiP001', aid: 1234, title: '两集',
+          pages: [{ page: 1, cid: 2001 }, { page: 2, cid: 2002 }],
+        } });
+      }) as typeof fetch;
+      const multi = await resolveBatchSource(source, 'submit');
+      expect(views).toBe(1);
+      expect(multi.items.map((i) => i.url)).toEqual([p2]);
+      expect(multi.archivedSkipped).toBe(1);
+
+      // 仅 P2 已归档。裸 BV 和省略 ?p 的链接都指向 P1，三个链接共用一次同稿查询。
+      unlinkSync(p1Video);
+      recordArtifacts([makeSavedArtifact({
+        platform: 'bilibili', sourceId: 'BV1multiP001', cid: 2002, kind: 'video',
+        path: join(OUT, 'BV1multiP001-p2.mp4'), ext: 'mp4',
+      })], OUT);
+      const bare = 'BV1multiP001';
+      const defaultPage = p1.split('?')[0];
+      const withDefault = await resolveBatchSource({ ...source, urls: [bare, defaultPage, p2] }, 'preview');
+      expect(withDefault.items.map((i) => i.url)).toEqual([bare, defaultPage]);
+      expect(withDefault.archivedSkipped).toBe(1);
+      expect(views).toBe(2);
+
+      offline = true;
+      const fallback = await resolveBatchSource(source, 'submit');
+      expect(fallback.items.map((i) => i.url)).toEqual([p1, p2]);
+      expect(views).toBe(3);
+    } finally { globalThis.fetch = fetchBefore; }
   });
 
   test('B 站收藏夹跨页增量扫描：第 1 页全已归档时自动向后翻页找出第 2 页新增条目', async () => {

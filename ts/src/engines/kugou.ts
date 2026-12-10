@@ -8,11 +8,13 @@
  */
 import { operationState, scopedOperation } from '../core/operation';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { rmSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { streamToFile, tagAudio, verifyFlacFile } from '../core/audio';
-import { releaseDest, reserveDest } from '../core/dest';
+import { reserveMediaDestination } from '../core/archive';
+import { releaseDest } from '../core/dest';
+import { mediaPartPath } from '../core/media_part';
 import { VdlError } from '../core/errors';
 import { httpHint } from '../core/hints';
 import { UA, request } from '../core/http';
@@ -471,7 +473,10 @@ async function getKugouImpl(
     kugouVars,
     `${safeName(nameBase)}_${safeName(qualityTag, 16, fmt.id)}`,
   );
-  const dest = reserveDest(targetDir, `${stem}.${cached.ext}`);
+  const { dest, reuse } = reserveMediaDestination({
+    platform: 'kugou', sourceId: probe.media!.id, actualFormat: fmt.id, kind: 'audio', outDir,
+  }, join(targetDir, `${stem}.${cached.ext}`), opts.force, false);
+  const part = mediaPartPath(dest, probe.media!.id, fmt.id, false, opts.force);
   const saveMeta = () => (opts.metadata ? saveMetadataArtifact(
     dest.replace(/\.\w+$/, ''),
     buildMediaMetadata({
@@ -484,7 +489,7 @@ async function getKugouImpl(
   ).path : null);
   const itemMeta = { title: info.title || probe.media!.title, author: info.artist || probe.media!.author, sourceUrl: probe.media!.source_url };
   try {
-  if (existsSync(dest)) {
+  if (reuse) {
     await verifyFlacFile(dest, fmt.ext);
     const metadataFile = saveMeta();
     return {
@@ -495,7 +500,6 @@ async function getKugouImpl(
     };
   }
 
-  const part = dest + '.part';
   const actual = await streamToFile(cached.url, part, REFERER);
   if (actual < 100 * 1024) {
     unlinkSync(part);
@@ -508,10 +512,8 @@ async function getKugouImpl(
       '可能被截断：重试续传，或换档位再试');
   }
   await verifyFlacFile(part, fmt.ext, true);
-  renameSync(part, dest);
-
   const warnings = await tagAudio({
-    dest, title: info.title, artist: info.artist, album: info.album,
+    dest, part, title: info.title, artist: info.artist, album: info.album,
     coverUrl: info.cover, referer: REFERER,
   });
   const metadataFile = saveMeta();
@@ -523,6 +525,7 @@ async function getKugouImpl(
   };
   } finally {
     releaseDest(dest);
+    if (opts.force) rmSync(part, { force: true });
   }
 }
 

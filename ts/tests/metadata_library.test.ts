@@ -255,6 +255,30 @@ describe('4.4.2 SQLite FTS5 本地素材库检索（CJK 分词、过滤、重建
     expect(extractArtifactIndexText('danmaku_xml', 'xml', dmFile)?.body).toBe('前方高能 & 核能');
   });
 
+  test('跨过 500 条仍能按作者检索、连续翻页，并按素材合并全文命中', () => {
+    const note = (i: number) => {
+      const sourceId = 'note-' + String(i).padStart(3, '0');
+      const path = join(outDir, sourceId + '.txt');
+      writeFileSync(path, 'common');
+      return {
+        sourceId, platform: 'xiaohongshu', kind: 'note' as const, status: 'saved' as const,
+        requestedFormat: 'note', actualFormat: 'note', ext: 'txt', path, bytes: 6, reason: null,
+      };
+    };
+    recordArtifacts([note(0)], outDir, { item: { title: 'common', author: 'only-first' } });
+    recordArtifacts(Array.from({ length: 500 }, (_, i) => note(i + 1)), outDir, { item: { title: 'common' } });
+    const last = searchLibrary({ offset: 500, limit: 1, outDir });
+    expect(last.total).toBe(501);
+    expect(last.items).toHaveLength(1);
+    expect(last.hasMore).toBe(false);
+    expect(searchLibrary({ author: 'only-first', outDir }).items.map(i => i.sourceId)).toEqual(['note-000']);
+    const fullText = searchLibrary({ q: 'common', offset: 499, limit: 1, outDir });
+    expect(fullText.total).toBe(501);
+    expect(fullText.nextOffset).toBe(500);
+    expect(fullText.items[0].matchedKind).toBe('note');
+    expect(fullText.items[0].snippet).toBe('common');
+  }, 30_000);
+
   test('增量建索引、多维筛选、readRef 直连 read、删文件过滤与旧库自动回填', () => {
     // 1. 准备三份跨平台产物（小红书笔记、B 站字幕、网易云歌词）
     const xhsDir = join(outDir, 'xiaohongshu', '旅拍小王');

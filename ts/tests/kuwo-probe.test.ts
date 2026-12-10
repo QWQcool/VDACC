@@ -5,7 +5,9 @@
  * `VDL_FFMPEG` 指向不存在的路径（避免真跑标签写入）。
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { recordArtifacts } from '../src/core/archive';
+import { buildArtifacts } from '../src/core/artifacts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -189,6 +191,18 @@ describe('酷我 get', () => {
     const out: any = await getKuwo(RID, 'kuwo-mobi', outDir);
     expect(out.bytes).toBe(TOTAL);
     expect(out.warnings.join(' ')).toContain('标签');
+    recordArtifacts(buildArtifacts(out, 'kuwo-mobi', {}), outDir);
+    writeFileSync(out.path, 'damaged');
+    writeFileSync(out.path + '.part', 'stale bytes');
+    const refreshed = await getKuwo(RID, 'kuwo-mobi', outDir, { force: true });
+    expect(refreshed.skipped).toBe(false);
+    expect(refreshed.path).toBe(out.path);
+    const good = readFileSync(out.path);
+    expect(good.length).toBe(TOTAL);
+    routes = routes.filter(r => r.name !== 'audio');
+    stubAudio(TOTAL, 1);
+    expect(await codeOf(() => getKuwo(RID, 'kuwo-mobi', outDir, { force: true }))).toBe('bad_payload');
+    expect(readFileSync(out.path).equals(good)).toBe(true);
   });
 
   test('K5 接口没给元数据时，标题取自文件内嵌 ID3', async () => {
