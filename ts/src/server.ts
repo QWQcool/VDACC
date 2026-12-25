@@ -593,7 +593,7 @@ export function startServer(opts: ServeOptions = {}) {
       const cfg = loadConfig();
       return json({
         // 与根 package.json / ts/package.json 保持一致（server 要能单独编译成 exe，不读文件）
-        ok: true, version: '4.2.0', schema: 2, outDir: OUT,
+        ok: true, version: '4.5.0', schema: 2, outDir: OUT,
         jobs: order.length, engine: 'ts',
         theme: (cfg.theme || 'light'),
         limitRate: currentLimitBytesPerSec(),

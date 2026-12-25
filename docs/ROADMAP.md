@@ -14,7 +14,7 @@
 | --- | --- | --- | --- |
 | **A1：Web「素材库」Tab 与缺失能力补齐** | 已完成 | 1. 侧栏与窄屏顶栏新增「素材库」视图，直连 `/api/library`、`/api/library/reindex`、`/api/artifacts/read` 与 `/api/reveal`（含时间轴字幕跳原片与多产物阅读器浮层）；<br>2. 补齐已有后端入口：多链接批量粘贴、专辑/收藏夹/多 P 的 `onlyNew` 增量预览与提交、`metadata.json` 开关、本机启用外置转写时的只读勾选开关；<br>3. 修复设置页预设卡片 `内置` 标签拉伸截断与 5 个新建输入框缺标签问题；<br>4. `/api/health` 增加 `capabilities.library` 与 `capabilities.transcribe`，Android 端无该字段时自动隐藏。 | 隔离全测通过；Android `build-ui.mjs` / `selftest.mjs` 通过；无头 Edge 功能回归通过。 |
 | **A2：macOS / Linux 一键支持** | 已完成 | 1. 新增 `scripts/setup.sh`（检查/准备 Bun、FFmpeg、依赖与 `doctor`）；<br>2. 消除 `auth-node.mjs`、`shop/crawl.cjs`、`auth_renew.ts` 等处对 `LOCALAPPDATA` 的硬编码，统一回退到 `~/.local/share/vdl`；<br>3. 补全 macOS / Linux 系统 Edge 与 Chrome 探测路径；<br>4. `.github/workflows/ci.yml` 增加 Ubuntu 离线单测 Job。 | Windows + Ubuntu CI 双绿，无平台硬编码路径。 |
-| **A3：验证清债 & 正式发版 `v4.5.0`** | 待开工 | 1. 实测线上抖音普通图文样本并写入 `verified-facts.md`；<br>2. 完成 Android 真机闭环验收（系统分享、SAF 写盘、后台续传恢复）并构建正式签名 APK；<br>3. 同步版本、刷新 `release-baseline.json`，发布 Windows 独立包 + Android 正式包。 | `bun test ts/tests`、基线检查、Android 自检与发布包 SHA256 校验全部通过。 |
+| **A3：验证清债 & 正式发版 `v4.5.0`** | 构建就绪（待线上抖音图文复核与真机验收） | 1. 实测线上抖音普通图文样本并写入 `verified-facts.md`；<br>2. 完成 Android 真机闭环验收（系统分享、SAF 写盘、后台续传恢复）并构建正式签名 APK；<br>3. 同步版本、刷新 `release-baseline.json`，发布 Windows 独立包 + Android 正式包。 | `bun test ts/tests`、基线检查、Android 自检与发布包 SHA256 校验全部通过。 |
 
 ---
 

@@ -463,7 +463,7 @@ export async function writeProbe(text?: string): Promise<ProbeResult> {
 /** 引擎自述：页面上直接显示，防止「看起来在跑其实是旧包」。 */
 export function engineInfo() {
   return {
-    version: '4.2.0-testing',
+    version: '4.5.0',
     musicSearch: MUSIC_SITES,
     builtAt: typeof BUILD_STAMP === 'string' ? BUILD_STAMP : 'unknown',
     randomProbe: toHex(randomBytes(4)),

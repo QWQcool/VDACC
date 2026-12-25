@@ -2,8 +2,10 @@
 
 > 只记用户可感知的变化与关键验证结论；平台实测细节见 [verified-facts.md](verified-facts.md)。
 
-## 未发布（2026-12-06 ~ 12-07）
+## 4.5.0（2026-12-25）
 
+- **Web 本地素材库、批量链接与增量同步入口（A1）**：桌面侧栏与窄屏顶栏新增「素材库」视图，直连 `/api/library`、`/api/library/reindex`、`/api/artifacts/read` 与 `/api/reveal`（含时间轴字幕跳原片 `?t=` 与多产物阅读器浮层）；补齐多链接批量输入、专辑/收藏夹/多 P `onlyNew` 增量预览与同步、`metadata.json` 开关及本机启用外置转写时的只读勾选开关；修复设置页预设卡片 `内置` 徽章拉伸截断与 5 个新建输入框缺标签问题；`/api/health` 新增 `capabilities.library` 与 `capabilities.transcribe`。
+- **macOS / Linux 一键支持与跨平台适配（A2）**：新增 `scripts/setup.sh`（UTF-8 无 BOM + LF，检测/安装 Bun 1.4.4、引导 `ffmpeg`、运行 `doctor`）；抽离 `ts/src/core/paths.ts` 统一 `LOCALAPPDATA` → `XDG_DATA_HOME` → `~/.local/share/vdl` 路径优先级、Edge/Chrome/Chromium 探测与跨平台文件定位命令，覆盖 `auth-node.mjs` 与 `shop/crawl.cjs`（保留 `--disable-blink-features=AutomationControlled`）；`yt-dlp` 组件下载按平台/架构校验对应资产名并在 POSIX 赋予 `+x`；CI 新增 `ubuntu-latest`（无 `LOCALAPPDATA`）单测与共享引擎自检 Job。
 - **通用图集落盘底座与抖音普通图文**：抽离 `core/gallery.ts` 统一按序号选图、逐张校验续传与目录落盘；抖音原生支持普通图文作品全量/选图下载与可选配乐音轨（桌面、CLI、MCP、Android 共用）。
 - **小红书图文 / 视频 / 笔记正文采集**：纯 HTTP SSR 解析 `window.__INITIAL_STATE__`（支持 `xhslink.com` 短链、`explore` / `discovery/item`），支持无水印原图集、视频原流、结构化正文（`note.txt`）与元数据（`metadata.json`），支持 `format_id=note` 零媒体流量单取正文并接入 MCP `read`。
 - **下载预设与安全目录/文件名模板**：`core/naming.ts` + `core/output_path.ts` 支持安全子目录与文件名模板（兼容 `ts-archive.sqlite` 跨模板去重）；新增 5 个内置预设与自定义预设持久 CRUD，跨 Web / CLI / HTTP / MCP（第 8 工具 `presets`）一致生效。

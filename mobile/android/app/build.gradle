@@ -25,8 +25,8 @@ android {
         // 26：前台服务与通知渠道的语义干净（设计稿 §13 决策，2026-10-27 拍板）
         minSdk 26
         targetSdk 34
-        versionCode 6
-        versionName '4.2.0'
+        versionCode 7
+        versionName '4.5.0'
         manifestPlaceholders = [appName: 'VDACC']
     }
 
