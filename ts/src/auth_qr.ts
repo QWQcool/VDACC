@@ -16,6 +16,7 @@ import { existsSync, unlinkSync } from 'node:fs';
 import { renameSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { authDir } from './core/paths';
 import QRCode from 'qrcode';
 import { VdlError } from './core/errors';
 import { writeJsonAtomic } from './core/storage';
@@ -75,11 +76,7 @@ export interface QrDeps {
 }
 
 function authDirOf(deps: QrDeps): string {
-  if (deps.authDir) return deps.authDir;
-  // VDL_AUTH_DIR 是给测试/冒烟用的隔离开关：默认仍然是用户目录，
-  // 但对着它跑"退出登录"会把真人凭据删掉（本轮踩过），所以冒烟必须能指到别处。
-  if (process.env.VDL_AUTH_DIR) return process.env.VDL_AUTH_DIR;
-  return join(process.env.LOCALAPPDATA || '', 'vdl', 'auth');
+  return deps.authDir || authDir();
 }
 
 /**

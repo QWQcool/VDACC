@@ -15,6 +15,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { VdlError } from './core/errors';
+import { authDir } from './core/paths';
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
   + '(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36';
@@ -38,9 +39,7 @@ export interface RenewDeps {
 }
 
 function authDirOf(deps: RenewDeps): string {
-  if (deps.authDir) return deps.authDir;
-  if (process.env.VDL_AUTH_DIR) return process.env.VDL_AUTH_DIR;
-  return join(process.env.LOCALAPPDATA || '', 'vdl', 'auth');
+  return deps.authDir || authDir();
 }
 
 interface Cookie { name: string; value: string; domain?: string; expires?: number }

@@ -9,6 +9,7 @@ import { join } from 'node:path';
 
 import { SITES } from '../auth';
 import { configPath, loadConfig } from './config';
+import { authDir } from './paths';
 import { checkTranscribeConfig } from './transcribe';
 import { componentPath, genericInstalled } from '../engines/generic';
 
@@ -64,6 +65,12 @@ function appVersion(): string {
   }
 }
 
+function ffmpegInstallHint(): string {
+  if (process.platform === 'win32') return 'scripts\\setup.ps1 或 winget install Gyan.FFmpeg';
+  if (process.platform === 'darwin') return 'brew install ffmpeg 或 bash scripts/setup.sh';
+  return '使用包管理器安装 ffmpeg（apt/dnf/pacman）或查看 bash scripts/setup.sh';
+}
+
 function checkFfmpeg(): Check {
   const bin = process.env.VDL_FFMPEG || 'ffmpeg';
   const run = spawnSync(bin, ['-version'], { encoding: 'utf8', windowsHide: true });
@@ -71,7 +78,7 @@ function checkFfmpeg(): Check {
     return {
       id: 'ffmpeg', label: 'ffmpeg', level: 'fail',
       detail: run.error ? `找不到 ${bin}` : `退出码 ${run.status}`,
-      action: '安装后把 ffmpeg 放进 PATH，或用 VDL_FFMPEG 指定完整路径（winget install Gyan.FFmpeg）',
+      action: `安装后把 ffmpeg 放进 PATH，或用 VDL_FFMPEG 指定完整路径（${ffmpegInstallHint()}）`,
     };
   }
   const version = parseFfmpegVersion(`${run.stdout || ''}${run.stderr || ''}`);
@@ -141,7 +148,7 @@ function checkOutDir(): Check {
 }
 
 function checkAuth(): Check[] {
-  const base = join(process.env.LOCALAPPDATA || '', 'vdl', 'auth');
+  const base = authDir();
   return Object.entries(SITES).map(([site, info]) => {
     const file = join(base, `${site}.json`);
     if (!existsSync(file)) {

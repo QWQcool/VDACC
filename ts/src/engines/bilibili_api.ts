@@ -1,4 +1,5 @@
 import { operationState, scopedOperation } from '../core/operation';
+import { authDir } from '../core/paths';
 import { findArchivedArtifact, findArchiveOwnerByPath, recordArtifacts, reserveMediaDestination } from '../core/archive';
 import { buildArtifacts } from '../core/artifacts';
 import { saveCover } from '../core/sidecar';
@@ -78,7 +79,7 @@ export function previewBilibiliAudio(formatId: string): string {
  *  收藏夹接口复用同一份（私密收藏夹必须带 cookie）。 */
 export function cookieHeader(): string {
   // 与扫码登录和账号状态使用同一个目录，避免独立实例显示已登录却匿名请求字幕。
-  const dir = process.env.VDL_AUTH_DIR || join(process.env.LOCALAPPDATA || '', 'vdl', 'auth');
+  const dir = authDir();
   const txt = join(dir, 'bilibili.cookies.txt');
   if (existsSync(txt)) {
     const now = Date.now() / 1000;

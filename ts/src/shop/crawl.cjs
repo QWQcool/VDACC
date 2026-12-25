@@ -22,7 +22,8 @@
  */
 const { chromium } = require('playwright-core');
 const { existsSync } = require('node:fs');
-const { join } = require('node:path');
+const { homedir } = require('node:os');
+const { delimiter, join } = require('node:path');
 
 const URL_ARG = process.argv[2];
 const TIMEOUT = Number(process.argv[3] || 45000);
@@ -33,8 +34,43 @@ const DETAIL_IMG_SEL = '.product-big-img-list img';
 const DETAIL_BOX_SEL = '.detail-container__components, .partial-detail-wrapper, .product-big-img-list';
 
 // storage_state 路径与 auth.ts / auth-node.mjs 保持一致
-const STATE = join(process.env.LOCALAPPDATA || '', 'vdl', 'auth', 'douyin.json');
+const DATA_ROOT = process.env.LOCALAPPDATA || process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
+const AUTH_DIR = process.env.VDL_AUTH_DIR || join(DATA_ROOT, 'vdl', 'auth');
+const STATE = join(AUTH_DIR, 'douyin.json');
 const hasState = existsSync(STATE);
+
+function findBrowser() {
+  const pref = (process.env.VDL_BROWSER || '').trim();
+  if (pref && pref !== 'default' && existsSync(pref)) return pref;
+
+  const candidates = [];
+  if (process.platform === 'win32') {
+    const edgeRoots = [process.env['ProgramFiles(x86)'], process.env.ProgramFiles, process.env.LOCALAPPDATA].filter(Boolean);
+    const chromeRoots = [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA].filter(Boolean);
+    for (const root of edgeRoots) candidates.push(join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe'));
+    for (const root of chromeRoots) candidates.push(join(root, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+  } else if (process.platform === 'darwin') {
+    const appRoots = ['/Applications', join(homedir(), 'Applications')];
+    for (const root of appRoots) candidates.push(join(root, 'Microsoft Edge.app', 'Contents', 'MacOS', 'Microsoft Edge'));
+    for (const root of appRoots) candidates.push(join(root, 'Google Chrome.app', 'Contents', 'MacOS', 'Google Chrome'));
+    for (const root of appRoots) candidates.push(join(root, 'Chromium.app', 'Contents', 'MacOS', 'Chromium'));
+  } else {
+    candidates.push(
+      '/usr/bin/microsoft-edge',
+      '/usr/bin/microsoft-edge-stable',
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/snap/bin/chromium',
+    );
+    const pathDirs = (process.env.PATH || '').split(delimiter).filter(Boolean);
+    for (const name of ['microsoft-edge', 'microsoft-edge-stable', 'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']) {
+      for (const dir of pathDirs) candidates.push(join(dir, name));
+    }
+  }
+  return candidates.find((p) => p && existsSync(p));
+}
 
 const out = (obj) => { process.stdout.write(JSON.stringify(obj) + '\n'); };
 
@@ -75,14 +111,15 @@ async function grabDetailImages(page) {
 
   let browser;
   try {
+    const exe = findBrowser();
     browser = await chromium.launch({
-      channel: 'msedge',
+      ...(exe ? { executablePath: exe } : { channel: 'msedge' }),
       headless: true,
       // 关键：不加这个，抖音识别自动化后只给骨架页（详情区一张图都没有）
       args: ['--disable-blink-features=AutomationControlled'],
     });
   } catch (err) {
-    out({ ok: false, error: `启动 Edge 失败：${err.message}` });
+    out({ ok: false, error: `启动浏览器失败（需系统 Edge / Chrome / Chromium 或设置 VDL_BROWSER）：${err.message}` });
     return;
   }
 

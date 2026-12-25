@@ -12,6 +12,7 @@ import { VdlError } from '../core/errors';
 import { runFfmpeg } from '../core/ffmpeg';
 import { UA } from '../core/http';
 import { safeName } from '../core/naming';
+import { authDir } from '../core/paths';
 import { buildMediaMetadata, mediaItemMeta, saveMetadataArtifact } from '../core/metadata';
 import { resolveTemplateDir, resolveTemplateStem } from '../core/output_path';
 import { report } from '../core/progress';
@@ -25,7 +26,7 @@ const formatUrls = operationState(() => new Map<string, UrlEntry>());
 const songState = operationState(() => ({ lastSong: null as any }));
 
 function cookieHeader(): string {
-  const path = join(process.env.LOCALAPPDATA || '', 'vdl', 'auth', 'netease.json');
+  const path = join(authDir(), 'netease.json');
   if (!existsSync(path)) return '';
   try {
     const state = JSON.parse(readFileSync(path, 'utf8'));

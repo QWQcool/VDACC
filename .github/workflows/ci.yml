@@ -28,3 +28,28 @@ jobs:
         run: bun test ts/tests
       - name: 构建 CLI 与 MCP，核验 ZIP、离线启动和体积基线
         run: node tools/release_baseline.cjs
+
+  test-ts-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: 安装 ffmpeg（如缺失）
+        run: command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - name: 安装 TS 依赖
+        working-directory: ts
+        run: bun install --frozen-lockfile
+      - name: 校验 scripts/setup.sh 语法
+        run: bash -n scripts/setup.sh
+      - name: TS 单测（XDG 路径模式，不设 LOCALAPPDATA）
+        env:
+          XDG_DATA_HOME: ${{ runner.temp }}/vdacc-xdg
+          VDL_AUTH_DIR: ${{ runner.temp }}/vdacc-xdg/vdl/auth
+          VDL_STORE: ${{ runner.temp }}/vdacc-xdg/jobs.json
+          VDL_BATCH_STORE: ${{ runner.temp }}/vdacc-xdg/batches.json
+          VDL_PRESETS_FILE: ${{ runner.temp }}/vdacc-xdg/presets.json
+        run: bun test ts/tests
+      - name: Android 共享引擎自检
+        run: bun mobile/android/engine/selftest.mjs

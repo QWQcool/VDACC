@@ -15,6 +15,7 @@ import { reserveDest, releaseDest } from '../core/dest';
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 
+import { componentsDir } from '../core/paths';
 import { VdlError } from '../core/errors';
 import { safeName } from '../core/naming';
 import { buildMediaMetadata, mediaItemMeta, saveMetadataArtifact } from '../core/metadata';
@@ -25,8 +26,19 @@ const BUCKETS: Array<[number, string]> = [
   [3840, '4K'], [2560, '2K'], [1920, '1080P'], [1280, '720P'], [854, '480P'],
 ];
 
+/** 按当前系统与架构返回 yt-dlp 官方发布资产名。 */
+export function ytdlpAssetName(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string {
+  if (platform === 'win32') return 'yt-dlp.exe';
+  if (platform === 'darwin') return 'yt-dlp_macos';
+  if (platform === 'linux' && arch === 'arm64') return 'yt-dlp_linux_aarch64';
+  return 'yt-dlp_linux';
+}
+
 export function componentPath(): string {
-  return join(process.env.LOCALAPPDATA || '', 'vdl', 'components', 'yt-dlp.exe');
+  return join(componentsDir(), ytdlpAssetName());
 }
 
 export function genericInstalled(): boolean {

@@ -12,22 +12,47 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
 import { chromium } from 'playwright-core';
 
 import { SITES } from './auth-sites.mjs';
 
-const BASE = join(process.env.LOCALAPPDATA || '', 'vdl');
-const AUTH = join(BASE, 'auth');
+const DATA_ROOT = process.env.LOCALAPPDATA || process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share');
+const BASE = join(DATA_ROOT, 'vdl');
+const AUTH = process.env.VDL_AUTH_DIR || join(BASE, 'auth');
 
-function findEdge() {
-  const roots = [process.env['ProgramFiles(x86)'], process.env.ProgramFiles].filter(Boolean);
-  for (const root of roots) {
-    const exe = join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe');
-    if (existsSync(exe)) return exe;
+function findBrowser() {
+  const pref = (process.env.VDL_BROWSER || '').trim();
+  if (pref && pref !== 'default' && existsSync(pref)) return pref;
+
+  const candidates = [];
+  if (process.platform === 'win32') {
+    const edgeRoots = [process.env['ProgramFiles(x86)'], process.env.ProgramFiles, process.env.LOCALAPPDATA].filter(Boolean);
+    const chromeRoots = [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA].filter(Boolean);
+    for (const root of edgeRoots) candidates.push(join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe'));
+    for (const root of chromeRoots) candidates.push(join(root, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+  } else if (process.platform === 'darwin') {
+    const appRoots = ['/Applications', join(homedir(), 'Applications')];
+    for (const root of appRoots) candidates.push(join(root, 'Microsoft Edge.app', 'Contents', 'MacOS', 'Microsoft Edge'));
+    for (const root of appRoots) candidates.push(join(root, 'Google Chrome.app', 'Contents', 'MacOS', 'Google Chrome'));
+    for (const root of appRoots) candidates.push(join(root, 'Chromium.app', 'Contents', 'MacOS', 'Chromium'));
+  } else {
+    candidates.push(
+      '/usr/bin/microsoft-edge',
+      '/usr/bin/microsoft-edge-stable',
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/snap/bin/chromium',
+    );
+    const pathDirs = (process.env.PATH || '').split(delimiter).filter(Boolean);
+    for (const name of ['microsoft-edge', 'microsoft-edge-stable', 'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']) {
+      for (const dir of pathDirs) candidates.push(join(dir, name));
+    }
   }
-  return undefined;
+  return candidates.find((p) => p && existsSync(p));
 }
 
 function toNetscape(state) {
@@ -79,15 +104,15 @@ async function main() {
   if (!info) throw new Error('未知站点: ' + site);
   mkdirSync(AUTH, { recursive: true });
 
-  const edge = findEdge();
-  if (!edge) throw new Error('找不到系统 Edge（msedge.exe）');
+  const browserExe = findBrowser();
+  if (!browserExe) throw new Error('找不到系统 Edge / Chrome / Chromium（也可通过 VDL_BROWSER 指定可执行路径）');
 
   // 用一次性 profile：%LOCALAPPDATA%\vdl\profile 里有历史残留，且可能被别的实例占着，
   // 复用它时浏览器会连上 CDP 后立刻退出（browserContext.cookies: browser has been closed）。
   // 我们只需要登录后的 cookie，用临时 profile 最干净，登录完写 auth/*.json 即可。
   const profile = mkdtempSync(join(tmpdir(), 'vdacc-auth-'));
 
-  const { browser, child } = await launchViaCdp(edge, profile);
+  const { browser, child } = await launchViaCdp(browserExe, profile);
   try {
     const context = browser.contexts()[0] || await browser.newContext({ viewport: null });
     const page = context.pages()[0] || await context.newPage();

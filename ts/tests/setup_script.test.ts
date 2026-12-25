@@ -64,3 +64,28 @@ describe('scripts/setup.ps1', () => {
     expect(readText(join(root, 'AGENTS.md'))).toContain('scripts\\setup.ps1');
   });
 });
+
+describe('scripts/setup.sh 与跨平台 CI', () => {
+  const shPath = join(root, 'scripts', 'setup.sh');
+
+  test('存在，UTF-8 无 BOM、纯 LF，且带 bash shebang 与核心开关', () => {
+    expect(existsSync(shPath)).toBe(true);
+    const buf = readFileSync(shPath);
+    expect([buf[0], buf[1], buf[2]]).not.toEqual([0xef, 0xbb, 0xbf]);
+    const text = buf.toString('utf8');
+    expect(text.startsWith('#!/usr/bin/env bash\n')).toBe(true);
+    expect(text.includes('\r')).toBe(false);
+    expect(text).toContain('1.4.4');
+    expect(text).toContain('--skip-install');
+    expect(text).toContain('--skip-deps');
+    expect(text).toContain('--skip-doctor');
+  });
+
+  test('README 与 CI 均覆盖 macOS / Linux 路径', () => {
+    expect(readText(join(root, 'README.md'))).toContain('scripts/setup.sh');
+    const ci = readText(join(root, '.github', 'workflows', 'ci.yml'));
+    expect(ci).toContain('ubuntu-latest');
+    expect(ci).toContain('XDG_DATA_HOME');
+    expect(ci).toContain('bash -n scripts/setup.sh');
+  });
+});

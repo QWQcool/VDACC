@@ -23,6 +23,7 @@ type Route = {
 
 const realFetch = globalThis.fetch;
 const realLocalAppData = process.env.LOCALAPPDATA;
+const realAuthDir = process.env.VDL_AUTH_DIR;
 const realFfmpeg = process.env.VDL_FFMPEG;
 
 let routes: Route[] = [];
@@ -33,6 +34,7 @@ beforeEach(() => {
   tmpRoot = mkdtempSync(join(tmpdir(), 'vdacc-ne-'));
   outDir = join(tmpRoot, 'out');
   process.env.LOCALAPPDATA = tmpRoot;
+  process.env.VDL_AUTH_DIR = join(tmpRoot, 'vdl', 'auth');
   process.env.VDL_FFMPEG = join(tmpRoot, 'no-such-ffmpeg');
   routes = [];
   globalThis.fetch = (async (input: any, init?: RequestInit) => {
@@ -48,6 +50,8 @@ afterEach(() => {
   globalThis.fetch = realFetch;
   if (realLocalAppData === undefined) delete process.env.LOCALAPPDATA;
   else process.env.LOCALAPPDATA = realLocalAppData;
+  if (realAuthDir === undefined) delete process.env.VDL_AUTH_DIR;
+  else process.env.VDL_AUTH_DIR = realAuthDir;
   if (realFfmpeg === undefined) delete process.env.VDL_FFMPEG;
   else process.env.VDL_FFMPEG = realFfmpeg;
   rmSync(tmpRoot, { recursive: true, force: true });

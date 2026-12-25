@@ -10,6 +10,7 @@
  * 未验证项见文件末尾「未做」。
  */
 import { operationState, scopedOperation } from '../core/operation';
+import { authDir } from '../core/paths';
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, rmSync, statSync, unlinkSync,
   writeFileSync } from 'node:fs';
@@ -96,7 +97,7 @@ interface CredentialState { cred: Credential | null; expired: boolean }
  * 返回值只用于请求参数，不打印、不入日志。
  */
 function loadCredential(): CredentialState {
-  const file = join(process.env.LOCALAPPDATA || '', 'vdl', 'auth', 'qq.json');
+  const file = join(authDir(), 'qq.json');
   if (!existsSync(file)) return { cred: null, expired: false };
   try {
     const state = JSON.parse(readFileSync(file, 'utf8'));

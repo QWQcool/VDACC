@@ -1,13 +1,14 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { VdlError } from './errors';
 import { checkDirTemplate, checkFileTemplate } from './naming';
+import { appDataDir } from './paths';
 import { writeJsonAtomic } from './storage';
 import type { Config, TranscribeConfig } from './types';
 export type { Config, TranscribeConfig } from './types';
 
-export const configPath = () => join(process.env.LOCALAPPDATA || join(homedir(), '.local', 'share'), 'vdl', 'config.json');
+export const configPath = () => join(appDataDir(), 'config.json');
 
 function validateTranscribe(value: unknown, allowTranscribe: boolean): TranscribeConfig {
   if (!allowTranscribe) {

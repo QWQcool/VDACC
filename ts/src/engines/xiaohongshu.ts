@@ -29,6 +29,7 @@ import { report } from '../core/progress';
 import { throttle } from '../core/rate';
 import { shopSelection } from '../core/shop_selection';
 import { saveCover } from '../core/sidecar';
+import { authDir } from '../core/paths';
 import { mediaSource, type DownloadOptions, type ProbeResult } from '../core/types';
 import {
   buildNoteMetadata, extractNoteId, extractXhsImages, extractXhsVideoStreams,
@@ -44,10 +45,6 @@ export {
 };
 
 const REFERER = XHS_REFERER;
-
-function authDir(): string {
-  return process.env.VDL_AUTH_DIR || join(process.env.LOCALAPPDATA || '', 'vdl', 'auth');
-}
 
 /** 读取本地可选小红书 cookie（仅域名匹配且未过期），没有时按匿名访问。 */
 function xhsCookieHeader(url: URL): string {

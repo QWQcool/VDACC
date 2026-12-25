@@ -26,9 +26,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\setup.ps1
 
 安装完成后**重新打开终端**（旧窗口不会刷新 PATH）。只检查不安装可加 `-SkipInstall`；需要运行归档 Python 版加 `-WithLegacy`。
 
+### 1b. 环境准备（macOS / Linux）
+
+```bash
+bash scripts/setup.sh
+```
+
+脚本会检测或安装 Bun 1.4.4、检查 `ffmpeg`（macOS 有 Homebrew 时自动安装，Linux 打印对应包管理器命令）、安装 `ts/` 依赖并运行 `doctor`。只检查不安装可加 `--skip-install`。
+
 ### 2. 登录凭据（可选）
 
-游客档免登录即可使用；获取 B 站 1080P+/4K/字幕/弹幕、网易云无损或 QQ 音乐会员档时按需登录（凭据仅存 `%LOCALAPPDATA%\vdl\auth\`，不读取日常浏览器 cookie）：
+游客档免登录即可使用；获取 B 站 1080P+/4K/字幕/弹幕、网易云无损或 QQ 音乐会员档时按需登录（凭据仅存 Windows `%LOCALAPPDATA%\vdl\auth\` 或 macOS/Linux `~/.local/share/vdl/auth/`，不读取日常浏览器 cookie）：
 
 ```bash
 bun ts/src/cli.ts auth bilibili --qr          # B 站免浏览器扫码登录

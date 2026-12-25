@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { networkInterfaces } from 'node:os';
 import { dirname, join, normalize, resolve } from 'node:path';
@@ -45,7 +45,8 @@ import {
 import { QR_SITES, logoutSite as qrLogout, qrGenerate, qrPoll, type QrSite } from './auth_qr';
 import { renewStatus } from './auth_renew';
 import { fetchCollection, parseCollectionTarget } from './engines/bilibili_collection';
-import { componentPath, genericInstalled, getGeneric, probeGeneric } from './engines/generic';
+import { findChromiumBrowser, revealCommand } from './core/paths';
+import { componentPath, genericInstalled, getGeneric, probeGeneric, ytdlpAssetName } from './engines/generic';
 import { MUSIC_SITES, shopImageFields, type Batch, type BatchRetryMode, type DownloadOptions, type Job, type ProbeResult } from './core/types';
 import { buildArtifacts, refreshArtifacts } from './core/artifacts';
 import { applyTranscribeHook } from './core/transcribe';
@@ -967,10 +968,11 @@ export function startServer(opts: ServeOptions = {}) {
         const sumsRes = await fetch(base + 'SHA2-256SUMS');
         if (!sumsRes.ok) throw new Error(`校验和下载失败 HTTP ${sumsRes.status}`);
         const sums = await sumsRes.text();
-        const expected = pickSha256For(sums, 'yt-dlp.exe');
-        if (!expected) throw new Error('官方校验和里没有 yt-dlp.exe');
+        const asset = ytdlpAssetName();
+        const expected = pickSha256For(sums, asset);
+        if (!expected) throw new Error(`官方校验和里没有 ${asset}`);
 
-        const res = await fetch(base + 'yt-dlp.exe');
+        const res = await fetch(base + asset);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const buf = Buffer.from(await res.arrayBuffer());
         const actual = createHash('sha256').update(buf).digest('hex');
@@ -984,6 +986,7 @@ export function startServer(opts: ServeOptions = {}) {
         await Bun.write(tmp, buf);
         const { renameSync } = await import('node:fs');
         renameSync(tmp, target);
+        if (process.platform !== 'win32') chmodSync(target, 0o755);
         saveConfig({ allowGeneric: true, ytdlpSha256: actual });
         return json({
           ok: true, installed: true, verified: true,
@@ -1472,7 +1475,15 @@ export function startServer(opts: ServeOptions = {}) {
       if (!target) {
         return json({ ok: false, error: { code: 'bad_input', message: '路径不在输出目录内' } }, 400);
       }
-      spawn('explorer.exe', ['/select,', target], { detached: true, stdio: 'ignore' }).unref();
+      const isDir = statSync(target).isDirectory();
+      const { command, args } = revealCommand(target, isDir);
+      try {
+        const proc = spawn(command, args, { detached: true, stdio: 'ignore' });
+        proc.on('error', () => { /* 无桌面环境或缺少 xdg-open 时不拖垮服务 */ });
+        proc.unref();
+      } catch {
+        // 忽略启动失败
+      }
       return json({ ok: true });
     }
 
@@ -1524,48 +1535,44 @@ export function startServer(opts: ServeOptions = {}) {
  * 2026-11-29：默认浏览器常常是 Firefox，而界面（Vue 3 + 一堆 fetch 流）只在 Chromium
  * 内核上验证过，所以开着 Firefox 时行为会莫名其妙。默认改成 Edge。
  */
-function findEdge(): string | undefined {
-  const roots = [process.env['ProgramFiles(x86)'], process.env.ProgramFiles].filter(Boolean) as string[];
-  for (const root of roots) {
-    const exe = join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe');
-    if (existsSync(exe)) return exe;
-  }
-  return undefined;
-}
-
-/**
- * 打开界面。**默认用 Edge**，不再走系统默认浏览器。
- *
- * 用环境变量 `VDL_BROWSER` 可以改：
- *   - `default`        回退系统默认浏览器（Firefox 等）
- *   - 一个可执行文件路径（如 Chrome 的 `chrome.exe`）
- *
- * 用 `spawn(exe, [url])` 而不是 `start msedge`：不经过 cmd 的引号解析，
- * 而且 Edge 已开着时会在现有实例里开新标签（Chromium 单例机制）。
- * 打开失败不致命——地址已经打印在控制台，复制粘贴照样能用。
- */
 export function openBrowser(url: string) {
   const pref = (process.env.VDL_BROWSER || '').trim();
   if (process.platform === 'win32') {
-    const exe = pref === 'default' ? '' : (pref || findEdge() || '');
+    const exe = pref === 'default' ? '' : (findChromiumBrowser() || '');
     if (exe && existsSync(exe)) {
       try {
-        spawn(exe, [url], { detached: true, stdio: 'ignore' }).unref();
+        const proc = spawn(exe, [url], { detached: true, stdio: 'ignore' });
+        proc.on('error', () => { /* 忽略启动失败 */ });
+        proc.unref();
         return;
       } catch {
         // 落到系统默认浏览器
       }
     }
     try {
-      spawn('cmd.exe', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' }).unref();
+      const proc = spawn('cmd.exe', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' });
+      proc.on('error', () => { /* 忽略启动失败 */ });
+      proc.unref();
     } catch {
       // 忽略
     }
     return;
   }
+  if (pref && pref !== 'default' && existsSync(pref)) {
+    try {
+      const proc = spawn(pref, [url], { detached: true, stdio: 'ignore' });
+      proc.on('error', () => { /* 忽略启动失败 */ });
+      proc.unref();
+      return;
+    } catch {
+      // 回退系统默认打开命令
+    }
+  }
   const [cmd, args]: [string, string[]] = process.platform === 'darwin' ? ['open', [url]] : ['xdg-open', [url]];
   try {
-    spawn(cmd, args, { detached: true, stdio: 'ignore' }).unref();
+    const proc = spawn(cmd, args, { detached: true, stdio: 'ignore' });
+    proc.on('error', () => { /* 无桌面环境或缺少 xdg-open 时静默跳过 */ });
+    proc.unref();
   } catch {
     // 忽略
   }

@@ -2,12 +2,10 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { authDir } from './core/paths';
 import { SITES as SITES_RAW } from './auth-sites.mjs';
 
-const BASE = join(process.env.LOCALAPPDATA || '', 'vdl');
-// VDL_AUTH_DIR 只用于测试/冒烟隔离：默认仍是用户目录。
-// 没有这个开关时，对着运行中的服务点一次"退出登录"就会删掉真人凭据（本轮踩过）。
-const AUTH = process.env.VDL_AUTH_DIR || join(BASE, 'auth');
+// 凭据目录每次动态解析：兼容测试隔离覆盖 `VDL_AUTH_DIR` / `LOCALAPPDATA` / `XDG_DATA_HOME`。
 
 /**
  * 站点表来自 `auth-sites.mjs`（唯一来源）——登录由 `auth-node.mjs` 用 node 跑，
@@ -41,8 +39,9 @@ export function authErrorOf(site: string): AuthError | null {
 
 export function status() {
   const rows = [];
+  const dir = authDir();
   for (const [site, info] of Object.entries(SITES)) {
-    const file = join(AUTH, `${site}.json`);
+    const file = join(dir, `${site}.json`);
     let cookies = 0;
     let updatedAt = 0;
     let loggedIn = false;
@@ -68,8 +67,9 @@ export function status() {
 export function clear(site: string) {
   const info = SITES[site];
   if (!info) throw new Error(`不认识这个站点: ${site}`);
+  const dir = authDir();
   for (const file of [`${site}.json`, `${site}.cookies.txt`]) {
-    const path = join(AUTH, file);
+    const path = join(dir, file);
     if (existsSync(path)) unlinkSync(path);
   }
   return true;
@@ -150,7 +150,7 @@ const CHECKS: Record<string, {
 
 /** 从 storage_state 里拼本站未过期 cookie；值只用于请求头，不打印。 */
 function cookieHeader(site: string): string {
-  const file = join(AUTH, `${site}.json`);
+  const file = join(authDir(), `${site}.json`);
   if (!existsSync(file)) return '';
   try {
     const state = JSON.parse(readFileSync(file, 'utf8'));
@@ -187,7 +187,7 @@ export async function verify(): Promise<VerifyRow[]> {
 export async function login(site: string, timeoutMs = 300000) {
   const info = SITES[site];
   if (!info) throw new Error(`不认识这个站点: ${site}`);
-  mkdirSync(AUTH, { recursive: true });
+  mkdirSync(authDir(), { recursive: true });
 
   // 真正的浏览器操作放在 auth-node.mjs，必须由 **node** 执行，不能用 bun。
   // 2026-11-10 实测（同机同版本 Edge 157）：node 下 connectOverCDP 成功、goto 拿到

@@ -7,13 +7,13 @@
  * 3. 参数优先级：单次请求显式传入 > 预设 > 全局 `config.json` 模板默认值。
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import { normalizeSubtitleOptions, transcribeLanguage, wantsSubtitles } from './bili_options';
 import { loadConfig } from './config';
 import { VdlError } from './errors';
 import { assertDirTemplate, assertFileTemplate } from './output_path';
+import { appDataDir } from './paths';
 import { writeJsonAtomic } from './storage';
 import type { Config, DownloadOptions, DownloadPreset, SubtitleFormat } from './types';
 
@@ -74,7 +74,7 @@ export const BUILTIN_PRESETS: readonly DownloadPreset[] = Object.freeze([
 const BUILTIN_MAP = new Map<string, DownloadPreset>(BUILTIN_PRESETS.map((p) => [p.id, p]));
 
 export const presetsPath = () =>
-  process.env.VDL_PRESETS_FILE || join(process.env.LOCALAPPDATA || join(homedir(), '.local', 'share'), 'vdl', 'presets.json');
+  process.env.VDL_PRESETS_FILE || join(appDataDir(), 'presets.json');
 
 function validatePreset(raw: unknown): DownloadPreset {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
