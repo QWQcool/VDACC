@@ -589,14 +589,23 @@ export function startServer(opts: ServeOptions = {}) {
     }
 
     if (path === '/api/health') {
+      const cfg = loadConfig();
       return json({
         // 与根 package.json / ts/package.json 保持一致（server 要能单独编译成 exe，不读文件）
         ok: true, version: '4.2.0', schema: 2, outDir: OUT,
         jobs: order.length, engine: 'ts',
-        theme: (loadConfig().theme || 'light'),
+        theme: (cfg.theme || 'light'),
         limitRate: currentLimitBytesPerSec(),
         // qrSites 决定「登录」按钮走扫码弹层还是走电脑上的 Edge。
-        capabilities: { qrSites: QR_SITES, musicSearch: MUSIC_SITES, historyReuse: true, batches: true, read: true },
+        capabilities: {
+          qrSites: QR_SITES,
+          musicSearch: MUSIC_SITES,
+          historyReuse: true,
+          batches: true,
+          read: true,
+          library: true,
+          transcribe: Boolean(cfg.transcribe?.enabled && cfg.transcribe?.command),
+        },
         warnings: persistenceWarning ? [persistenceWarning] : [],
       });
     }

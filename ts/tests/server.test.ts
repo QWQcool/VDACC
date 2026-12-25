@@ -76,6 +76,8 @@ describe('服务端安全边界', () => {
   test('音乐搜索按能力开放，拒绝未授权请求和非法页码', async () => {
     const health = await (await authed('/api/health')).json() as any;
     expect(health.capabilities.musicSearch).toEqual(['netease', 'qq', 'kuwo', 'kugou']);
+    expect(health.capabilities.library).toBe(true);
+    expect(health.capabilities.transcribe).toBe(false);
     const options = { method: 'POST', body: JSON.stringify({ query: '歌名', page: 0 }) };
     expect((await fetch(BASE + '/api/search', options)).status).toBe(401);
     const response = await authed('/api/search', options);
@@ -386,5 +388,38 @@ describe('队列持久化与事件重连', () => {
     expect(list.length).toBe(0);
     const stored = JSON.parse(readFileSync(join(TMP, 'jobs.json'), 'utf8')).jobs;
     expect(stored.length).toBe(0);
+  });
+
+  test('首页暴露素材库、批量链接与元数据入口标记', async () => {
+    const html = await (await fetch(`${BASE}/`)).text();
+    expect(html).toContain('data-testid="nav-library"');
+    expect(html).toContain('data-testid="toggle-batch-urls"');
+    expect(html).toContain('data-testid="metadata-switch"');
+    expect(html).toContain('data-testid="reader-dialog"');
+  });
+
+  test('本机配置开启外置转写时 health 如实报告，且 PATCH /api/settings 仍拒绝远程改写', async () => {
+    const cfgDir = join(TMP, 'user', 'vdl');
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgFile = join(cfgDir, 'config.json');
+    const prev = (() => { try { return readFileSync(cfgFile, 'utf8'); } catch { return null; } })();
+    try {
+      writeFileSync(cfgFile, JSON.stringify({
+        transcribe: { enabled: true, command: 'whisper-cli' },
+      }));
+      const health = await (await authed('/api/health')).json() as any;
+      expect(health.capabilities.transcribe).toBe(true);
+
+      const patch = await authed('/api/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transcribe: { enabled: false, command: 'evil' } }),
+      });
+      expect(patch.status).toBe(400);
+      expect(await patch.json()).toMatchObject({ ok: false, error: { code: 'bad_input' } });
+    } finally {
+      if (prev === null) rmSync(cfgFile, { force: true });
+      else writeFileSync(cfgFile, prev);
+    }
   });
 });

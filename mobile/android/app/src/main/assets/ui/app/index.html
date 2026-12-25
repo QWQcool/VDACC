@@ -21,7 +21,7 @@
 
         <div class="nav-group">
           <div class="nav-label">Workspace</div>
-          <a class="nav-item on" href="#probe">
+          <a class="nav-item" :class="{ on: activeTab === 'probe' }" href="#probe" @click.prevent="switchTab('probe')">
             <span class="ico">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
                 <circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>
@@ -29,7 +29,17 @@
             </span>
             <span class="txt">{{ t('probe') }}</span>
           </a>
-          <a class="nav-item" href="#jobs">
+          <button v-if="librarySupported" type="button" class="nav-item" :class="{ on: activeTab === 'library' }"
+                  data-testid="nav-library" @click="switchTab('library')">
+            <span class="ico">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
+                <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
+              </svg>
+            </span>
+            <span class="txt">{{ t('library') }}</span>
+          </button>
+          <a class="nav-item" href="#jobs" @click.prevent="jumpToJobs">
             <span class="ico">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
                 <path d="M4 6h16M4 12h16M4 18h10"/>
@@ -68,10 +78,14 @@
       <main class="main">
         <header class="topbar">
           <div>
-            <h1>{{ t('probe') }}</h1>
-            <div class="en">MEDIA PROBE</div>
+            <h1>{{ t(activeTab === 'library' ? 'library' : 'probe') }}</h1>
+            <div class="en">{{ activeTab === 'library' ? 'LOCAL LIBRARY' : 'MEDIA PROBE' }}</div>
           </div>
           <span class="spacer"></span>
+          <button v-if="librarySupported" type="button" class="btn ghost sm mobile-nav-btn"
+                  @click="switchTab(activeTab === 'library' ? 'probe' : 'library')">
+            {{ t(activeTab === 'library' ? 'probe' : 'library') }}
+          </button>
           <span class="pill" v-if="connected"><span class="dot"></span>{{ t('connected') }}</span>
           <span class="badge neutral" v-else role="status">{{ t(reconnecting ? 'reconnecting' : 'offline') }}</span>
           <button class="icon-btn" @click="toggleLang" :title="t('lang')">{{ lang === 'zh' ? 'EN' : '中' }}</button>
@@ -80,24 +94,79 @@
         </header>
 
         <div class="content">
-          <div class="col">
+          <div class="col" v-show="activeTab === 'probe'">
 
             <!-- 输入 -->
             <section class="card" id="probe">
               <div class="card-head">
-                <h2>{{ t(searchOpen ? 'musicSearch' : 'sources') }}</h2>
+                <h2>{{ t(batchMode ? 'batchUrls' : (searchOpen ? 'musicSearch' : 'sources')) }}</h2>
                 <span class="spacer"></span>
-                <button v-if="musicSites.length" class="btn ghost sm" data-testid="toggle-search"
-                        :disabled="busy || searchBusy || submitting" @click="searchOpen = !searchOpen">
+                <button v-if="batchesSupported" type="button" class="btn ghost sm" data-testid="toggle-batch-urls"
+                        :disabled="busy || searchBusy || submitting" @click="toggleBatchMode">
+                  {{ t(batchMode ? 'sources' : 'batchUrls') }}
+                </button>
+                <button v-if="musicSites.length" type="button" class="btn ghost sm" data-testid="toggle-search"
+                        :disabled="busy || searchBusy || submitting" @click="toggleSearchMode">
                   {{ t(searchOpen ? 'sources' : 'musicSearch') }}
                 </button>
               </div>
 
-              <label class="check-option" v-if="historyReuse && !searchOpen">
+              <label class="check-option" v-if="historyReuse && !searchOpen && !batchMode">
                 <input type="checkbox" v-model="forceCheck" data-testid="force-check">
                 {{ t('forceCheck') }}
               </label>
-              <template v-if="searchOpen">
+              <template v-if="batchMode">
+                <textarea class="input batch-textarea" data-testid="batch-urls-input" v-model="batchUrlsText"
+                          :placeholder="t('batchUrlsPlaceholder')" :disabled="batchPreviewBusy || submitting"></textarea>
+                <div class="batch-urls-actions">
+                  <label class="check-option">
+                    <input type="checkbox" v-model="batchUrlsOnlyNew">
+                    {{ t('onlyNew') }}
+                  </label>
+                  <label class="check-option">
+                    <input type="checkbox" v-model="withMetadata">
+                    {{ t('saveMetadata') }}
+                  </label>
+                  <label class="check-option" v-if="transcribeSupported">
+                    <input type="checkbox" v-model="withTranscribe">
+                    {{ t('transcribeOption') }}
+                  </label>
+                  <span style="flex:1"></span>
+                  <select class="input" v-if="presets.length" v-model="selectedPreset" @change="onPresetChange"
+                          style="width:auto;max-width:220px;height:36px;padding:0 10px;font-size:12px">
+                    <option value="">{{ t('presetNone') }}</option>
+                    <option v-for="p in presets" :key="p.id" :value="p.id">{{ p.name }} ({{ p.id }})</option>
+                  </select>
+                  <button type="button" class="btn ghost sm" data-testid="batch-urls-preview"
+                          :disabled="batchPreviewBusy || submitting || !parsedBatchUrls.length" @click="previewBatchUrls">
+                    {{ batchPreviewBusy ? t('probing') : t('batchPreview') }}
+                  </button>
+                  <button type="button" class="btn primary sm" data-testid="batch-urls-submit"
+                          :disabled="batchPreviewBusy || submitting || !parsedBatchUrls.length" @click="submitBatchUrls">
+                    {{ t('batchSubmitNow') }} ({{ parsedBatchUrls.length }})
+                  </button>
+                </div>
+                <div class="batch-preview-box" v-if="batchUrlsPreview" data-testid="batch-urls-preview-box">
+                  <div>
+                    <strong>{{ t('batchPrevTitle') }}</strong> ·
+                    {{ batchUrlsPreview.selectedTotal ?? batchUrlsPreview.items?.length ?? 0 }}
+                    <template v-if="batchUrlsPreview.onlyNew">
+                      （{{ t('batchPreviewSummary') }}：{{ batchUrlsPreview.items?.length || 0 }} / {{ batchUrlsPreview.archivedSkipped || 0 }}）
+                    </template>
+                    <span v-if="batchUrlsPreview.onlyNew && !(batchUrlsPreview.items?.length)"> · {{ t('batchUpToDate') }}</span>
+                  </div>
+                  <div class="list" v-if="batchUrlsPreview.items?.length">
+                    <div class="list-row" v-for="it in batchUrlsPreview.items.slice(0, 20)" :key="it.index">
+                      <span class="idx">#{{ it.index }}</span>
+                      <span class="name" :title="it.title || it.url">{{ it.title || it.url }}</span>
+                    </div>
+                  </div>
+                  <div class="help" v-if="(batchUrlsPreview.items?.length || 0) > 20" style="margin-top:6px">
+                    {{ batchUrlsPreview.items.length - 20 }} {{ t('batchMore') }}
+                  </div>
+                </div>
+              </template>
+              <template v-if="searchOpen && !batchMode">
                 <form class="probe-row music-query" @submit.prevent="searchMusic(1)">
                   <input class="input" data-testid="search-query" v-model="searchQuery" maxlength="120"
                          :placeholder="t('songQuery')" :disabled="searchBusy">
@@ -138,7 +207,7 @@
                 </template>
               </template>
 
-              <div class="probe-row" v-show="!searchOpen">
+              <div class="probe-row" v-show="!searchOpen && !batchMode">
                 <input class="input" data-testid="source-input" v-model="url" :placeholder="t('placeholder')" @keyup.enter="probe">
                 <button class="btn ghost" data-testid="inspect-bili" v-if="canInspectBili"
                         :disabled="busy || submitting" @click="inspectBili">{{ t('inspectSubs') }}</button>
@@ -147,7 +216,7 @@
                 </button>
               </div>
 
-              <div class="platform-row" v-show="!searchOpen">
+              <div class="platform-row" v-show="!searchOpen && !batchMode">
                 <span class="plat bili"><i></i>B站</span>
                 <span class="plat"><i></i>抖音</span>
                 <span class="plat bili"><i></i>小红书</span>
@@ -157,11 +226,11 @@
                 <span class="plat"><i></i>m3u8 / 直链</span>
               </div>
 
-              <p v-show="!searchOpen" class="section-label" style="margin:12px 0 0;letter-spacing:0">{{ t('hint') }}</p>
+              <p v-show="!searchOpen && !batchMode" class="section-label" style="margin:12px 0 0;letter-spacing:0">{{ t('hint') }}</p>
             </section>
 
             <!-- 空状态 -->
-            <section class="card empty-state" v-if="!searchOpen && !result && !album">
+            <section class="card empty-state" v-if="!searchOpen && !batchMode && !result && !album && !collection">
               <div class="ico">◎</div>
               <div>
                 <h2>{{ t('emptyTitle') }}</h2>
@@ -215,6 +284,10 @@
                         @click="loadMoreTracks">
                   {{ loadingMore ? t('loadingMore') : t('loadMore') }}
                 </button>
+                <button class="btn ghost sm" v-if="batchesSupported" :disabled="listOnlyNewBusy || submitting"
+                        @click="previewListOnlyNew(album.kind === 'playlist' ? 'playlist' : 'album')">
+                  {{ listOnlyNewBusy ? t('probing') : t('onlyNewPreview') }}
+                </button>
                 <span style="flex:1"></span>
                 <select class="input" v-if="presets.length" v-model="selectedPreset" @change="onPresetChange"
                         style="width:auto;max-width:220px;height:36px;padding:0 10px;font-size:12px">
@@ -224,6 +297,19 @@
                 <button class="btn primary" data-testid="download" :disabled="!checkedTracks.length || busy || submitting" @click="download">
                   {{ t('download') }} ({{ checkedTracks.length }})
                 </button>
+              </div>
+              <div class="batch-preview-box" v-if="listOnlyNewPreview && listOnlyNewPreview.scope === 'album'">
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                  <span>
+                    {{ t('batchPreviewSummary') }}：<strong>{{ listOnlyNewPreview.items?.length || 0 }}</strong> / {{ listOnlyNewPreview.archivedSkipped || 0 }}
+                    <template v-if="!(listOnlyNewPreview.items?.length)"> · {{ t('batchUpToDate') }}</template>
+                  </span>
+                  <span style="flex:1"></span>
+                  <button v-if="listOnlyNewPreview.items?.length" type="button" class="btn primary sm"
+                          :disabled="submitting" @click="submitListOnlyNew(listOnlyNewPreview.kind)">
+                    {{ t('onlyNewSync') }} ({{ listOnlyNewPreview.items.length }})
+                  </button>
+                </div>
               </div>
             </section>
 
@@ -259,10 +345,14 @@
                   <span class="badge fail" v-else-if="it.state === 'private'">{{ t('collPrivate') }}</span>
                 </div>
               </div>
-              <div style="display:flex;gap:8px;margin-top:14px;justify-content:flex-end;align-items:center">
+              <div style="display:flex;gap:8px;margin-top:14px;justify-content:flex-end;align-items:center;flex-wrap:wrap">
                 <span class="num" v-if="collectionMore">{{ t('loadingMore') }}</span>
                 <button class="btn ghost sm" v-if="collection.hasMore" :disabled="collectionMore"
                         @click="loadMoreCollection">{{ t('collLoadMore') }}</button>
+                <button class="btn ghost sm" v-if="batchesSupported" :disabled="listOnlyNewBusy || submitting"
+                        @click="previewListOnlyNew('collection')">
+                  {{ listOnlyNewBusy ? t('probing') : t('onlyNewPreview') }}
+                </button>
                 <select class="input" v-if="presets.length" v-model="selectedPreset" @change="onPresetChange"
                         style="width:auto;max-width:220px;height:36px;padding:0 10px;font-size:12px">
                   <option value="">{{ t('presetNone') }}</option>
@@ -272,6 +362,19 @@
                         @click="downloadCollection">
                   {{ t('download') }} ({{ collectionChecked.length }})
                 </button>
+              </div>
+              <div class="batch-preview-box" v-if="listOnlyNewPreview && listOnlyNewPreview.scope === 'collection'">
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                  <span>
+                    {{ t('batchPreviewSummary') }}：<strong>{{ listOnlyNewPreview.items?.length || 0 }}</strong> / {{ listOnlyNewPreview.archivedSkipped || 0 }}
+                    <template v-if="!(listOnlyNewPreview.items?.length)"> · {{ t('batchUpToDate') }}</template>
+                  </span>
+                  <span style="flex:1"></span>
+                  <button v-if="listOnlyNewPreview.items?.length" type="button" class="btn primary sm"
+                          :disabled="submitting" @click="submitListOnlyNew('collection')">
+                    {{ t('onlyNewSync') }} ({{ listOnlyNewPreview.items.length }})
+                  </button>
+                </div>
               </div>
             </section>
 
@@ -321,6 +424,10 @@
                   <div v-if="isBatch && batchesSupported" class="batch-range">
                     <input class="input" v-model="partRangeInput" :placeholder="t('partRange')" @keyup.enter="applyPartRange">
                     <button type="button" class="btn ghost sm" @click="applyPartRange">{{ t('applyRange') }}</button>
+                    <label class="check-option" style="padding:0 4px">
+                      <input type="checkbox" v-model="batchOnlyNew" data-testid="only-new-switch">
+                      {{ t('onlyNewSync') }}
+                    </label>
                   </div>
                   <span class="num" v-if="estimated" style="margin-left:auto">{{ t('estimated') }} {{ size(estimated) }}</span>
                 </div>
@@ -443,38 +550,46 @@
 
               <div class="divider"></div>
 
-              <!-- 附属开关（图集与商城没有字幕/弹幕/封面这些产物，整行不显示） -->
-              <div v-if="!hasGallery" style="display:flex;align-items:center;gap:18px;flex-wrap:wrap">
+              <!-- 附属开关（图集与商城没有字幕/弹幕/封面这些产物，但仍可保存 metadata.json） -->
+              <div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap">
                 <span class="section-label">{{ t('sidecars') }}</span>
-                <label class="switch" v-if="result.media.thumbnail && ['douyin', 'bilibili', 'xiaohongshu'].includes(result.platform)">
+                <label class="switch" v-if="!hasGallery && result.media.thumbnail && ['douyin', 'bilibili', 'xiaohongshu'].includes(result.platform)">
                   <input type="checkbox" v-model="withCover" @change="applySidecarsToAll('cover')">
                   <span class="track"></span>{{ t('cover') }}
                 </label>
-                <label class="switch" v-if="result.platform === 'bilibili'">
+                <label class="switch" v-if="!hasGallery && result.platform === 'bilibili'">
                   <input type="checkbox" v-model="withSubs" @change="persistSidecars('subs')">
                   <span class="track"></span>{{ t('subs') }}
                 </label>
-                <label class="switch" v-if="result.platform === 'bilibili'">
+                <label class="switch" v-if="!hasGallery && result.platform === 'bilibili'">
                   <input type="checkbox" v-model="withDanmaku" @change="persistSidecars('danmaku')">
                   <span class="track"></span>{{ t('danmaku') }}
                 </label>
-                <label class="switch" v-if="result.platform === 'bilibili' && canEmbedChapters && qualityFormats.length">
+                <label class="switch" v-if="!hasGallery && result.platform === 'bilibili' && canEmbedChapters && qualityFormats.length">
                   <input type="checkbox" v-model="withChapters">
                   <span class="track"></span>{{ t('embedChapters') }}
                 </label>
-                <span class="help" v-if="result.media.chapters?.length">{{ t('chapterCount') }} {{ result.media.chapters.length }}</span>
-                <span class="help" v-else-if="withChapters && result.media.chapterReason">{{ result.media.chapterReason }}</span>
+                <label class="switch" v-if="librarySupported || batchesSupported">
+                  <input type="checkbox" v-model="withMetadata" data-testid="metadata-switch">
+                  <span class="track"></span>{{ t('saveMetadata') }}
+                </label>
+                <label class="switch" v-if="!hasGallery && transcribeSupported">
+                  <input type="checkbox" v-model="withTranscribe" data-testid="transcribe-switch">
+                  <span class="track"></span>{{ t('transcribeOption') }}
+                </label>
+                <span class="help" v-if="!hasGallery && result.media.chapters?.length">{{ t('chapterCount') }} {{ result.media.chapters.length }}</span>
+                <span class="help" v-else-if="!hasGallery && withChapters && result.media.chapterReason">{{ result.media.chapterReason }}</span>
                 <!-- 网易云：歌词随音频自动保存，这里只控制要不要翻译 -->
-                <label class="switch" v-if="result.platform === 'netease'">
+                <label class="switch" v-if="!hasGallery && result.platform === 'netease'">
                   <input type="checkbox" v-model="withLyricsTranslate" @change="persistSidecars">
                   <span class="track"></span>{{ t('lyricsTranslate') }}
                 </label>
-                <span class="help" v-if="result.platform === 'netease'">{{ t('lyricsAuto') }}</span>
+                <span class="help" v-if="!hasGallery && result.platform === 'netease'">{{ t('lyricsAuto') }}</span>
                 <span class="section-label" style="letter-spacing:0"
-                      v-if="result.platform === 'bilibili' && (withSubs || withDanmaku)">
+                      v-if="!hasGallery && result.platform === 'bilibili' && (withSubs || withDanmaku)">
                   {{ t('sidecarHint') }}
                 </span>
-                <span class="help" v-if="result.platform === 'bilibili'">{{ t('sidecarsAll') }}</span>
+                <span class="help" v-if="!hasGallery && result.platform === 'bilibili'">{{ t('sidecarsAll') }}</span>
               </div>
 
               <!-- 警告（未登录/会员档被拒/试听） -->
@@ -599,6 +714,105 @@
                 </div>
               </div>
               </template>
+            </section>
+
+            <p v-if="message" class="msg">{{ message }}</p>
+          </div>
+
+          <!-- 本地素材库 -->
+          <div class="col" v-if="activeTab === 'library' && librarySupported" data-testid="library-view">
+            <section class="card">
+              <div class="card-head">
+                <h2>{{ t('library') }}</h2>
+                <span class="en">SQLITE FTS5</span>
+                <span class="spacer"></span>
+                <button type="button" class="btn ghost sm" data-testid="library-reindex"
+                        :disabled="libraryBusy" @click="reindexLocalLibrary">{{ t('libraryReindex') }}</button>
+              </div>
+              <form @submit.prevent="searchLocalLibrary(0)">
+                <div class="probe-row">
+                  <input class="input" data-testid="library-query" v-model="libraryQuery"
+                         :placeholder="t('libraryPlaceholder')" style="font-family:inherit">
+                  <button type="submit" class="btn primary" data-testid="library-search" :disabled="libraryBusy">
+                    {{ libraryBusy ? t('searching') : t('librarySearch') }}
+                  </button>
+                </div>
+                <div class="library-filters">
+                  <select class="input" v-model="libraryPlatform" :aria-label="t('musicPlatform')" @change="searchLocalLibrary(0)">
+                    <option value="">{{ t('libraryAllPlatforms') }}</option>
+                    <option value="bilibili">B站 / bilibili</option>
+                    <option value="douyin">抖音 / douyin</option>
+                    <option value="xiaohongshu">小红书 / xiaohongshu</option>
+                    <option value="netease">{{ t('site_netease') }}</option>
+                    <option value="qq">{{ t('site_qq') }}</option>
+                    <option value="kuwo">{{ t('site_kuwo') }}</option>
+                    <option value="kugou">{{ t('site_kugou') }}</option>
+                  </select>
+                  <select class="input" v-model="libraryKind" @change="searchLocalLibrary(0)">
+                    <option value="">{{ t('libraryAllKinds') }}</option>
+                    <option value="subtitle">{{ t('kind_subtitle') }}</option>
+                    <option value="note">{{ t('kind_note') }}</option>
+                    <option value="lyrics">{{ t('kind_lyrics') }}</option>
+                    <option value="metadata">{{ t('kind_metadata') }}</option>
+                    <option value="danmaku_xml">{{ t('kind_danmaku_xml') }}</option>
+                  </select>
+                  <input class="input" v-model="libraryAuthor" :placeholder="t('libraryAuthor')"
+                         @keyup.enter="searchLocalLibrary(0)">
+                </div>
+              </form>
+              <div class="library-summary">
+                <span>{{ t('libraryHint') }}</span>
+                <span style="flex:1"></span>
+                <span class="mono" v-if="libraryLoaded">{{ t('libraryTotal') }} {{ libraryTotal }} {{ t('libraryItems') }}</span>
+              </div>
+              <p v-if="libraryError" class="alert" role="status" style="margin-top:12px">{{ libraryError }}</p>
+            </section>
+
+            <section class="card" v-if="libraryLoaded">
+              <div v-if="!libraryItems.length" class="empty-state">
+                <div class="ico">◎</div>
+                <div>
+                  <h2>{{ t('libraryEmpty') }}</h2>
+                  <p>{{ t('libraryHint') }}</p>
+                </div>
+              </div>
+              <div v-else>
+                <article class="library-item" v-for="item in libraryItems"
+                         :key="item.platform + ':' + item.sourceId + ':' + (item.cid || 0)"
+                         data-testid="library-item">
+                  <div class="job-top">
+                    <span class="name">{{ item.title || item.sourceId }}</span>
+                    <span class="badge" :class="platformClass(item.platform)">{{ item.platform }}</span>
+                  </div>
+                  <div class="meta" style="margin-top:6px">
+                    <span v-if="item.author">{{ t('author') }} <b>{{ item.author }}</b></span>
+                    <span class="mono">{{ item.sourceId }}</span>
+                    <span class="mono" v-if="item.cid">CID {{ item.cid }}</span>
+                    <span class="mono" v-if="item.publishedAt || item.recordedAt">{{ formatLibraryDate(item.publishedAt || item.recordedAt) }}</span>
+                    <span class="badge neutral">{{ kindLabel(item.matchedKind) }}</span>
+                  </div>
+                  <p v-if="item.snippet" class="library-snippet">{{ item.snippet }}</p>
+                  <div class="library-artifacts" v-if="item.artifacts?.length">
+                    <span class="chip" v-for="(art, idx) in item.artifacts" :key="idx">
+                      {{ kindLabel(art.kind) }}<template v-if="art.language"> · {{ art.language }}</template><template v-if="art.ext"> · {{ art.ext.toUpperCase() }}</template> · {{ size(art.bytes) }}
+                    </span>
+                  </div>
+                  <div class="job-actions">
+                    <a v-if="item.sourceUrl" class="btn ghost sm" :href="item.sourceUrl" target="_blank" rel="noreferrer noopener">{{ t('openSource') }}</a>
+                    <button v-if="item.artifacts?.[0]?.path" type="button" class="btn ghost sm" @click="revealLibraryItem(item)">{{ t('reveal') }}</button>
+                    <button v-if="readableArtifactsOf(item).length" type="button" class="btn primary sm"
+                            data-testid="library-read-btn" @click="openReader(item)">{{ t('readText') }}</button>
+                  </div>
+                </article>
+
+                <div class="library-pages" v-if="libraryTotal > libraryLimit">
+                  <button type="button" class="btn ghost sm" :disabled="libraryBusy || libraryOffset <= 0"
+                          @click="searchLocalLibrary(Math.max(0, libraryOffset - libraryLimit))">{{ t('musicPrev') }}</button>
+                  <span class="mono">{{ Math.floor(libraryOffset / libraryLimit) + 1 }} / {{ Math.ceil(libraryTotal / libraryLimit) }}</span>
+                  <button type="button" class="btn ghost sm" :disabled="libraryBusy || !libraryHasMore"
+                          @click="searchLocalLibrary(libraryOffset + libraryLimit)">{{ t('musicNext') }}</button>
+                </div>
+              </div>
             </section>
 
             <p v-if="message" class="msg">{{ message }}</p>
@@ -767,7 +981,7 @@
 
           <div class="field" v-if="presets.length">
             <label>{{ t('presets') }}</label>
-            <div class="comp-row" v-for="p in presets" :key="p.id" style="flex-wrap:wrap">
+            <div class="comp-row preset-row" v-for="p in presets" :key="p.id" style="flex-wrap:wrap">
               <span class="name">{{ p.name }} <span class="mono" style="opacity:.7">({{ p.id }})</span></span>
               <span class="badge neutral" v-if="p.builtin">{{ t('presetBuiltin') }}</span>
               <button v-else class="btn ghost sm" :disabled="presetBusy" @click="removePreset(p.id)">
@@ -777,12 +991,27 @@
                 {{ [p.formatId ? `format=${p.formatId}` : '', p.dirTemplate ? `dir=${p.dirTemplate}` : '', p.fileTemplate ? `file=${p.fileTemplate}` : '', p.description || ''].filter(Boolean).join(' · ') }}
               </span>
             </div>
-            <div style="display:grid;gap:6px;margin-top:8px">
-              <input class="input mono" v-model="pId" :placeholder="t('presetId')">
-              <input class="input" v-model="pName" :placeholder="t('presetName')">
-              <input class="input mono" v-model="pFormat" :placeholder="t('presetFormat')">
-              <input class="input mono" v-model="pDirTemplate" :placeholder="t('presetDir')">
-              <input class="input mono" v-model="pFileTemplate" :placeholder="t('presetFile')">
+            <div class="preset-form">
+              <div class="sub-field">
+                <label>{{ t('presetIdLabel') }}</label>
+                <input class="input mono" v-model="pId" :placeholder="t('presetId')">
+              </div>
+              <div class="sub-field">
+                <label>{{ t('presetNameLabel') }}</label>
+                <input class="input" v-model="pName" :placeholder="t('presetName')">
+              </div>
+              <div class="sub-field">
+                <label>{{ t('presetFormatLabel') }}</label>
+                <input class="input mono" v-model="pFormat" :placeholder="t('presetFormat')">
+              </div>
+              <div class="sub-field">
+                <label>{{ t('presetDirLabel') }}</label>
+                <input class="input mono" v-model="pDirTemplate" :placeholder="t('presetDir')">
+              </div>
+              <div class="sub-field">
+                <label>{{ t('presetFileLabel') }}</label>
+                <input class="input mono" v-model="pFileTemplate" :placeholder="t('presetFile')">
+              </div>
               <div style="display:flex;align-items:center;gap:8px">
                 <span class="help">{{ t('presetsHelp') }}</span>
                 <span style="flex:1"></span>
@@ -790,6 +1019,16 @@
                   {{ t('presetSave') }}
                 </button>
               </div>
+            </div>
+          </div>
+
+          <div class="field" v-if="librarySupported">
+            <label>{{ t('transcribeStatus') }}</label>
+            <div class="comp-row preset-row">
+              <span class="name">whisper / faster-whisper</span>
+              <span class="badge" :class="transcribeSupported ? 'ok' : 'neutral'">
+                {{ transcribeSupported ? t('transcribeReady') : t('transcribeDisabled') }}
+              </span>
             </div>
           </div>
 
@@ -837,6 +1076,47 @@
             <!-- 扫码失败不能是死路：保留电脑上的 Edge 通道，否则用户只能去改配置 -->
             <button class="btn ghost sm" @click="fallbackToEdge">{{ t('qrFallbackEdge') }}</button>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 素材原文阅读器 -->
+    <div v-if="readerOpen" class="reader-scrim" @click.self="closeReader">
+      <div class="reader-box" role="dialog" aria-modal="true" data-testid="reader-dialog"
+           :aria-label="readerItem?.title || t('readerTitle')">
+        <div class="phead">
+          <span class="title">{{ readerItem?.title || t('readerTitle') }}</span>
+          <button type="button" class="btn ghost sm" :disabled="!readerCopyText" @click="copyReaderText">
+            {{ readerCopied ? t('readerCopied') : t('readerCopy') }}
+          </button>
+          <button type="button" class="icon-btn" :aria-label="t('close')" @click="closeReader">✕</button>
+        </div>
+        <div class="reader-tabs" v-if="readerArtifacts.length > 1">
+          <button v-for="(art, idx) in readerArtifacts" :key="idx" type="button" class="chip"
+                  :class="{ on: readerActiveIndex === idx }" @click="selectReaderArtifact(idx)">
+            {{ kindLabel(art.kind) }}<template v-if="art.language"> · {{ art.language }}</template><template v-if="art.ext"> · {{ art.ext.toUpperCase() }}</template>
+          </button>
+        </div>
+        <div class="reader-body">
+          <p v-if="readerError" class="alert" role="status">{{ readerError }}</p>
+          <p v-else-if="readerBusy && !readerCues.length && !readerText" class="help">{{ t('loadingMore') }}</p>
+          <div v-else-if="readerMode === 'cues' && readerCues.length">
+            <div class="cue-row" v-for="(cue, idx) in readerCues" :key="idx">
+              <a v-if="readerCueUrl(cue)" class="cue-time" :href="readerCueUrl(cue)" target="_blank" rel="noreferrer noopener">{{ cue.from }}</a>
+              <span v-else class="cue-time">{{ cue.from }}</span>
+              <span class="cue-text">{{ cue.content }}</span>
+            </div>
+          </div>
+          <pre v-else-if="readerText" class="reader-pre">{{ readerText }}</pre>
+          <p v-else class="help">{{ t('readerEmpty') }}</p>
+        </div>
+        <div class="reader-foot">
+          <span class="help mono" v-if="readerTotal">{{ readerMode === 'cues' ? readerCues.length : readerLoadedLines }} / {{ readerTotal }}</span>
+          <span style="flex:1"></span>
+          <button v-if="readerHasMore" type="button" class="btn ghost sm" :disabled="readerBusy" @click="loadMoreReader">
+            {{ readerBusy ? t('loadingMore') : t('readerLoadMore') }}
+          </button>
+          <button type="button" class="btn primary sm" @click="closeReader">{{ t('close') }}</button>
         </div>
       </div>
     </div>

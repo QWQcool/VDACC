@@ -122,6 +122,7 @@ python tools/verify_skill_ts.py dist/vdacc-mcp.zip      # 核验独立包 SHA256
 ## 文档导航
 
 - 协作红线与工程约定：[AGENTS.md](AGENTS.md)
+- 后续开发路线：[docs/ROADMAP.md](docs/ROADMAP.md)
 - 平台实测事实表：[docs/verified-facts.md](docs/verified-facts.md)
 - 版本变更记录：[docs/CHANGELOG.md](docs/CHANGELOG.md)
 - 独立包发布流程：[docs/RELEASE.md](docs/RELEASE.md)

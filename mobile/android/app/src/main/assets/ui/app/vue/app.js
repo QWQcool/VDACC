@@ -14,6 +14,50 @@ createApp({
 
     const url = ref(new URLSearchParams(location.search).get('url') || '');
     const musicSites = ref([]);
+    const activeTab = ref('probe');
+    const librarySupported = ref(false);
+    const transcribeSupported = ref(false);
+    const batchMode = ref(false);
+    const batchUrlsText = ref('');
+    const batchUrlsOnlyNew = ref(true);
+    const batchUrlsPreview = ref(null);
+    const batchPreviewBusy = ref(false);
+    const batchOnlyNew = ref(false);
+    const listOnlyNewPreview = ref(null);
+    const listOnlyNewBusy = ref(false);
+    const withMetadata = ref(false);
+    const withTranscribe = ref(false);
+    const libraryQuery = ref('');
+    const libraryPlatform = ref('');
+    const libraryKind = ref('');
+    const libraryAuthor = ref('');
+    const libraryItems = ref([]);
+    const libraryTotal = ref(0);
+    const libraryOffset = ref(0);
+    const libraryLimit = 20;
+    const libraryHasMore = ref(false);
+    const libraryBusy = ref(false);
+    const libraryLoaded = ref(false);
+    const libraryError = ref('');
+    const readerOpen = ref(false);
+    const readerItem = ref(null);
+    const readerArtifacts = ref([]);
+    const readerActiveIndex = ref(0);
+    const readerMode = ref('lines');
+    const readerCues = ref([]);
+    const readerText = ref('');
+    const readerTotal = ref(0);
+    const readerLoadedLines = ref(0);
+    const readerHasMore = ref(false);
+    const readerNextCursor = ref(null);
+    const readerBusy = ref(false);
+    const readerError = ref('');
+    const readerCopied = ref(false);
+    const parsedBatchUrls = computed(() => String(batchUrlsText.value || '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean)
+      .slice(0, 200));
     const searchOpen = ref(false);
     const searchQuery = ref('');
     const searchPlatform = ref('all');
@@ -385,6 +429,7 @@ createApp({
       collectionMore.value = false;
       if (!data.ok) { message.value = errorText(data); return; }
       if (page === 1) {
+        listOnlyNewPreview.value = null;
         collection.value = { ...data };
         collectionChecked.value = [];
         result.value = null;
@@ -424,32 +469,12 @@ createApp({
       if (submitting.value || !collection.value) return;
       const picked = collableItems.value.filter((i) => collectionChecked.value.includes(i.bvid));
       if (!picked.length) return;
-      submitting.value = true;
-      let ok = 0; let deduped = 0; const errors = [];
-      try {
-        for (const item of picked) {
-          const data = await api('/api/jobs', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            // 档位留空 = 用引擎推荐档；资源开关沿用账号面板里的全局偏好
-            // name：收藏夹/合集条目带标题，任务卡才显示「某视频」而不是内部 id
-            body: {
-              url: item.url, formatIds: [''], name: item.title, ...enabledSidecars('bilibili'),
-              ...(selectedPreset.value ? { preset: selectedPreset.value } : {}),
-            },
-          });
-          if (data.ok) {
-            for (const job of data.jobs || []) upsert(job);
-            deduped += (data.reused || []).length;
-            ok += 1;
-          } else errors.push(errorText(data));
-        }
-        message.value = `${t('queued')} ${ok}/${picked.length}`
-          + (deduped ? ` · ${t('deduped')} ${deduped}` : '')
-          + (errors.length ? ` · ${[...new Set(errors)].join('；')}` : '');
-      } finally {
-        submitting.value = false;
-      }
+      return submitDownloads(picked.map((item) => ({
+        url: item.url, formatIds: [''], name: item.title, ...enabledSidecars('bilibili'),
+        ...(withMetadata.value ? { metadata: true } : {}),
+        ...(withTranscribe.value ? { transcribe: true } : {}),
+        ...(selectedPreset.value ? { preset: selectedPreset.value } : {}),
+      })));
     }
     const statusLabel = (status) => ({
       queued: t('queued_s'), running: t('running'),
@@ -510,6 +535,7 @@ createApp({
 
       // 专辑 / 歌单链接：先列曲目（上限 20），再按勾选逐首建任务
       if (isAlbumUrl(value)) {
+        listOnlyNewPreview.value = null;
         const data = await api('/api/album', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -673,8 +699,12 @@ createApp({
           : {};
         const formatOpts = includeSubs && hasCustomFormats ? { subFormats: formats } : {};
         return onlySubs
-          ? { subs: true, ...langOpts, ...formatOpts }
-          : { cover: opts.cover, subs: opts.subs, danmaku: opts.danmaku, ...langOpts, ...formatOpts, chapters: withChapters.value };
+          ? { subs: true, ...langOpts, ...formatOpts, ...(withMetadata.value ? { metadata: true } : {}) }
+          : {
+              cover: opts.cover, subs: opts.subs, danmaku: opts.danmaku, ...langOpts, ...formatOpts, chapters: withChapters.value,
+              ...(withMetadata.value ? { metadata: true } : {}),
+              ...(withTranscribe.value ? { transcribe: true } : {}),
+            };
       };
       if (!singlePart && batchesSupported.value && parts.length > 1 && formatIds.length === 1) {
         const optionRows = parts.map(buildOpts);
@@ -686,6 +716,7 @@ createApp({
             parts: parts.map((p) => p.index),
             formatId: formatIds[0],
             ...optionRows[0],
+            ...(batchOnlyNew.value ? { onlyNew: true } : {}),
             ...(selectedPreset.value ? { preset: selectedPreset.value } : {}),
             ...(forceCheck.value ? { force: true } : {}),
           });
@@ -707,6 +738,8 @@ createApp({
         cover: withCover.value && ['douyin', 'bilibili', 'xiaohongshu'].includes(platform),
         subs: withSubs.value && platform === 'bilibili',
         danmaku: withDanmaku.value && platform === 'bilibili',
+        ...(withMetadata.value ? { metadata: true } : {}),
+        ...(withTranscribe.value && !hasGallery.value ? { transcribe: true } : {}),
         ...(platform === 'netease' ? { lyricsTranslate: withLyricsTranslate.value } : {}),
       };
       if (album.value) {
@@ -815,20 +848,312 @@ createApp({
     }[status] || status);
 
     async function submitBatchRequest(body) {
-      if (busy.value || submitting.value) return;
+      if (busy.value || submitting.value) return null;
       submitting.value = true;
       try {
         const data = await api('/api/batches', {
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
         });
-        if (data.ok && data.batch) {
+        if (data.ok && data.upToDate) {
+          message.value = t('batchUpToDate');
+        } else if (data.ok && data.batch) {
           upsertBatch(data.batch);
           message.value = `${t('batchSubmit')} (${data.batch.counts?.total || 0})`;
         } else {
           message.value = errorText(data);
         }
+        return data;
       } finally {
         submitting.value = false;
+      }
+    }
+
+    function toggleSearchMode() {
+      batchMode.value = false;
+      searchOpen.value = !searchOpen.value;
+    }
+
+    function toggleBatchMode() {
+      searchOpen.value = false;
+      batchMode.value = !batchMode.value;
+      if (batchMode.value) batchUrlsPreview.value = null;
+    }
+
+    async function previewBatchUrls() {
+      if (!parsedBatchUrls.value.length || batchPreviewBusy.value) return;
+      batchPreviewBusy.value = true;
+      message.value = '';
+      try {
+        const data = await api('/api/batches/preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            urls: parsedBatchUrls.value,
+            kind: 'urls',
+            ...(batchUrlsOnlyNew.value ? { onlyNew: true } : {}),
+            ...(selectedPreset.value ? { preset: selectedPreset.value } : {}),
+            ...(withMetadata.value ? { metadata: true } : {}),
+          },
+        });
+        if (data.ok) batchUrlsPreview.value = data;
+        else message.value = errorText(data);
+      } finally {
+        batchPreviewBusy.value = false;
+      }
+    }
+
+    async function submitBatchUrls() {
+      if (!parsedBatchUrls.value.length) { message.value = t('batchNoUrls'); return; }
+      const data = await submitBatchRequest({
+        urls: parsedBatchUrls.value,
+        kind: 'urls',
+        ...(batchUrlsOnlyNew.value ? { onlyNew: true } : {}),
+        ...(selectedPreset.value ? { preset: selectedPreset.value } : {}),
+        ...(withMetadata.value ? { metadata: true } : {}),
+        ...(withTranscribe.value ? { transcribe: true } : {}),
+        ...(forceCheck.value ? { force: true } : {}),
+      });
+      if (data?.ok) batchUrlsPreview.value = null;
+    }
+
+    async function previewListOnlyNew(kind) {
+      if (!url.value.trim() || listOnlyNewBusy.value) return;
+      listOnlyNewBusy.value = true;
+      message.value = '';
+      try {
+        const data = await api('/api/batches/preview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            url: url.value.trim(),
+            kind,
+            onlyNew: true,
+            ...(selectedPreset.value ? { preset: selectedPreset.value } : {}),
+            ...(withMetadata.value ? { metadata: true } : {}),
+          },
+        });
+        if (data.ok) {
+          listOnlyNewPreview.value = { ...data, scope: kind === 'collection' ? 'collection' : 'album', kind };
+        } else {
+          message.value = errorText(data);
+        }
+      } finally {
+        listOnlyNewBusy.value = false;
+      }
+    }
+
+    async function submitListOnlyNew(kind) {
+      if (!url.value.trim()) return;
+      const data = await submitBatchRequest({
+        url: url.value.trim(),
+        kind,
+        onlyNew: true,
+        ...(selectedPreset.value ? { preset: selectedPreset.value } : {}),
+        ...(withMetadata.value ? { metadata: true } : {}),
+        ...(withTranscribe.value ? { transcribe: true } : {}),
+      });
+      if (data?.ok) listOnlyNewPreview.value = null;
+    }
+
+    function switchTab(tab) {
+      if (tab === 'library' && !librarySupported.value) return;
+      activeTab.value = tab;
+      if (tab === 'library' && !libraryLoaded.value) searchLocalLibrary(0);
+    }
+
+    function jumpToJobs() {
+      activeTab.value = 'probe';
+      nextTick(() => {
+        document.getElementById('jobs')?.scrollIntoView({ behavior: 'auto' });
+      });
+    }
+
+    const kindLabel = (kind) => t('kind_' + kind) !== 'kind_' + kind ? t('kind_' + kind) : (kind || 'text');
+    const readableArtifactsOf = (item) => (item?.artifacts || []).filter((a) => a.readable);
+    const formatLibraryDate = (value) => {
+      if (!value) return '';
+      const d = new Date(value);
+      if (!Number.isFinite(d.getTime())) return String(value).slice(0, 10);
+      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    };
+
+    async function searchLocalLibrary(offset = 0) {
+      if (!librarySupported.value || libraryBusy.value) return;
+      libraryBusy.value = true;
+      libraryError.value = '';
+      try {
+        const data = await api('/api/library', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            ...(libraryQuery.value.trim() ? { q: libraryQuery.value.trim() } : {}),
+            ...(libraryPlatform.value ? { platform: libraryPlatform.value } : {}),
+            ...(libraryKind.value ? { kind: libraryKind.value } : {}),
+            ...(libraryAuthor.value.trim() ? { author: libraryAuthor.value.trim() } : {}),
+            limit: libraryLimit,
+            offset,
+          },
+        });
+        libraryLoaded.value = true;
+        if (!data.ok) {
+          libraryError.value = errorText(data);
+          return;
+        }
+        libraryItems.value = Array.isArray(data.items) ? data.items : [];
+        libraryTotal.value = Number(data.total || 0);
+        libraryOffset.value = Number(data.offset || 0);
+        libraryHasMore.value = !!data.hasMore;
+      } finally {
+        libraryBusy.value = false;
+      }
+    }
+
+    async function reindexLocalLibrary() {
+      if (!librarySupported.value || libraryBusy.value) return;
+      libraryBusy.value = true;
+      libraryError.value = '';
+      try {
+        const data = await api('/api/library/reindex', { method: 'POST' });
+        if (!data.ok) {
+          libraryError.value = errorText(data);
+          return;
+        }
+        message.value = `${t('libraryReindexed')} (${data.indexedAssets || 0} / ${data.indexedDocs || 0})`;
+      } finally {
+        libraryBusy.value = false;
+      }
+      await searchLocalLibrary(0);
+    }
+
+    async function revealLibraryItem(item) {
+      const targetPath = item?.artifacts?.[0]?.path;
+      if (!targetPath) return;
+      const data = await api('/api/reveal', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: { path: targetPath },
+      });
+      if (!data.ok) message.value = errorText(data);
+    }
+
+    function artifactRequestBody(item, art, cursor = 0) {
+      return {
+        platform: item.platform,
+        source_id: item.sourceId,
+        ...(item.cid ? { cid: item.cid } : {}),
+        kind: art.kind,
+        ...(art.language ? { language: art.language } : {}),
+        ...(art.kind === 'subtitle' && art.ext ? { subtitle_format: art.ext } : {}),
+        cursor,
+        limit: 80,
+      };
+    }
+
+    async function loadReaderPage(cursor = 0, append = false) {
+      const item = readerItem.value;
+      const art = readerArtifacts.value[readerActiveIndex.value];
+      if (!item || !art || readerBusy.value) return;
+      readerBusy.value = true;
+      readerError.value = '';
+      try {
+        const data = await api('/api/artifacts/read', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: artifactRequestBody(item, art, cursor),
+        });
+        if (!data.ok) {
+          readerError.value = errorText(data);
+          return;
+        }
+        readerMode.value = data.mode || 'lines';
+        readerTotal.value = Number(data.total || 0);
+        readerHasMore.value = !!data.hasMore;
+        readerNextCursor.value = data.nextCursor ?? null;
+        if (data.mode === 'cues') {
+          const cues = Array.isArray(data.cues) ? data.cues : [];
+          readerCues.value = append ? [...readerCues.value, ...cues] : cues;
+          readerText.value = '';
+          readerLoadedLines.value = 0;
+        } else {
+          const pageText = data.data !== undefined ? JSON.stringify(data.data, null, 2) : String(data.text || '');
+          readerText.value = append && readerText.value ? `${readerText.value}\n${pageText}` : pageText;
+          readerLoadedLines.value = append ? readerLoadedLines.value + Number(data.count || 0) : Number(data.count || 0);
+          readerCues.value = [];
+        }
+      } finally {
+        readerBusy.value = false;
+      }
+    }
+
+    async function openReader(item) {
+      const list = readableArtifactsOf(item);
+      if (!list.length) return;
+      readerItem.value = item;
+      readerArtifacts.value = list;
+      const preferred = list.findIndex((a) => a.kind === item.matchedKind);
+      readerActiveIndex.value = preferred >= 0 ? preferred : 0;
+      readerCues.value = [];
+      readerText.value = '';
+      readerTotal.value = 0;
+      readerLoadedLines.value = 0;
+      readerHasMore.value = false;
+      readerNextCursor.value = null;
+      readerError.value = '';
+      readerCopied.value = false;
+      readerOpen.value = true;
+      await loadReaderPage(0, false);
+    }
+
+    async function selectReaderArtifact(idx) {
+      if (idx === readerActiveIndex.value) return;
+      readerActiveIndex.value = idx;
+      readerCues.value = [];
+      readerText.value = '';
+      readerTotal.value = 0;
+      readerLoadedLines.value = 0;
+      readerHasMore.value = false;
+      readerNextCursor.value = null;
+      readerCopied.value = false;
+      await loadReaderPage(0, false);
+    }
+
+    async function loadMoreReader() {
+      if (!readerHasMore.value || readerNextCursor.value === null) return;
+      await loadReaderPage(readerNextCursor.value, true);
+    }
+
+    function closeReader() {
+      readerOpen.value = false;
+      readerCopied.value = false;
+    }
+
+    function readerCueUrl(cue) {
+      const item = readerItem.value;
+      if (!item || item.platform !== 'bilibili' || !item.sourceUrl) return '';
+      const sec = Math.max(0, Math.floor(Number(cue?.from_ms || 0) / 1000));
+      try {
+        const u = new URL(item.sourceUrl);
+        u.searchParams.set('t', String(sec));
+        return u.toString();
+      } catch {
+        return '';
+      }
+    }
+
+    const readerCopyText = computed(() => {
+      if (readerMode.value === 'cues' && readerCues.value.length) {
+        return readerCues.value.map((c) => `[${c.from}] ${c.content}`).join('\n');
+      }
+      return readerText.value;
+    });
+
+    async function copyReaderText() {
+      if (!readerCopyText.value) return;
+      try {
+        await navigator.clipboard.writeText(readerCopyText.value);
+        readerCopied.value = true;
+        setTimeout(() => { readerCopied.value = false; }, 1600);
+      } catch {
+        message.value = t('clipDenied');
       }
     }
 
@@ -921,6 +1246,8 @@ createApp({
       }
       if (p.chapters !== undefined) withChapters.value = !!p.chapters;
       if (p.lyricsTranslate !== undefined) withLyricsTranslate.value = !!p.lyricsTranslate;
+      if (p.metadata !== undefined) withMetadata.value = !!p.metadata;
+      if (p.transcribe !== undefined) withTranscribe.value = !!p.transcribe;
       if (Array.isArray(p.subFormats) && p.subFormats.length) subFormats.value = [...p.subFormats];
       const langs = Array.isArray(p.subLangs) && p.subLangs.length
         ? [...p.subLangs]
@@ -961,6 +1288,8 @@ createApp({
           ...(withDanmaku.value ? { danmaku: true } : {}),
           ...(withChapters.value ? { chapters: true } : {}),
           ...(withLyricsTranslate.value ? { lyricsTranslate: true } : {}),
+          ...(withMetadata.value ? { metadata: true } : {}),
+          ...(withTranscribe.value ? { transcribe: true } : {}),
         };
         const data = await api('/api/presets', {
           method: 'POST',
@@ -1397,7 +1726,7 @@ createApp({
 
     // Esc / 焦点循环 / 背景 inert / 滚动锁都交给 overlays.js
     const teardownOverlays = window.VDACC_OVERLAYS.install({
-      settingsOpen, previewUrl, watch, nextTick,
+      settingsOpen, previewUrl, readerOpen, watch, nextTick,
     });
 
     let events = null;
@@ -1419,6 +1748,8 @@ createApp({
         musicSites.value = Array.isArray(health.capabilities?.musicSearch) ? health.capabilities.musicSearch : [];
         historyReuse.value = health.capabilities?.historyReuse === true;
         batchesSupported.value = health.capabilities?.batches === true;
+        librarySupported.value = health.capabilities?.library === true;
+        transcribeSupported.value = health.capabilities?.transcribe === true;
         document.documentElement.dataset.theme =
           localStorage.getItem('vdl-theme') || health.theme || 'light';
       } else {
@@ -1483,6 +1814,17 @@ createApp({
       isBiliJob, refetchJobSidecars,
       checkedParts, isBatch, allChecked, someChecked, estimated, toggleAll, togglePart,
       batches, batchesSupported, partRangeInput, applyPartRange, cancelBatch, retryBatch, batchStatusLabel,
+      activeTab, switchTab, jumpToJobs, librarySupported, transcribeSupported,
+      batchMode, toggleBatchMode, toggleSearchMode, batchUrlsText, batchUrlsOnlyNew, parsedBatchUrls,
+      batchUrlsPreview, batchPreviewBusy, previewBatchUrls, submitBatchUrls,
+      batchOnlyNew, listOnlyNewPreview, listOnlyNewBusy, previewListOnlyNew, submitListOnlyNew,
+      withMetadata, withTranscribe,
+      libraryQuery, libraryPlatform, libraryKind, libraryAuthor, libraryItems, libraryTotal,
+      libraryOffset, libraryLimit, libraryHasMore, libraryBusy, libraryLoaded, libraryError,
+      searchLocalLibrary, reindexLocalLibrary, revealLibraryItem, kindLabel, readableArtifactsOf, formatLibraryDate,
+      readerOpen, readerItem, readerArtifacts, readerActiveIndex, readerMode, readerCues, readerText,
+      readerTotal, readerLoadedLines, readerHasMore, readerBusy, readerError, readerCopied, readerCopyText,
+      openReader, selectReaderArtifact, loadMoreReader, closeReader, readerCueUrl, copyReaderText,
       partOpts, optOf, togglePartOpt, applySidecarsToAll, chosenFormat,
       collection, collectionChecked, collectionBusy, collectionMore,
       allCollChecked, someCollChecked, collableItems, toggleColl, toggleAllColl,
