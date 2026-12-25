@@ -1,6 +1,6 @@
 # VDACC
 
-多平台媒体采集与下载内核，提供 **命令行（CLI）**、**本地 Web 界面**、**stdio MCP** 与 **Android 独立端**。主线使用 TypeScript（Bun 1.4.4+），为人和 AI Agent 提供可核验的 `artifacts` 交付清单、SQLite 持久下载档案与统一批量调度。
+多平台媒体采集与下载内核，提供 **命令行（CLI）**、**本地 Web 界面**、**stdio / Streamable HTTP MCP** 与 **Android 独立端**。主线使用 TypeScript（Bun 1.4.4+），为人和 AI Agent 提供可核验的 `artifacts` 交付清单、SQLite 持久下载档案与本地知识素材库（FTS5 检索 / Markdown Bundle 导出）。
 
 ![Web 界面](docs/design/screenshots/vdl-web-v2.png)
 
@@ -13,7 +13,7 @@
 | **音乐** | 网易云 / QQ 音乐 / 酷我 / 酷狗（跨平台关键词搜索、专辑与歌单分页、歌词与翻译歌词单独下载、严格音质核对） |
 | **知识与长文** | 播客（小宇宙单集/节目主页 + 通用 RSS 2.0 / Atom，自动落盘 Shownotes 与 `metadata.json`，打通 Watchlist、外置转写与 FTS5）；微信公众号文章归档（正文、配图、`metadata.json` 与可选内嵌音视频，支持 `format_id=note` 单取文本） |
 | **直链与通用兜底** | L2 直链与 m3u8 嗅探；其余站点由可选组件 `yt-dlp` 兜底（默认关闭，安装时校验 SHA256） |
-| **交付与调度** | `artifacts` 统一交付清单、`metadata.json` 统一元数据、`ts-archive.sqlite` 持久档案与 FTS5 本地素材库检索、可选外置转写 CLI 钩子（默认关闭）、下载预设与安全子目录/文件名模板、统一批量与 `--only-new` 增量同步、断点续传、限速与 1–4 并发 |
+| **交付与调度** | `artifacts` 统一交付清单、`metadata.json` 统一元数据、`ts-archive.sqlite` 持久档案与 FTS5 本地素材库检索、按时间段/章节切片与关键帧提取（`clip`）、双语字幕合并（SRT/ASS）、Markdown Bundle 知识库导出（适配 Obsidian / Notion）、Watchlist 关注清单与增量同步、可选外置转写 CLI 钩子（默认关闭）、下载预设与安全子目录/文件名模板、统一批量与 `--only-new` 增量同步、断点续传、限速与 1–4 并发 |
 
 ## 快速开始
 
@@ -55,6 +55,7 @@ bun ts/src/server.ts --port 8765 --token <token> --lan  # 局域网模式（公�
 ```
 
 > 服务默认只监听 `127.0.0.1` 并校验 token 与同源 `Origin`，请使用启动时打印的带 `?token=` 地址访问。
+> 桌面端内置「素材库」（FTS5 全文检索、原文/时间轴阅读器、一键 `±5s` 切片与关键帧、双语字幕合并、导出 Markdown）、「关注清单」（Watchlist 增量同步）与批量链接入口。
 
 ## 命令行（CLI）
 
@@ -92,23 +93,23 @@ bun ts/src/cli.ts get "<商城分享链>" --images 1,3 --detail-images 2
 bun ts/src/cli.ts doctor
 ```
 
-## 给 Agent 用（stdio MCP）
+## 给 Agent 用（stdio / Streamable HTTP MCP）
 
-`ts/src/mcp.ts` 通过行分隔 JSON-RPC 提供 **12 个工具**（并支持 MCP Resources `vdacc://artifact/...` 与本地服务 Streamable HTTP `/mcp` 端点，复用 `Authorization: Bearer <token>` / `X-VDL-Token` 与同源 `Origin` 校验）：
+`ts/src/mcp.ts` 通过行分隔 JSON-RPC 提供 **13 个工具**（并支持 MCP Resources `vdacc://artifact/...` 与本地服务 Streamable HTTP `/mcp` 端点，复用 `Authorization: Bearer <token>` / `X-VDL-Token` 与同源 `Origin` 校验）：
 
 | 工具 | 作用 |
 |---|---|
 | `search` | 并行搜索网易云 / QQ / 酷我 / 酷狗，返回可解析链接 |
 | `probe` | 只读解析链接、分 P、画质/音质档位与字幕轨 |
 | `get` | 执行下载（支持 `preset` / `dir_template` / `file_template` / `metadata` / `transcribe`），`wait_ms` 内完成直接返回 `artifacts` 路径，否则返回 `job_id` |
-| `album` | 分页列出专辑、歌单、B 站收藏夹 / 合集 / UP 主投稿 / 稍后再看（含 `hasMore` / `nextOffset`） |
+| `album` | 分页列出专辑、歌单、播客（小宇宙节目主页 / RSS）、B 站收藏夹 / 合集 / UP 主投稿 / 稍后再看（含 `hasMore` / `nextOffset`） |
 | `jobs` | 查询最近任务或单项状态、取消任务、按原选项或单张失败图片重试 |
 | `batch` | 多链接、分 P 范围与列表的预览、分段入队、`only_new` 增量同步、续查、取消及按缺件重试 |
 | `read` | 分页读取授权输出目录内已登记的字幕、歌词、弹幕、笔记正文与结构化 `metadata.json`（禁止任意路径） |
 | `presets` | 列出、查看、保存或删除内置与自定义下载预设（与 CLI / Web 共用） |
 | `library` | 基于 `ts-archive.sqlite` + SQLite FTS5 检索本地已落盘素材（关键词/平台/作者/类型/时间），返回摘要与可直接传给 `read` 的 `readRef` |
 | `clip` | 对授权输出目录内已登记的音视频按时间段或章节切片、抽帧或生成关键帧拼图（禁止任意路径） |
-| `watchlist` | 管理 Watchlist 关注清单（收藏夹/合集/歌单/专辑/多 P）并执行增量检查或同步（全部最新时返回 `upToDate: true`） |
+| `watchlist` | 管理 Watchlist 关注清单（收藏夹/合集/UP 主投稿/播客/歌单/专辑/多 P）并执行增量检查或同步（全部最新时返回 `upToDate: true`） |
 | `bilingual` | 将同一条目两轨不同语言字幕（SRT/JSON）按时间轴对齐合并导出双语 SRT / ASS（禁止任意路径） |
 | `export_markdown` | 将已登记图文、播客或 B 站字幕+章节导出为相对路径干净的 Markdown Bundle（适配 Obsidian / Notion，禁止任意路径） |
 
@@ -124,16 +125,20 @@ MCP 宿主配置示例（Claude Desktop / Claude Code / Codex 等）：
 }
 ```
 
+Streamable HTTP MCP 与 Resources：桌面服务启动后同时暴露 `http://127.0.0.1:<port>/mcp`（需携带 `Authorization: Bearer <token>` 或 `X-VDL-Token` 并通过同源 `Origin` 校验），可通过 `vdacc://artifact/{platform}/{sourceId}/{cid}/{kind}/{ext}{?lang}` 安全读取授权输出目录内的已登记文本产物。
+
 ## 独立包、Android 与扩展
 
-- **Windows 独立包**：`python tools/build_skill_ts.py --target all --zip` 生成 `dist/vdacc-mcp.zip`（含内置 Web，`vdacc-mcp.exe`）与 `dist/video-acquire-ts.zip`（精简 CLI，`vdl.exe`），附 `manifest.json` 与 `SHA256SUMS`。抖音商城抓取依赖 Node + `playwright-core` + 系统 Edge，请通过源码服务使用。
-- **Android 端**：支持「本地引擎」与「连电脑」双模式，构建与签名见 [mobile/android/README.md](mobile/android/README.md)。
+- **Windows 独立包**：可在 GitHub Releases 下载预构建的 `vdacc-mcp.zip`（含内置 Web，`vdacc-mcp.exe`）与 `video-acquire-ts.zip`（精简 CLI，`vdl.exe`），或本地执行 `python tools/build_skill_ts.py --target all --zip` 生成（附 `manifest.json` 与 `SHA256SUMS`）。抖音商城抓取依赖 Node + `playwright-core` + 系统 Edge，请通过源码服务使用。
+- **Android 端**：支持「本地引擎」与「连电脑」双模式（同步支持小红书实况图、B 站 UP 主投稿与稍后再看，并通过 Android 17 真机回归），可在 GitHub Releases 下载正式签名 `vdacc-android-4.7.0.apk`，构建与签名见 [mobile/android/README.md](mobile/android/README.md)。
 - **浏览器右键扩展**：将当前页面链接一键发往本机服务，见 [integrations/chrome-extension/README.md](integrations/chrome-extension/README.md)。
 
 ## 开发与验证
 
 ```bash
 bun test ts/tests                                       # 全量离线单测
+bun mobile/android/engine/selftest.mjs                  # Android 共享引擎离线自检
+bun run smoke:contract --dry-run --json                 # 公开免登录样本契约巡检（隔离环境，去掉 --dry-run 执行实时探测）
 node tools/accept_regression_ui.cjs                     # Web 界面回归（隔离目录 + Edge）
 python tools/verify_skill_ts.py dist/vdacc-mcp.zip      # 核验独立包 SHA256
 ```
