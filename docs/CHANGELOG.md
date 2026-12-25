@@ -2,6 +2,16 @@
 
 > 只记用户可感知的变化与关键验证结论；平台实测细节见 [verified-facts.md](verified-facts.md)。
 
+## 4.7.0（2026-12-25）
+
+- **按时间段 / 章节切片与关键帧提取（B1）**：新增 `core/clip.ts`（基于异步可取消的 `core/ffmpeg.ts`），支持按 `from_ms`/`to_ms` 或章节切短片、抽帧与生成关键帧拼图（contact sheet），统一走 `schema=2` `artifacts` 与 `jailedPath` 安全边界；接入 HTTP `/api/clip`、CLI `clip`、MCP 第 10 工具 `clip` 与 Web 素材库字幕阅读器 `±5s` 快捷切片。
+- **Watchlist 关注清单与增量同步（B2）**：新增 `core/watchlist.ts` 记录常追的收藏夹、合集、UP 主投稿、播客、歌单与专辑 URL 及绑定预设；接入 CLI `watch` / `sync [--preview]`、HTTP `/api/watchlist*`、MCP 第 11 工具 `watchlist` 与 Web「关注清单」视图（全部最新时返回 `upToDate: true`）。
+- **双语字幕合并 + Streamable HTTP MCP 与 Resources（B3）**：新增 `core/bilingual_subtitles.ts` 将同一条目两轨不同语言字幕（SRT/JSON）按时间轴对齐合并导出双语 SRT / ASS；本地 HTTP 服务复用 `127.0.0.1` + token 与同源校验暴露 `/mcp` Streamable HTTP MCP 端点及 `vdacc://artifact/...` 文本 Resources；新增 CLI `bilingual`、HTTP `/api/subtitles/bilingual`、MCP 第 12 工具 `bilingual`。
+- **小红书实况图与 B 站 UP 主投稿 / 稍后再看（C1）**：补齐小红书 `livePhoto`/`liveUrls` 落盘与 `live_photo` artifact 登记（含 `live` 档与 `retryPicture`）；抽离共享纯模块 `engines/bilibili_wbi.ts`，支持 WBI 签名 UP 主投稿列表（`space`）与稍后再看（`toview`），桌面与 Android 端同步。
+- **播客引擎与微信公众号文章归档（C2）**：原生支持小宇宙单集/节目主页及通用 RSS 2.0/Atom 播客（打通 Watchlist、外置转写、FTS5 与 `read`），以及微信公众号文章正文、配图与内嵌音视频归档（迁移/删除/验证码页如实报错；`<mpvoice>` 与 `mpvideo.qpic.cn` 分支待真实样本线上复核）。
+- **Markdown 知识库导出与公开样本契约巡检（C3）**：新增 `core/markdown_export.ts` 将已登记图文、播客或 B 站字幕+章节导出为相对路径干净、零死链的 Markdown Bundle（支持 `standard` / `obsidian` 双样式）；接入 HTTP `/api/export/markdown`、CLI `export`、MCP 第 13 工具 `export_markdown` 与 Web 一键导出；新增严格隔离的公开免登录样本巡检脚本 `tools/contract_smoke.ts`（`bun run smoke:contract`），首轮实测 12/12 通过。
+- **Android 17（API 37）真机回归与修复**：修复 `Transfer.kt` 在 `cancel()` 调用 `disconnect()` 打断阻塞读时未检查 `job.cancelled` 而误报 `EIO` 的问题，并在 `LocalUiTest.java` 新增 3 项真机功能回归用例；`realme RMX5200` 真机（`com.vdacc.app.testing`）6/6 用例、取消/续传、在线探针与 USB 反向代理安全拦截全部通过。
+
 ## 4.5.0（2026-12-25）
 
 - **Web 本地素材库、批量链接与增量同步入口（A1）**：桌面侧栏与窄屏顶栏新增「素材库」视图，直连 `/api/library`、`/api/library/reindex`、`/api/artifacts/read` 与 `/api/reveal`（含时间轴字幕跳原片 `?t=` 与多产物阅读器浮层）；补齐多链接批量输入、专辑/收藏夹/多 P `onlyNew` 增量预览与同步、`metadata.json` 开关及本机启用外置转写时的只读勾选开关；修复设置页预设卡片 `内置` 徽章拉伸截断与 5 个新建输入框缺标签问题；`/api/health` 新增 `capabilities.library` 与 `capabilities.transcribe`。
