@@ -10,6 +10,11 @@ import { planAlbum } from './core/album';
 import { normalizeSubtitleOptions, requireBili, requiresBiliOptions, transcribeLanguage, wantsSubtitles } from './core/bili_options';
 import { DownloadCancelled } from './core/cancel';
 import { loadConfig, saveConfig } from './core/config';
+import { createMediaClip } from './core/clip';
+import { mergeRegisteredBilingualSubtitles } from './core/bilingual_subtitles';
+import { exportMarkdownBundle } from './core/markdown_export';
+import { addWatchItem, isWatchItemDue, listWatchlist, removeWatchItem, syncWatchlist, updateWatchItem } from './core/watchlist';
+import { handleRpc, httpCaller } from './mcp';
 import { applyPresetOptions, deletePreset, listPresets, savePreset } from './core/presets';
 import { fail, VdlError } from './core/errors';
 import { fetchMediaStream, jailedPath, originAllowed } from './core/security';
@@ -24,6 +29,8 @@ import { currentLimitBytesPerSec, setLimitBytesPerSec } from './core/rate';
 import { getDouyin, previewDouyin, probeDouyin } from './engines/douyin';
 import { getShop, probeShop } from './engines/douyin_shop';
 import { getXiaohongshu, previewXiaohongshu, probeXiaohongshu } from './engines/xiaohongshu';
+import { fetchPodcastFeed, getPodcast, isPodcastFeedUrl, previewPodcast, probePodcast } from './engines/podcast';
+import { getWechat, probeWechat } from './engines/wechat';
 import { GalleryImageError } from './core/gallery';
 import { resolveTarget } from './core/dispatch';
 import {
@@ -50,7 +57,7 @@ import { componentPath, genericInstalled, getGeneric, probeGeneric, ytdlpAssetNa
 import { MUSIC_SITES, shopImageFields, type Batch, type BatchRetryMode, type DownloadOptions, type Job, type ProbeResult } from './core/types';
 import { buildArtifacts, refreshArtifacts } from './core/artifacts';
 import { applyTranscribeHook } from './core/transcribe';
-import { listArchivedArtifacts, recordArtifacts } from './core/archive';
+import { getArchivedAssetMeta, listArchivedArtifacts, recordArtifacts } from './core/archive';
 import { reindexLibrary, searchLibrary } from './core/library';
 import { createBatchManager, sliceBatch, summarizeBatch } from './core/batches';
 import { normalizeBatchOptions, normalizeBatchWindow, resolveBatchSource } from './core/batch_plan';
@@ -176,6 +183,8 @@ async function probeUrl(url: string): Promise<ProbeResult> {
     case 'douyin': return probeDouyin(url);
     case 'douyin-shop': return probeShop(url);
     case 'xiaohongshu': return probeXiaohongshu(url);
+    case 'podcast': return probePodcast(url);
+    case 'wechat': return probeWechat(url);
     case 'netease': return probeNetease(url);
     case 'qq': return probeQQ(url);
     case 'kuwo': return probeKuwo(url);
@@ -193,7 +202,7 @@ async function probeUrl(url: string): Promise<ProbeResult> {
 async function downloadUrl(url: string, formatId: string,
                              opts: DownloadOptions = {}) {
   const resolved = await resolveTarget(url);
-  if ((opts.imageIndices || opts.detailIndices) && !['douyin-shop', 'douyin', 'xiaohongshu'].includes(resolved.platform)) {
+  if ((opts.imageIndices || opts.detailIndices) && !['douyin-shop', 'douyin', 'xiaohongshu', 'wechat'].includes(resolved.platform)) {
     throw new VdlError('bad_input', '选图只支持图集或商城商品');
   }
   url = resolved.target;
@@ -205,6 +214,8 @@ async function downloadUrl(url: string, formatId: string,
     case 'douyin': return getDouyin(url, formatId, OUT, opts);
     case 'douyin-shop': return getShop(url, formatId, OUT, opts);
     case 'xiaohongshu': return getXiaohongshu(url, formatId, OUT, opts);
+    case 'podcast': return getPodcast(url, formatId, OUT, opts);
+    case 'wechat': return getWechat(url, formatId, OUT, opts);
     case 'netease': return getNetease(url, formatId, OUT, {
       lyricsOnly: opts.lyricsOnly, translateLyrics: opts.lyricsTranslate, ...tplOpts,
     });
@@ -479,7 +490,7 @@ async function runJob(job: Job): Promise<void> {
             ...(out.noteFile ? { noteFile: out.noteFile } : {}),
             ...(out.metadataFile ? { metadataFile: out.metadataFile } : {}),
             bytes: out.bytes, total: 0, warnings: out.warnings,
-            percent: Math.round(100 * (out.imageFiles.length + out.detailImageFiles.length) / out.pictures.length),
+            percent: Math.round(100 * (out.imageFiles.length + out.detailImageFiles.length + (out.livePhotoFiles?.length || 0)) / Math.max(1, out.pictures.length)),
             ...(out.bytes ? { path: out.path } : {}),
           });
         }
@@ -495,8 +506,10 @@ async function runJob(job: Job): Promise<void> {
 }
 
 function authorized(req: Request, url: URL): boolean {
-  const token = url.searchParams.get('token') || req.headers.get('x-vdl-token') || '';
-  return token === TOKEN;
+  const authHeader = req.headers.get('authorization') || '';
+  const bearer = /^Bearer\s+(.+)$/i.exec(authHeader.trim())?.[1]?.trim() || '';
+  const token = url.searchParams.get('token') || req.headers.get('x-vdl-token') || bearer;
+  return !!TOKEN && token === TOKEN;
 }
 
 let LAN = argv.includes('--lan');
@@ -533,7 +546,51 @@ export function startServer(opts: ServeOptions = {}) {
   }
   let lastActivity = Date.now();
   let stopping = false;
-  const busy = () => activeWorkers > 0 || queue.length > 0 || authLogins.size > 0 || batchManager.hasActive();
+  let watchSyncRunning = false;
+  const MCP_SESSION_TTL_MS = 2 * 60 * 60_000;
+  const MCP_MAX_SESSIONS = 64;
+  const mcpSessions = new Map<string, { createdAt: number; lastSeenAt: number }>();
+  const pruneMcpSessions = (now = Date.now()) => {
+    for (const [sid, meta] of mcpSessions) {
+      if (now - meta.lastSeenAt > MCP_SESSION_TTL_MS) mcpSessions.delete(sid);
+    }
+  };
+  const mcpDepsFor = (port: number) => ({ call: httpCaller(`http://127.0.0.1:${port}`, TOKEN) });
+  const runWatchSync = async (raw: Record<string, unknown>) => {
+    if (watchSyncRunning) {
+      throw new VdlError('job_conflict', '关注清单正在检查或同步中，请稍候');
+    }
+    const windowSize = normalizeBatchWindow(raw.windowSize !== undefined ? raw.windowSize : raw.window_size);
+    const preview = raw.preview === true;
+    const dueOnly = raw.dueOnly === true || raw.due_only === true;
+    const ids = Array.isArray(raw.ids) ? raw.ids.map((x) => String(x)) : undefined;
+    const id = raw.id !== undefined && raw.id !== null && String(raw.id).trim() !== '' ? String(raw.id).trim() : undefined;
+    const limit = raw.limit !== undefined && raw.limit !== null && raw.limit !== '' ? Number(raw.limit) : undefined;
+    watchSyncRunning = true;
+    try {
+      const summary = await syncWatchlist({
+        outDir: OUT,
+        id,
+        ids,
+        preview,
+        dueOnly,
+        limit,
+        windowSize,
+      }, {
+        submitBatch: async (item, batchPreview, options) => {
+          const batch = batchManager.create(batchPreview, options, {
+            windowSize,
+            title: item.name || batchPreview.title,
+          });
+          return { batchId: batch.id, counts: batch.counts };
+        },
+      });
+      return { ...summary, watchlist: listWatchlist() };
+    } finally {
+      watchSyncRunning = false;
+    }
+  };
+  const busy = () => activeWorkers > 0 || queue.length > 0 || authLogins.size > 0 || batchManager.hasActive() || watchSyncRunning;
   const server = Bun.serve({
   hostname: LAN ? '0.0.0.0' : '127.0.0.1',
   port: PORT,
@@ -552,8 +609,8 @@ export function startServer(opts: ServeOptions = {}) {
     }
     if (stopping) return new Response('stopping', { status: 503 });
 
-    // 静态页不需要 token（前端自己带 token 调接口）
-    if (!path.startsWith('/api/')) {
+    // 静态页不需要 token（前端自己带 token 调接口）；/mcp 必须走鉴权与同源 Origin 校验
+    if (!path.startsWith('/api/') && path !== '/mcp') {
       if (req.method !== 'GET') return new Response('method not allowed', { status: 405 });
       let rel = path === '/' ? '/vue/index.html' : path;
       if (rel.endsWith('/')) rel += 'index.html';
@@ -577,6 +634,111 @@ export function startServer(opts: ServeOptions = {}) {
     if (!originAllowed(req, process.env.VDL_ALLOW_ORIGIN)) return json({ ok: false, error: { code: 'forbidden', message: 'Origin 不被允许' } }, 403);
 
     lastActivity = Date.now();
+
+    if (path === '/mcp') {
+      pruneMcpSessions();
+      const reqSessionId = (req.headers.get('mcp-session-id') || '').trim();
+      if (req.method === 'DELETE') {
+        if (!reqSessionId) {
+          return json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Missing Mcp-Session-Id' } }, 400);
+        }
+        if (!mcpSessions.delete(reqSessionId)) {
+          return json({ jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Unknown or expired MCP session' } }, 404);
+        }
+        return new Response(null, { status: 204 });
+      }
+      if (req.method === 'GET') {
+        if (reqSessionId) {
+          const sess = mcpSessions.get(reqSessionId);
+          if (!sess) {
+            return json({ jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Unknown or expired MCP session' } }, 404);
+          }
+          sess.lastSeenAt = Date.now();
+        }
+        if (!(req.headers.get('accept') || '').includes('text/event-stream')) {
+          return new Response('Method Not Allowed', { status: 405 });
+        }
+        let pingTimer: ReturnType<typeof setInterval> | null = null;
+        const stream = new ReadableStream({
+          start(c) {
+            c.enqueue(encoder.encode(': connected\n\n'));
+            pingTimer = setInterval(() => {
+              if (stopping) {
+                try { c.close(); } catch { /* 已关闭 */ }
+                if (pingTimer) clearInterval(pingTimer);
+                return;
+              }
+              try { c.enqueue(encoder.encode(': ping\n\n')); } catch { if (pingTimer) clearInterval(pingTimer); }
+            }, 15_000);
+            req.signal.addEventListener('abort', () => {
+              if (pingTimer) clearInterval(pingTimer);
+              try { c.close(); } catch { /* 已关闭 */ }
+            }, { once: true });
+          },
+          cancel() {
+            if (pingTimer) clearInterval(pingTimer);
+          },
+        });
+        const headers = new Headers({
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          'Connection': 'keep-alive',
+        });
+        if (reqSessionId) headers.set('Mcp-Session-Id', reqSessionId);
+        return new Response(stream, { status: 200, headers });
+      }
+      if (req.method !== 'POST') {
+        return new Response('Method Not Allowed', { status: 405 });
+      }
+      let body: unknown;
+      try {
+        body = await req.json();
+      } catch {
+        return json({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }, 400);
+      }
+      const isBatch = Array.isArray(body);
+      const messages = isBatch ? body : [body];
+      if (!messages.length || messages.length > 20 || messages.some((m) => !m || typeof m !== 'object' || Array.isArray(m))) {
+        return json({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid Request' } }, 400);
+      }
+      const isInit = messages.some((m) => (m as Record<string, unknown>).method === 'initialize');
+      let sessionId = reqSessionId;
+      if (isInit) {
+        if (mcpSessions.size >= MCP_MAX_SESSIONS) {
+          const oldest = [...mcpSessions.entries()].sort((a, b) => a[1].lastSeenAt - b[1].lastSeenAt)[0]?.[0];
+          if (oldest) mcpSessions.delete(oldest);
+        }
+        sessionId = randomBytes(16).toString('hex');
+        const now = Date.now();
+        mcpSessions.set(sessionId, { createdAt: now, lastSeenAt: now });
+      } else if (reqSessionId) {
+        const sess = mcpSessions.get(reqSessionId);
+        if (!sess) {
+          return json({ jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Unknown or expired MCP session' } }, 404);
+        }
+        sess.lastSeenAt = Date.now();
+      }
+      const deps = mcpDepsFor(listener.port!);
+      const replies: unknown[] = [];
+      for (const msg of messages) {
+        const reply = await handleRpc(msg, deps);
+        if (reply !== null) replies.push(reply);
+      }
+      const headers = new Headers();
+      if (sessionId) headers.set('Mcp-Session-Id', sessionId);
+      if (!replies.length) return new Response(null, { status: 202, headers });
+      const payload = isBatch ? replies : replies[0];
+      const accept = req.headers.get('accept') || '';
+      if (accept.includes('text/event-stream') && !accept.includes('application/json')) {
+        headers.set('Content-Type', 'text/event-stream');
+        headers.set('Cache-Control', 'no-cache');
+        return new Response(`event: message\ndata: ${JSON.stringify(payload)}\n\n`, { status: 200, headers });
+      }
+      headers.set('Content-Type', 'application/json');
+      headers.set('Cache-Control', 'no-store');
+      return new Response(JSON.stringify(payload), { status: 200, headers });
+    }
+
     if (path === '/api/backend/stop' && req.method === 'POST') {
       if (!opts.background || busy() || listener.pendingRequests > clients.size + 1) {
         return json({ ok: false, error: { code: 'busy', message: '仅可停止没有在途任务或请求的自动后台。前台服务请在原窗口关闭。' } }, 409);
@@ -605,6 +767,11 @@ export function startServer(opts: ServeOptions = {}) {
           batches: true,
           read: true,
           library: true,
+          watchlist: true,
+          clip: true,
+          bilingualSubtitles: true,
+          markdownExport: true,
+          mcpHttp: true,
           transcribe: Boolean(cfg.transcribe?.enabled && cfg.transcribe?.command),
         },
         warnings: persistenceWarning ? [persistenceWarning] : [],
@@ -684,8 +851,8 @@ export function startServer(opts: ServeOptions = {}) {
           ok: false,
           error: {
             code: 'bad_input',
-            message: '认不出这是收藏夹还是合集',
-            next_action: '粘贴收藏夹页面地址（space.bilibili.com/<uid>/favlist?fid=…）或合集页地址',
+            message: '认不出这是收藏夹、合集、UP 主投稿还是稍后再看',
+            next_action: '粘贴收藏夹（favlist?fid=…）、合集（collectiondetail?sid=…）、UP 主投稿（space.bilibili.com/<uid>/video）或稍后再看（bilibili.com/list/watchlater）链接',
           },
         }, 400);
       }
@@ -716,10 +883,43 @@ export function startServer(opts: ServeOptions = {}) {
           },
         }, 400);
       }
+      if (platform === 'podcast' && isPodcastFeedUrl(target)) {
+        const offset = Number(body.offset) || 0;
+        try {
+          const feed = await fetchPodcastFeed(target);
+          const tracks = feed.episodes.map((ep) => ({
+            id: ep.id,
+            title: ep.title,
+            author: ep.author || feed.author,
+            url: ep.sourceUrl,
+            state: ep.state,
+            duration_ms: ep.durationMs,
+          }));
+          const plan = planAlbum(tracks, offset);
+          return json({
+            ok: true,
+            album: {
+              id: feed.id,
+              title: feed.title,
+              cover: feed.cover,
+              total: feed.episodes.length,
+              kind: 'podcast',
+            },
+            tracks: plan.take,
+            dropped: plan.dropped,
+            offset: plan.offset,
+            hasMore: plan.hasMore,
+            nextOffset: plan.nextOffset,
+            warnings: feed.warnings || [],
+          });
+        } catch (err) {
+          return json(failBody('ts', err));
+        }
+      }
       if (platform !== 'netease' && platform !== 'qq' && platform !== 'kugou') {
         return json({
           ok: false,
-          error: { code: 'unsupported', message: '专辑 / 歌单只支持 网易云 / QQ 音乐 / 酷狗' },
+          error: { code: 'unsupported', message: '专辑 / 歌单 / 播客列表只支持 网易云 / QQ 音乐 / 酷狗 / 播客（小宇宙节目或 RSS）' },
         }, 400);
       }
       // offset 用于「加载下一批」：单批仍最多 20 首，不按整个列表硬下
@@ -1026,6 +1226,7 @@ export function startServer(opts: ServeOptions = {}) {
       switch (platformOf(target)) {
         case 'douyin': src = previewDouyin(formatId); ref = 'https://www.douyin.com/'; break;
         case 'xiaohongshu': src = previewXiaohongshu(formatId); ref = 'https://www.xiaohongshu.com/explore'; break;
+        case 'podcast': src = previewPodcast(formatId); ref = 'https://www.xiaoyuzhoufm.com/'; break;
         case 'bilibili':
           src = previewBilibili(formatId);
           audioSrc = previewBilibiliAudio(formatId);
@@ -1100,6 +1301,37 @@ export function startServer(opts: ServeOptions = {}) {
       const removed = deletePreset(presetDelMatch[1]);
       if (!removed) return json({ ok: false, error: { code: 'not_found', message: '未找到自定义预设' } }, 404);
       return json({ ok: true, removed: true, presets: listPresets() });
+    }
+
+    if (path === '/api/watchlist') {
+      if (req.method === 'GET') return json({ ok: true, items: listWatchlist() });
+      if (req.method === 'POST') {
+        const body = await req.json().catch(() => null);
+        const item = addWatchItem(body);
+        return json({ ok: true, item, items: listWatchlist() }, 201);
+      }
+      return json({ ok: false, error: { code: 'bad_input', message: '只支持 GET/POST' } }, 405);
+    }
+
+    if (path === '/api/watchlist/sync' && req.method === 'POST') {
+      const body = await req.json().catch(() => ({}));
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new VdlError('bad_input', '请求体必须是 JSON 对象');
+      }
+      const res = await runWatchSync(body as Record<string, unknown>);
+      return json(res);
+    }
+
+    const watchIdMatch = /^\/api\/watchlist\/([a-z0-9][a-z0-9_-]{0,47})$/.exec(path);
+    if (watchIdMatch && req.method === 'PATCH') {
+      const body = await req.json().catch(() => null);
+      const item = updateWatchItem(watchIdMatch[1], body);
+      return json({ ok: true, item, items: listWatchlist() });
+    }
+    if (watchIdMatch && req.method === 'DELETE') {
+      const removed = removeWatchItem(watchIdMatch[1]);
+      if (!removed) return json({ ok: false, error: { code: 'not_found', message: '未找到关注项' } }, 404);
+      return json({ ok: true, removed: true, items: listWatchlist() });
     }
 
     if (path === '/api/jobs' && req.method === 'GET') {
@@ -1321,12 +1553,7 @@ export function startServer(opts: ServeOptions = {}) {
       return json({ ok: true, batch: res.batch, retried: res.retried }, 202);
     }
 
-    if (path === '/api/artifacts/read' && req.method === 'POST') {
-      const body = await req.json().catch(() => null);
-      if (!body || typeof body !== 'object' || Array.isArray(body)) {
-        throw new VdlError('bad_input', '请求体必须是 JSON 对象');
-      }
-      const raw = body as Record<string, unknown>;
+    const resolveRegisteredCandidates = (raw: Record<string, unknown>, emptyMsg: string): DownloadArtifact[] => {
       if ('path' in raw) {
         throw new VdlError('bad_input', '安全边界：禁止直接传入文件路径，请用 job_id / batch_id / source_id 引用已登记产物');
       }
@@ -1339,22 +1566,20 @@ export function startServer(opts: ServeOptions = {}) {
       const rawCid = raw.cid;
 
       const locators = [rawJobId !== undefined, rawBatchId !== undefined, rawSourceId !== undefined].filter(Boolean).length;
-      if (locators === 0) {
-        throw new VdlError('bad_input', '请提供 job_id、batch_id 或 source_id 引用已登记文本产物');
-      }
+      if (locators === 0) throw new VdlError('bad_input', emptyMsg);
       if (locators > 1) {
         throw new VdlError('bad_input', 'job_id、batch_id 与 source_id 每次只能指定一种');
       }
 
-      let candidates: DownloadArtifact[] = [];
       if (rawJobId !== undefined) {
         const jobId = String(rawJobId || '').trim();
         if (!/^[0-9a-f]+$/.test(jobId)) throw new VdlError('bad_input', '无效的 job_id');
         const hot = jobs.get(jobId);
         const record = hot || batchManager.findByJobId(jobId)?.item;
         if (!record) throw new VdlError('not_found', '任务不存在');
-        candidates = record.artifacts || [];
-      } else if (rawBatchId !== undefined) {
+        return record.artifacts || [];
+      }
+      if (rawBatchId !== undefined) {
         const batchId = String(rawBatchId || '').trim();
         if (!/^b_[0-9a-f]+$/.test(batchId)) throw new VdlError('bad_input', '无效的 batch_id');
         const itemIndex = Number(rawItemIndex);
@@ -1367,37 +1592,46 @@ export function startServer(opts: ServeOptions = {}) {
         const legacy = batch.items[itemIndex - 1];
         const item = batch.items.find((it) => it.index === itemIndex) ?? (legacy?.index == null ? legacy : undefined);
         if (!item) throw new VdlError('not_found', `批次 ${batchId} 中不存在第 ${itemIndex} 项`);
-        candidates = item.artifacts || [];
-      } else {
-        const sourceId = String(rawSourceId || '').trim();
-        if (!sourceId) throw new VdlError('bad_input', 'source_id 不能为空');
-        const cid = rawCid !== undefined ? Number(rawCid) : undefined;
-        if (cid !== undefined && (!Number.isSafeInteger(cid) || cid < 1)) {
-          throw new VdlError('bad_input', 'cid 必须是正整数');
-        }
-        const rows = listArchivedArtifacts({
-          platform: rawPlatform !== undefined ? String(rawPlatform) : undefined,
-          sourceId,
-          cid,
-          outDir: OUT,
-          limit: 200,
-        });
-        candidates = rows.map((rec) => ({
-          kind: rec.kind as DownloadArtifact['kind'],
-          platform: rec.platform,
-          sourceId: rec.sourceId,
-          actualFormat: rec.actualFormat || null,
-          requestedFormat: null,
-          status: 'saved',
-          path: rec.path,
-          bytes: rec.bytes,
-          ext: rec.ext || null,
-          reason: null,
-          ...(rec.platform === 'bilibili' ? { cid: rec.cid } : {}),
-          ...(rec.language ? { language: rec.language } : {}),
-          ...(rec.kind === 'subtitle' && rec.ext ? { subtitleFormat: rec.ext as any } : {}),
-        }));
+        return item.artifacts || [];
       }
+      const sourceId = String(rawSourceId || '').trim();
+      if (!sourceId) throw new VdlError('bad_input', 'source_id 不能为空');
+      const cid = rawCid !== undefined ? Number(rawCid) : undefined;
+      if (cid !== undefined && (!Number.isSafeInteger(cid) || cid < 1)) {
+        throw new VdlError('bad_input', 'cid 必须是正整数');
+      }
+      const rows = listArchivedArtifacts({
+        platform: rawPlatform !== undefined ? String(rawPlatform) : undefined,
+        sourceId,
+        cid,
+        outDir: OUT,
+        limit: 200,
+      });
+      return rows.map((rec) => ({
+        kind: rec.kind as DownloadArtifact['kind'],
+        platform: rec.platform,
+        sourceId: rec.sourceId,
+        actualFormat: rec.actualFormat || null,
+        requestedFormat: null,
+        status: 'saved',
+        path: rec.path,
+        bytes: rec.bytes,
+        ext: rec.ext || null,
+        reason: null,
+        ...(rec.platform === 'bilibili' ? { cid: rec.cid } : {}),
+        ...(rec.language ? { language: rec.language } : {}),
+        ...(rec.kind === 'subtitle' && rec.ext ? { subtitleFormat: rec.ext as any } : {}),
+      }));
+    };
+
+    if (path === '/api/artifacts/read' && req.method === 'POST') {
+      const body = await req.json().catch(() => null);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new VdlError('bad_input', '请求体必须是 JSON 对象');
+      }
+      const raw = body as Record<string, unknown>;
+      const pick = (a: string, b: string) => (raw[a] !== undefined ? raw[a] : raw[b]);
+      const candidates = resolveRegisteredCandidates(raw, '请提供 job_id、batch_id 或 source_id 引用已登记文本产物');
 
       const rawKind = raw.kind !== undefined ? String(raw.kind) : undefined;
       const rawLang = raw.language !== undefined ? String(raw.language) : undefined;
@@ -1423,6 +1657,98 @@ export function startServer(opts: ServeOptions = {}) {
         }
         throw err;
       }
+    }
+
+    if (path === '/api/clip' && req.method === 'POST') {
+      const body = await req.json().catch(() => null);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new VdlError('bad_input', '请求体必须是 JSON 对象');
+      }
+      const raw = body as Record<string, unknown>;
+      const pick = (a: string, b: string) => (raw[a] !== undefined ? raw[a] : raw[b]);
+      const candidates = resolveRegisteredCandidates(raw, '请提供 job_id、batch_id 或 source_id 引用已登记音视频产物');
+      const res = await createMediaClip({
+        outDir: OUT,
+        candidates,
+        mode: raw.mode,
+        from_ms: pick('fromMs', 'from_ms'),
+        to_ms: pick('toMs', 'to_ms'),
+        start: raw.start,
+        end: raw.end,
+        pad_ms: pick('padMs', 'pad_ms'),
+        chapter_index: pick('chapterIndex', 'chapter_index'),
+        count: raw.count,
+        cols: raw.cols,
+        width: raw.width,
+        reencode: raw.reencode,
+        format: raw.format,
+      });
+      return json(res);
+    }
+
+    if (path === '/api/subtitles/bilingual' && req.method === 'POST') {
+      const body = await req.json().catch(() => null);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new VdlError('bad_input', '请求体必须是 JSON 对象');
+      }
+      const raw = body as Record<string, unknown>;
+      const pick = (a: string, b: string) => (raw[a] !== undefined ? raw[a] : raw[b]);
+      const candidates = resolveRegisteredCandidates(raw, '请提供 job_id、batch_id 或 source_id 引用已登记字幕产物');
+      const res = mergeRegisteredBilingualSubtitles({
+        outDir: OUT,
+        candidates,
+        primaryLang: pick('primaryLang', 'primary_lang') !== undefined ? String(pick('primaryLang', 'primary_lang')) : undefined,
+        secondaryLang: pick('secondaryLang', 'secondary_lang') !== undefined ? String(pick('secondaryLang', 'secondary_lang')) : undefined,
+        formats: raw.formats,
+        toleranceMs: pick('toleranceMs', 'tolerance_ms'),
+        order: raw.order,
+      });
+      return json(res);
+    }
+
+    if (path === '/api/export/markdown' && req.method === 'POST') {
+      const body = await req.json().catch(() => null);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        throw new VdlError('bad_input', '请求体必须是 JSON 对象');
+      }
+      const raw = body as Record<string, unknown>;
+      if ('exportDir' in raw || 'export_dir' in raw) {
+        throw new VdlError('bad_input', '安全边界：HTTP 接口禁止指定任意导出路径');
+      }
+      const pick = (a: string, b: string) => (raw[a] !== undefined ? raw[a] : raw[b]);
+      const candidates = resolveRegisteredCandidates(raw, '请提供 job_id、batch_id 或 source_id 引用已登记产物');
+      const firstCand = candidates[0];
+      const metaPlatform = raw.platform !== undefined ? String(raw.platform) : firstCand?.platform;
+      const metaSourceId = String(pick('sourceId', 'source_id') || firstCand?.sourceId || '').trim();
+      const rawCid = raw.cid !== undefined
+        ? Number(raw.cid)
+        : (firstCand?.platform === 'bilibili' && Number(firstCand.cid) > 0 ? Number(firstCand.cid) : undefined);
+      const itemMeta = metaSourceId
+        ? getArchivedAssetMeta({
+            platform: metaPlatform || undefined,
+            sourceId: metaSourceId,
+            cid: rawCid !== undefined && Number.isSafeInteger(rawCid) && rawCid > 0 ? rawCid : undefined,
+            outDir: OUT,
+          })
+        : null;
+      const rawSubLang = pick('subtitleLang', 'subtitle_lang');
+      const rawIncTs = pick('includeTimestamps', 'include_timestamps');
+      const rawIncAssets = pick('includeAssets', 'include_assets');
+      const rawIncMedia = pick('includeMedia', 'include_media');
+      const rawIncMain = pick('includeMainMedia', 'include_main_media');
+      const res = await exportMarkdownBundle({
+        outDir: OUT,
+        candidates,
+        itemMeta,
+        style: raw.style,
+        subtitleLang: rawSubLang !== undefined ? String(rawSubLang) : undefined,
+        includeTimestamps: rawIncTs !== undefined ? rawIncTs === true : undefined,
+        includeAssets: rawIncAssets !== undefined ? rawIncAssets === true : undefined,
+        includeMedia: rawIncMedia !== undefined ? rawIncMedia === true : undefined,
+        includeMainMedia: rawIncMain !== undefined ? rawIncMain === true : undefined,
+        overwrite: raw.overwrite !== undefined ? raw.overwrite === true : undefined,
+      });
+      return json(res);
     }
 
     if (path === '/api/library' && (req.method === 'GET' || req.method === 'POST')) {
@@ -1509,6 +1835,19 @@ export function startServer(opts: ServeOptions = {}) {
         void server.stop(false);
       }
     }, 15_000).unref();
+  } else {
+    // 前台常驻服务按分钟检查到期关注项，避免自动后台在空闲退出模型下无限续命。
+    setInterval(() => {
+      if (stopping || watchSyncRunning) return;
+      try {
+        if (!listWatchlist().some((item) => isWatchItemDue(item, Date.now()))) return;
+        void runOperation(() => runWatchSync({ dueOnly: true, preview: false })).catch((err) => {
+          console.error('[watchlist] 定时增量检查失败：', (err as Error)?.message || String(err));
+        });
+      } catch (err) {
+        console.error('[watchlist] 读取关注清单失败：', (err as Error)?.message || String(err));
+      }
+    }, 60_000).unref();
   }
   console.log(`vdl-ts ${server.port} 已启动`);
   if (LAN) {

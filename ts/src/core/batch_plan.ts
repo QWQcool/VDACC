@@ -9,7 +9,9 @@ import { loadBiliParts } from '../engines/bilibili_api';
 import { parseTarget } from '../engines/bilibili_target';
 import { albumTracks as kugouAlbum, playlistTracks as kugouPlaylist } from '../engines/kugou';
 import { albumTracks as neteaseAlbum, expandShortLink, playlistTracks as neteasePlaylist } from '../engines/netease';
+import { fetchPodcastFeed, isPodcastFeedUrl } from '../engines/podcast';
 import { albumTracks as qqAlbum, playlistTracks as qqPlaylist } from '../engines/qq';
+import { extractWechatArticleId } from '../engines/wechat_probe';
 import { findArchivedKeysForBatch, type BatchArchiveCandidate } from './archive';
 import { normalizeSubtitleOptions, requiresBiliOptions, transcribeLanguage } from './bili_options';
 import { VdlError } from './errors';
@@ -63,6 +65,15 @@ export function inferBatchItemIdentity(
   } else if (platform === 'xiaohongshu') {
     const m = /\/(?:explore|discovery\/item)\/([0-9a-f]{24})\b/i.exec(url);
     if (m) sourceId = m[1];
+  } else if (platform === 'wechat') {
+    sourceId = extractWechatArticleId(url);
+  } else if (platform === 'podcast') {
+    const xyz = /\/episode\/([0-9a-f]{24})\b/i.exec(url);
+    if (xyz) sourceId = xyz[1];
+    else {
+      const hash = /#vdacc-ep=([0-9a-f]{8,64})$/i.exec(url);
+      if (hash) sourceId = hash[1].toLowerCase();
+    }
   } else if (platform === 'netease') {
     const m = /(?:[?&#]id=|\/song\/)(\d+)\b/i.exec(url);
     if (m) sourceId = m[1];
@@ -94,7 +105,7 @@ function expectedArchiveKinds(input: Pick<BatchSourceInput, 'formatId' | 'lyrics
   }
   if (formatId === 'subtitle') return ['subtitle'];
   if (lyricsOnly) return ['lyrics'];
-  if (formatId === 'note') return ['note'];
+  if (formatId === 'note' || formatId === 'article') return ['note'];
   return ['video', 'audio', 'media'];
 }
 
@@ -105,19 +116,26 @@ async function filterArchivedItems(
   batchKind: BatchKind,
 ) {
   const candidates: BatchArchiveCandidate[] = [];
+  const wechatCandidates: BatchArchiveCandidate[] = [];
   items.forEach((item, pos) => {
     if (item.state !== 'ok') return;
     const identity = inferBatchItemIdentity(item);
     if (!identity) return;
-    candidates.push({
+    const cand: BatchArchiveCandidate = {
       key: String(pos),
       platform: identity.platform,
       sourceId: identity.sourceId,
       cid: identity.cid,
-    });
+    };
+    if (identity.platform === 'wechat') wechatCandidates.push(cand);
+    else candidates.push(cand);
   });
-  if (!candidates.length) return { items, archivedSkipped: 0 };
-  const archivedKeys = findArchivedKeysForBatch(candidates, outDir, kinds);
+  if (!candidates.length && !wechatCandidates.length) return { items, archivedSkipped: 0 };
+  const archivedKeys = candidates.length ? findArchivedKeysForBatch(candidates, outDir, kinds) : new Set<string>();
+  if (wechatCandidates.length) {
+    const wxKeys = findArchivedKeysForBatch(wechatCandidates, outDir, ['note']);
+    for (const k of wxKeys) archivedKeys.add(k);
+  }
   if (!archivedKeys.size) return { items, archivedSkipped: 0 };
   // 列表中的单稿可复用任一已存分 P；普通视频链接对应指定 P，省略参数时对应 P1。
   // 仅在档案已命中同稿时确认实时 CID，同一 BV 的多个链接共用一次分集查询。
@@ -398,13 +416,20 @@ function maxRequestedIndex(partRange?: string, parts?: number[]): number | null 
   return null;
 }
 
+function defaultCollectionTitle(kind: string): string {
+  if (kind === 'fav') return 'B 站收藏夹';
+  if (kind === 'season') return 'B 站合集';
+  if (kind === 'space') return 'B 站 UP 主投稿';
+  return 'B 站稍后再看';
+}
+
 async function resolveCollectionPreview(
   url: string,
   offset: number,
   limit: number,
 ): Promise<BatchPreview> {
   const target = parseCollectionTarget(url);
-  if (!target) throw new VdlError('bad_input', '认不出这是收藏夹还是合集');
+  if (!target) throw new VdlError('bad_input', '认不出这是收藏夹、合集、UP 主投稿还是稍后再看');
   const firstPage = Math.floor(offset / COLLECTION_PAGE_SIZE) + 1;
   const lastPage = Math.floor((offset + limit - 1) / COLLECTION_PAGE_SIZE) + 1;
   const pages = [];
@@ -437,7 +462,7 @@ async function resolveCollectionPreview(
   const hasMore = offset + sliced.length < total || (localStart + sliced.length < joined.length) || last.hasMore;
   return {
     kind: 'collection',
-    title: head.title || (target.kind === 'fav' ? 'B 站收藏夹' : 'B 站合集'),
+    title: head.title || defaultCollectionTitle(target.kind),
     sourceUrl: url,
     total,
     selectedTotal: total,
@@ -546,12 +571,14 @@ export async function resolveBatchSource(
       '用合集页地址 space.bilibili.com/<uid>/channel/collectiondetail?sid=… 或收藏夹 favlist?fid=…');
   }
 
-  // 3a. B 站收藏夹 / 合集
+  // 3a. B 站收藏夹 / 合集 / UP 主投稿 / 稍后再看
+  const parsedCollection = parseCollectionTarget(url);
   const looksCollection = input.kind === 'collection'
+    || !!parsedCollection
     || /favlist|collectiondetail|media_id=|season_id=|\/channel\/collection/i.test(url);
   if (looksCollection) {
-    const colTarget = parseCollectionTarget(url);
-    if (!colTarget) throw new VdlError('bad_input', '认不出这是收藏夹还是合集');
+    const colTarget = parsedCollection;
+    if (!colTarget) throw new VdlError('bad_input', '认不出这是收藏夹、合集、UP 主投稿还是稍后再看');
     if (!onlyNew && mode === 'preview' && input.partRange === undefined && input.parts === undefined) {
       const preview = await resolveCollectionPreview(url, offset, limit);
       if (customTitle) preview.title = customTitle;
@@ -595,7 +622,7 @@ export async function resolveBatchSource(
     }
     return finalizeBatchPreview(collected, {
       kind: 'collection',
-      title: customTitle || title || (colTarget.kind === 'fav' ? 'B 站收藏夹' : 'B 站合集'),
+      title: customTitle || title || defaultCollectionTitle(colTarget.kind),
       sourceUrl: url,
       warnings,
       partRange: input.partRange,
@@ -649,6 +676,33 @@ export async function resolveBatchSource(
       offset,
       limit,
       mode,
+      ...incrementalOpts,
+    });
+  }
+
+  // 3b2. 播客节目 / RSS 订阅源
+  if (platform === 'podcast' && (input.kind === 'podcast' || isPodcastFeedUrl(url))) {
+    const feed = await fetchPodcastFeed(url);
+    const items: BatchPreviewItem[] = feed.episodes.map((ep, idx) => ({
+      index: idx + 1,
+      url: ep.sourceUrl,
+      name: ep.title,
+      platform: 'podcast',
+      sourceId: ep.id,
+      duration_ms: ep.durationMs,
+      state: ep.state,
+    }));
+    return finalizeBatchPreview(items, {
+      kind: 'podcast',
+      title: customTitle || feed.title || '播客订阅',
+      sourceUrl: feed.sourceUrl || url,
+      warnings: feed.warnings || [],
+      partRange: input.partRange,
+      parts: input.parts,
+      offset,
+      limit,
+      mode,
+      declaredTotal: Math.max(feed.declaredTotal || 0, items.length),
       ...incrementalOpts,
     });
   }

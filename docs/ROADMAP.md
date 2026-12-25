@@ -24,9 +24,9 @@
 
 | 切片 | 状态 | 核心范围 | 验收标准 |
 | --- | --- | --- | --- |
-| **B1：按时间段 / 章节切片与关键帧提取（`clip`）** | 待开工 | 基于异步可取消的 `core/ffmpeg.ts` 新增 `core/clip.ts`，支持按 `from_ms`/`to_ms` 或章节切短片、抽取关键帧拼图（contact sheet），统一走 `schema=2` `artifacts` + `jailedPath`；新增 MCP 第 10 工具 `clip`，并在 Web 素材库字幕阅读器支持一键切前后 ±5 秒片段。 | 仅允许引用已登记视频 ID，禁止任意路径；产出物可核验且支持取消。 |
-| **B2：Watchlist 关注清单与一键/定时增量同步** | 待开工 | 记录常追的 B 站收藏夹/合集/歌单 URL、绑定预设与上次检查状态；CLI 新增 `watch add/list/remove` 与 `sync [--preview]`，Web 提供「全部检查更新」，MCP 支持查询与触发同步。 | 可安全重复运行、跳过已完好落盘条目，全部最新时返回 `upToDate: true`。 |
-| **B3：双语字幕合并 + Streamable HTTP MCP** | 待开工 | 同一 P 已落盘双语字幕时按时间轴合并导出双语 SRT/ASS；在 `server.ts` 复用 `127.0.0.1` + token 防线暴露 Streamable HTTP MCP 端点及文本 Resources（保留现有 stdio MCP）。 | 双语时间轴对齐测试通过；HTTP MCP 复用既有安全鉴权与目录边界。 |
+| **B1：按时间段 / 章节切片与关键帧提取（`clip`）** | 已完成 | 基于异步可取消的 `core/ffmpeg.ts` 新增 `core/clip.ts`，支持按 `from_ms`/`to_ms` 或章节切短片、抽取关键帧拼图（contact sheet），统一走 `schema=2` `artifacts` + `jailedPath`；新增 MCP 第 10 工具 `clip`，并在 Web 素材库字幕阅读器支持一键切前后 ±5 秒片段。 | 仅允许引用已登记视频 ID，禁止任意路径；产出物可核验且支持取消。 |
+| **B2：Watchlist 关注清单与一键/定时增量同步** | 已完成 | 记录常追的 B 站收藏夹/合集/歌单 URL、绑定预设与上次检查状态；CLI 新增 `watch add/list/remove` 与 `sync [--preview]`，Web 提供「全部检查更新」，MCP 支持查询与触发同步。 | 可安全重复运行、跳过已完好落盘条目，全部最新时返回 `upToDate: true`。 |
+| **B3：双语字幕合并 + Streamable HTTP MCP** | 已完成 | 同一 P 已落盘双语字幕时按时间轴合并导出双语 SRT/ASS；在 `server.ts` 复用 `127.0.0.1` + token 防线暴露 Streamable HTTP MCP 端点及文本 Resources（保留现有 stdio MCP）。 | 双语时间轴对齐测试通过；HTTP MCP 复用既有安全鉴权与目录边界。 |
 
 ---
 
@@ -36,9 +36,9 @@
 
 | 切片 | 状态 | 核心范围 | 验收标准 |
 | --- | --- | --- | --- |
-| **C1：现有平台高价值缺口补全** | 待开工 | 1. 小红书实况图（Live Photo）落盘与 `artifacts` 登记（`xiaohongshu_probe.ts` 已解析 `livePhoto` / `liveUrls`）；<br>2. B 站 UP 主投稿列表与稍后再看（`toview`），复用现有认证与 `batch` 增量机制。 | 桌面与 Android 端（如适用）回归通过，缺轨/风控如实报错。 |
-| **C2：知识型新源（先实测再实现）** | 待开工 | 1. 播客引擎（小宇宙 + 通用 RSS），原生打通 Watchlist、外置转写、FTS5 与 MCP `read`；<br>2. 微信公众号文章归档（正文、配图、内嵌音视频入库 `metadata.json` 与 FTS5）。 | 实测结论先写入 `verified-facts.md`，不依赖破解 DRM。 |
-| **C3：Markdown 知识库导出 + 公开样本契约巡检** | 待开工 | 支持将小红书/公众号图文或 B 站字幕+章节导出为相对路径干净的 Markdown Bundle（适配 Obsidian / Notion）；新增隔离环境公开免登录样本巡检脚本 `tools/contract_smoke.ts`。 | 导出目录离线可读无死链；巡检脚本不读用户凭据。 |
+| **C1：现有平台高价值缺口补全** | 已完成 | 1. 小红书实况图（Live Photo）落盘与 `artifacts` 登记（`xiaohongshu_probe.ts` 已解析 `livePhoto` / `liveUrls`）；<br>2. B 站 UP 主投稿列表与稍后再看（`toview`），复用现有认证与 `batch` 增量机制。 | 桌面与 Android 端（如适用）回归通过，缺轨/风控如实报错。 |
+| **C2：知识型新源（先实测再实现）** | 已完成 | 1. 播客引擎（小宇宙 + 通用 RSS），原生打通 Watchlist、外置转写、FTS5 与 MCP `read`；<br>2. 微信公众号文章归档（正文、配图、内嵌音视频入库 `metadata.json` 与 FTS5）。 | 实测结论先写入 `verified-facts.md`，不依赖破解 DRM。 |
+| **C3：Markdown 知识库导出 + 公开样本契约巡检** | 已完成 | 支持将小红书/公众号图文或 B 站字幕+章节导出为相对路径干净的 Markdown Bundle（适配 Obsidian / Notion）；新增隔离环境公开免登录样本巡检脚本 `tools/contract_smoke.ts`。 | 导出目录离线可读无死链；巡检脚本不读用户凭据。 |
 
 ---
 

@@ -54,7 +54,7 @@ export interface DownloadPreset {
   fileTemplate?: string;
 }
 
-export type ShopImageKind = 'image' | 'detail_image';
+export type ShopImageKind = 'image' | 'detail_image' | 'live_photo';
 
 export interface ShopSelection {
   imageIndices?: number[];
@@ -126,8 +126,9 @@ export function mediaSource(probe: ProbeResult, format: Format, primary: Artifac
   return { platform: probe.platform, sourceId: probe.media?.id || null, actualFormat: format.id, primary };
 }
 
-export type ArtifactKind = NonNullable<ArtifactSource['primary']> | 'image' | 'detail_image' | 'cover'
-  | 'subtitle' | 'danmaku_xml' | 'danmaku_ass' | 'lyrics' | 'lyrics_translation' | 'note' | 'metadata';
+export type ArtifactKind = NonNullable<ArtifactSource['primary']> | 'image' | 'detail_image' | 'live_photo' | 'cover'
+  | 'subtitle' | 'danmaku_xml' | 'danmaku_ass' | 'lyrics' | 'lyrics_translation' | 'note' | 'metadata'
+  | 'clip' | 'frame' | 'contact_sheet' | 'markdown';
 
 /** 记录本次交付。自动选档时 requestedFormat 为 null，ext 是落盘扩展名。 */
 export interface DownloadArtifact extends Omit<ArtifactSource, 'primary'> {
@@ -154,17 +155,26 @@ export interface LyricOutputs {
   translationReason?: string;
 }
 
-/** 仅列本次清单中已核对的图片。混合任务的 bytes 仍对应主视频，图片大小单列。 */
+/** 仅列本次清单中已核对的图片（与可选实况视频）。混合任务的 bytes 仍对应主视频，图片大小单列。 */
 export interface ShopImageFiles {
   imageFiles: string[];
   detailImageFiles: string[];
   imageBytes: number;
+  livePhotoFiles?: string[];
+  livePhotoBytes?: number;
 }
 
 /** 三个入口共用同一份清单。旧任务缺少记录时不能把未知数量写成零。 */
 export function shopImageFields(result: Partial<ShopImageFiles>): Partial<ShopImageFiles> {
-  const { imageFiles, detailImageFiles, imageBytes } = result;
-  return imageFiles ? { imageFiles, detailImageFiles, imageBytes } : {};
+  const { imageFiles, detailImageFiles, imageBytes, livePhotoFiles, livePhotoBytes } = result;
+  return imageFiles
+    ? {
+      imageFiles,
+      detailImageFiles,
+      imageBytes,
+      ...(livePhotoFiles?.length ? { livePhotoFiles, livePhotoBytes: livePhotoBytes ?? 0 } : {}),
+    }
+    : {};
 }
 
 export type SubtitleStatus = 'not_requested' | 'unsupported' | 'saved' | 'no_tracks' | 'login_required' | 'language_unavailable' | 'request_failed'
@@ -289,6 +299,8 @@ export interface Media {
   images?: string[];
   detailImages?: string[];
   imageKeys?: Record<string, string>;
+  /** 实况图（Live Photo）对应的 1-based 图片序号列表（如小红书实况图），供界面标注与 MCP 摘要。 */
+  livePhotoIndices?: number[];
 }
 
 export interface Format {
@@ -370,10 +382,10 @@ export interface CollectionItem {
   state: 'ok' | 'gone' | 'private';
 }
 
-export type CollectionKind = 'fav' | 'season';
+export type CollectionKind = 'fav' | 'season' | 'space' | 'toview';
 
 export interface CollectionPage {
-  source: 'bilibili-fav';
+  source: 'bilibili-fav' | 'bilibili-space' | 'bilibili-toview';
   kind: CollectionKind;
   id: string;
   title: string;
@@ -412,7 +424,7 @@ export function format(partial: Partial<Format> & { id: string; label: string })
   };
 }
 
-export type BatchKind = 'urls' | 'parts' | 'collection' | 'album' | 'playlist';
+export type BatchKind = 'urls' | 'parts' | 'collection' | 'album' | 'playlist' | 'podcast';
 export type BatchStatus = 'running' | 'done' | 'partial' | 'failed' | 'cancelled';
 export type BatchItemStatus = 'pending' | 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
 export type BatchRetryMode = 'incomplete' | 'failed' | 'missing' | 'all';
@@ -499,4 +511,29 @@ export interface Batch {
 }
 
 export type BatchSummary = Omit<Batch, 'items'>;
+
+export type WatchKind = 'collection' | 'playlist' | 'album' | 'parts' | 'podcast';
+export type WatchCheckStatus = 'idle' | 'up_to_date' | 'updates_available' | 'synced' | 'error';
+
+export interface WatchItem {
+  id: string;
+  name: string;
+  url: string;
+  kind?: WatchKind;
+  preset?: string;
+  formatId?: string;
+  limit?: number;
+  enabled: boolean;
+  intervalMin?: number;
+  createdAt: number;
+  updatedAt: number;
+  lastCheckedAt?: number;
+  lastSyncedAt?: number;
+  lastStatus?: WatchCheckStatus;
+  lastTotal?: number;
+  lastNewCount?: number;
+  lastArchivedSkipped?: number;
+  lastBatchId?: string | null;
+  lastError?: string | null;
+}
 

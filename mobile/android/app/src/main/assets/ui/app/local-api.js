@@ -77,7 +77,7 @@
 
   const sidecarFields = ['srtStatus', 'srtCid', 'srt', 'srtCount', 'srtLang', 'srtReason', 'subtitles', 'danmakuCount',
     'chapterStatus', 'chapterCount', 'chapterReason', 'imageFiles', 'detailImageFiles', 'imageBytes',
-    'noteFile', 'metadataFile', 'lyricsFiles'];
+    'livePhotoFiles', 'livePhotoBytes', 'noteFile', 'metadataFile', 'lyricsFiles'];
 
   function upsert(job) {
     const at = jobs.findIndex((one) => one.id === job.id);

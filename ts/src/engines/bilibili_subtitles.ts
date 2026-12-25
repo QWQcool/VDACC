@@ -1,10 +1,10 @@
-import { createHash } from 'node:crypto';
 import { request } from '../core/http';
 import {
   format, SUBTITLE_FORMATS,
   type BiliChapter, type BiliSubtitleFile, type BiliSubtitleTrack, type ProbeResult,
   type SubtitleFormat, type SubtitleStatus,
 } from '../core/types';
+import { extractMixinKey, signWbiParams } from './bilibili_wbi';
 
 const REFERER = 'https://www.bilibili.com/';
 
@@ -411,30 +411,14 @@ export async function saveBiliSubtitle(
 }
 
 /** 两端共用播放器的公开字幕查询格式。取不到参数就明确失败，避免退回会串稿的旧接口。 */
-const MIXIN_KEY_TAB = [
-  46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
-  33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61,
-  26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
-];
 async function signedQuery(params: Record<string, string | number>): Promise<string> {
-  const all: Record<string, string> = {
-    ...Object.fromEntries(Object.entries(params).map(([k, v]) => [k, String(v)])),
-    wts: String(Math.floor(Date.now() / 1000)),
-  };
-  const query = Object.keys(all).sort()
-    .map((k) => `${encodeURIComponent(k)}=${encodeURIComponent(all[k].replace(/[!'()*]/g, ''))}`)
-    .join('&');
   // nav 的页面参数公开可读，匿名访问时外层 code 也可能非零。缺字段就报查询失败。
   const response = await request('https://api.bilibili.com/x/web-interface/nav', { headers: { Referer: REFERER } });
   if (!response.ok) throw new Error('nav');
   const nav = await response.json() as any;
-  const base = (u: string) => String(u).split('/').pop()!.split('.')[0];
   const images = nav?.data?.wbi_img;
-  const raw = base(images?.img_url || '') + base(images?.sub_url || '');
-  if (raw.length < 64) throw new Error('nav');
-  const key = MIXIN_KEY_TAB.map((i) => raw[i]).join('').slice(0, 32);
-  const wRid = createHash('md5').update(query + key).digest('hex');
-  return `${query}&w_rid=${wRid}`;
+  const key = extractMixinKey(images?.img_url || '', images?.sub_url || '');
+  return signWbiParams(params, key);
 }
 
 // 时间轴只用于排除明显异常。同片长的错轨还要靠播放器返回的稿件和分 P 标识识别。

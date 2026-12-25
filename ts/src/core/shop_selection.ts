@@ -37,8 +37,16 @@ export function shopSelection(input: { imageIndices?: unknown; detailIndices?: u
 /** 单张重试只接受原任务确认过的失败项。重新抓取时还要核对同一序号的来源。 */
 export function retryPicture(job: Job, kind: unknown, index: unknown) {
   const file = job.artifacts?.find(a => a.kind === kind && a.index === index);
-  if ((kind !== 'image' && kind !== 'detail_image') || !file?.index || !file.imageKey || file.status !== 'missing') {
+  if ((kind !== 'image' && kind !== 'detail_image' && kind !== 'live_photo') || !file?.index || !file.imageKey || file.status !== 'missing') {
     throw new VdlError('bad_input', '请选择该任务中失败的图片和序号');
+  }
+  if (kind === 'live_photo') {
+    return {
+      url: job.url, name: job.name,
+      formatId: job.formatId === 'live' ? 'live' : 'images',
+      imageIndices: [file.index],
+      imageKeys: { ['image:' + file.index]: file.imageKey },
+    };
   }
   const detail = kind === 'detail_image';
   const formatId = file.actualFormat || (detail ? 'shop-detail' : 'shop-images');

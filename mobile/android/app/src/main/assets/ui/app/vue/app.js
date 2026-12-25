@@ -16,6 +16,11 @@ createApp({
     const musicSites = ref([]);
     const activeTab = ref('probe');
     const librarySupported = ref(false);
+    const watchlistSupported = ref(false);
+    const clipSupported = ref(false);
+    const bilingualSupported = ref(false);
+    const markdownExportSupported = ref(false);
+    const exportingKey = ref('');
     const transcribeSupported = ref(false);
     const batchMode = ref(false);
     const batchUrlsText = ref('');
@@ -39,6 +44,16 @@ createApp({
     const libraryBusy = ref(false);
     const libraryLoaded = ref(false);
     const libraryError = ref('');
+    const watchlistItems = ref([]);
+    const watchlistLoaded = ref(false);
+    const watchlistBusy = ref(false);
+    const watchlistError = ref('');
+    const watchlistSummary = ref(null);
+    const watchPreviews = ref({});
+    const watchNewUrl = ref('');
+    const watchNewName = ref('');
+    const watchNewPreset = ref('');
+    const watchNewInterval = ref(0);
     const readerOpen = ref(false);
     const readerItem = ref(null);
     const readerArtifacts = ref([]);
@@ -53,6 +68,9 @@ createApp({
     const readerBusy = ref(false);
     const readerError = ref('');
     const readerCopied = ref(false);
+    const readerClipBusy = ref(false);
+    const readerClipError = ref('');
+    const readerClipResult = ref(null);
     const parsedBatchUrls = computed(() => String(batchUrlsText.value || '')
       .split(/\r?\n/)
       .map((line) => line.trim())
@@ -385,16 +403,19 @@ createApp({
       }
       const images = shopPicks.value['images'] || [];
       const wantAudio = selected.value.includes('audio');
-      const wantNote = !images.length && selected.value.includes('note');
+      const wantLive = !images.length && selected.value.includes('live');
+      const wantNote = !images.length && !wantLive && selected.value.includes('note');
+      const isWechat = result.value?.platform === 'wechat';
+      const defaultGalleryFmt = isWechat ? 'article' : 'images';
       return {
-        formatIds: [wantAudio ? 'audio' : (wantNote ? 'note' : (images.length ? 'images' : ''))],
+        formatIds: [wantAudio ? 'audio' : (wantLive ? 'live' : (wantNote ? 'note' : (images.length ? defaultGalleryFmt : (isWechat ? 'article' : ''))))],
         ...(images.length ? { imageIndices: images, imageKeys: result.value.media.imageKeys } : {}),
       };
     }
 
     const forceCheck = ref(false);
     const historyReuse = ref(false);
-    const pictureResults = job => (job.artifacts || []).filter(a => a.index && ['image', 'detail_image'].includes(a.kind));
+    const pictureResults = job => (job.artifacts || []).filter(a => a.index && ['image', 'detail_image', 'live_photo'].includes(a.kind));
     const subtitleResults = (job) => {
       const items = (job.artifacts || []).filter((a) => a.kind === 'subtitle');
       if (items.length) return items;
@@ -411,7 +432,19 @@ createApp({
     const collectionMore = ref(false);
 
     // 只认明确是"列表页"的链接；纯数字不当收藏夹（用户更可能贴裸编号）
-    const isCollectionUrl = (v) => /favlist|collectiondetail|seriesdetail|media_id=|\/channel\/collection/i.test(String(v || ''));
+    const isCollectionUrl = (v) => {
+      const s = String(v || '');
+      return /favlist|collectiondetail|seriesdetail|media_id=|\/channel\/collection/i.test(s)
+        || /bilibili\.com\/(?:list\/)?watchlater(?:[/?#]|$)/i.test(s)
+        || /space\.bilibili\.com\/\d+(?:\/(?:upload\/)?video)?\/?(?:[?#]|$)/i.test(s)
+        || /m\.bilibili\.com\/space\/\d+(?:\/video)?\/?(?:[?#]|$)/i.test(s);
+    };
+    const collectionKindBadge = (kind) => ({
+      fav: 'FAVORITES',
+      season: 'COLLECTION',
+      space: 'UPLOADS',
+      toview: 'WATCH LATER',
+    }[kind] || 'COLLECTION');
 
     const collableItems = computed(() => (collection.value?.items || []).filter((i) => i.state === 'ok'));
     const allCollChecked = computed(() => collableItems.value.length > 0
@@ -439,8 +472,8 @@ createApp({
         // 第 2 页起后端给不出 media_count（B站 只在第一页的 info 里带），不能让 total 被 0 覆盖，
         // 否则界面会显示「已列 20 / 0」。按 bvid 去重，翻页边界重复的条目不重复追加。
         const known = collection.value?.items || [];
-        const ids = new Set(known.map((i) => i.bvid));
-        const added = (data.items || []).filter((i) => !ids.has(i.bvid));
+        const ids = new Set(known.map((i) => i.bvid).filter(Boolean));
+        const added = (data.items || []).filter((i) => !i.bvid || !ids.has(i.bvid));
         collection.value = {
           ...collection.value,
           ...data,
@@ -524,8 +557,15 @@ createApp({
       || /y\.qq\.com\/.*\/(?:playlist\/\d+|taoge\.html)/i.test(value)
       // 酷狗歌单：`/yy/special/single/<id>.html`、`/plist/list/<id>`
       // 酷狗歌单 `/special/single/<id>`、`/plist/list/<id>`；专辑 `/yy/album/single/<id>.html`
-    || /kugou\.com\/.*\/(?:special\/single|plist\/list)\/\d+/i.test(value)
-    || /kugou\.com\/(?:.*\/)?album\/(?:single\/)?\d+/i.test(value);
+      || /kugou\.com\/.*\/(?:special\/single|plist\/list)\/\d+/i.test(value)
+      || /kugou\.com\/(?:.*\/)?album\/(?:single\/)?\d+/i.test(value)
+      // 播客节目（小宇宙 /podcast/<id> 与通用 RSS；排除单集 #vdacc-ep=）
+      || /xiaoyuzhoufm\.com\/podcast\/[0-9a-f]{24}/i.test(value)
+      || (!/#vdacc-ep=/i.test(value) && (
+        /^https?:\/\/(?:feed\.xyzfm\.space|feeds\.(?:fireside|transistor|megaphone|buzzsprout|captivate|acast|soundcloud|podbean)\.fm|feeds\.simplecast\.com|feeds\.npr\.org|rss\.art19\.com)\//i.test(value)
+        || /^https?:\/\/justpodmedia\.com\/rss\//i.test(value)
+        || /\.(?:rss|xml)(?:[?#]|$)/i.test(value)
+      ));
 
     async function probeUrl(target, inspectOnly = false) {
       const value = (target || url.value).trim();
@@ -735,7 +775,7 @@ createApp({
       const platform = result.value?.platform;
       const presetOpt = selectedPreset.value ? { preset: selectedPreset.value } : {};
       const sidecars = {
-        cover: withCover.value && ['douyin', 'bilibili', 'xiaohongshu'].includes(platform),
+        cover: withCover.value && ['douyin', 'bilibili', 'xiaohongshu', 'podcast'].includes(platform),
         subs: withSubs.value && platform === 'bilibili',
         danmaku: withDanmaku.value && platform === 'bilibili',
         ...(withMetadata.value ? { metadata: true } : {}),
@@ -743,6 +783,7 @@ createApp({
         ...(platform === 'netease' ? { lyricsTranslate: withLyricsTranslate.value } : {}),
       };
       if (album.value) {
+        const isPodcastList = album.value.kind === 'podcast';
         // 音乐封面由引擎内嵌；独立视频封面开关不冒充音乐 sidecar 能力。
         for (const track of albumTracks.value.filter((x) => checkedTracks.value.includes(x.id))) {
           // name 只是显示用（不参与落盘命名）：队列里与失败的任务卡靠它认出是哪首歌
@@ -750,6 +791,8 @@ createApp({
             url: track.url,
             formatIds: [''],
             name: track.author ? `${track.author} - ${track.title}` : track.title,
+            ...(isPodcastList && withMetadata.value ? { metadata: true } : {}),
+            ...(isPodcastList && withTranscribe.value ? { transcribe: true } : {}),
             ...presetOpt,
           });
         }
@@ -957,8 +1000,154 @@ createApp({
 
     function switchTab(tab) {
       if (tab === 'library' && !librarySupported.value) return;
+      if (tab === 'watchlist' && !watchlistSupported.value) return;
       activeTab.value = tab;
       if (tab === 'library' && !libraryLoaded.value) searchLocalLibrary(0);
+      if (tab === 'watchlist' && !watchlistLoaded.value) loadWatchlist();
+    }
+
+    function watchStatusLabel(status) {
+      if (status === 'up_to_date') return t('watchUpToDate');
+      if (status === 'updates_available') return t('watchUpdatesFound');
+      if (status === 'synced') return t('watchSynced');
+      if (status === 'error') return t('watchError');
+      return t('watchIdle');
+    }
+
+    async function loadWatchlist() {
+      if (!watchlistSupported.value) return;
+      watchlistError.value = '';
+      const data = await api('/api/watchlist');
+      if (data.ok && Array.isArray(data.items)) {
+        watchlistItems.value = data.items;
+        watchlistLoaded.value = true;
+      } else {
+        watchlistError.value = errorText(data);
+      }
+    }
+
+    async function submitAddWatch() {
+      if (!watchlistSupported.value || !watchNewUrl.value.trim() || watchlistBusy.value) return;
+      watchlistBusy.value = true;
+      watchlistError.value = '';
+      try {
+        const data = await api('/api/watchlist', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            url: watchNewUrl.value.trim(),
+            ...(watchNewName.value.trim() ? { name: watchNewName.value.trim() } : {}),
+            ...(watchNewPreset.value ? { preset: watchNewPreset.value } : {}),
+            intervalMin: Number(watchNewInterval.value) || 0,
+          },
+        });
+        if (!data.ok) {
+          watchlistError.value = errorText(data);
+          return;
+        }
+        watchlistItems.value = Array.isArray(data.items) ? data.items : watchlistItems.value;
+        watchNewUrl.value = '';
+        watchNewName.value = '';
+        message.value = t('watchAdded');
+      } finally {
+        watchlistBusy.value = false;
+      }
+    }
+
+    async function addCurrentListToWatch(title, kind) {
+      const target = url.value.trim();
+      if (!watchlistSupported.value || !target || watchlistBusy.value) return;
+      watchlistBusy.value = true;
+      try {
+        const data = await api('/api/watchlist', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            url: target,
+            ...(title ? { name: title } : {}),
+            ...(kind ? { kind } : {}),
+            ...(selectedPreset.value ? { preset: selectedPreset.value } : {}),
+          },
+        });
+        if (!data.ok) {
+          message.value = errorText(data);
+          return;
+        }
+        watchlistItems.value = Array.isArray(data.items) ? data.items : watchlistItems.value;
+        watchlistLoaded.value = true;
+        message.value = t('watchAdded');
+      } finally {
+        watchlistBusy.value = false;
+      }
+    }
+
+    async function toggleWatchEnabled(item) {
+      if (!item || watchlistBusy.value) return;
+      watchlistBusy.value = true;
+      watchlistError.value = '';
+      try {
+        const data = await api(`/api/watchlist/${encodeURIComponent(item.id)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: { enabled: !item.enabled },
+        });
+        if (!data.ok) {
+          watchlistError.value = errorText(data);
+          return;
+        }
+        if (Array.isArray(data.items)) watchlistItems.value = data.items;
+      } finally {
+        watchlistBusy.value = false;
+      }
+    }
+
+    async function removeWatch(item) {
+      if (!item || watchlistBusy.value) return;
+      watchlistBusy.value = true;
+      watchlistError.value = '';
+      try {
+        const data = await api(`/api/watchlist/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+        if (!data.ok) {
+          watchlistError.value = errorText(data);
+          return;
+        }
+        if (Array.isArray(data.items)) watchlistItems.value = data.items;
+        const nextPreviews = { ...watchPreviews.value };
+        delete nextPreviews[item.id];
+        watchPreviews.value = nextPreviews;
+      } finally {
+        watchlistBusy.value = false;
+      }
+    }
+
+    async function syncWatchItems(opts = {}) {
+      if (!watchlistSupported.value || watchlistBusy.value) return;
+      watchlistBusy.value = true;
+      watchlistError.value = '';
+      try {
+        const data = await api('/api/watchlist/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            preview: opts.preview === true,
+            ...(opts.id ? { id: opts.id } : {}),
+          },
+        });
+        if (!data || (!data.ok && !Array.isArray(data.items))) {
+          watchlistError.value = errorText(data);
+          return;
+        }
+        watchlistSummary.value = data;
+        if (Array.isArray(data.watchlist)) watchlistItems.value = data.watchlist;
+        const nextPreviews = { ...watchPreviews.value };
+        for (const it of data.items || []) {
+          if (opts.preview && it.items?.length) nextPreviews[it.id] = it;
+          else delete nextPreviews[it.id];
+        }
+        watchPreviews.value = nextPreviews;
+      } finally {
+        watchlistBusy.value = false;
+      }
     }
 
     function jumpToJobs() {
@@ -1099,6 +1288,9 @@ createApp({
       readerNextCursor.value = null;
       readerError.value = '';
       readerCopied.value = false;
+      readerClipBusy.value = false;
+      readerClipError.value = '';
+      readerClipResult.value = null;
       readerOpen.value = true;
       await loadReaderPage(0, false);
     }
@@ -1124,6 +1316,164 @@ createApp({
     function closeReader() {
       readerOpen.value = false;
       readerCopied.value = false;
+      readerClipBusy.value = false;
+      readerClipError.value = '';
+      readerClipResult.value = null;
+    }
+
+    const readerHasMedia = computed(() => (readerItem.value?.artifacts || []).some((a) => ['video', 'media', 'audio'].includes(a.kind)));
+    const readerHasVideo = computed(() => (readerItem.value?.artifacts || []).some((a) => ['video', 'media'].includes(a.kind)));
+    const readerCanBilingual = computed(() => {
+      if (!bilingualSupported.value) return false;
+      const langs = new Set();
+      for (const a of (readerItem.value?.artifacts || [])) {
+        if (a?.kind !== 'subtitle') continue;
+        const ext = String(a.ext || '').toLowerCase();
+        if (ext !== 'srt' && ext !== 'json') continue;
+        const lang = String(a.language || '').trim();
+        if (!lang || lang.includes('+')) continue;
+        langs.add(lang.toLowerCase());
+      }
+      return langs.size >= 2;
+    });
+
+    async function mergeReaderBilingual() {
+      const item = readerItem.value;
+      if (!item || !readerCanBilingual.value || readerClipBusy.value) return;
+      readerClipBusy.value = true;
+      readerClipError.value = '';
+      readerClipResult.value = null;
+      try {
+        const data = await api('/api/subtitles/bilingual', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            platform: item.platform,
+            source_id: item.sourceId,
+            ...(item.cid ? { cid: item.cid } : {}),
+            formats: ['srt', 'ass'],
+          },
+        });
+        if (!data.ok) {
+          readerClipError.value = errorText(data);
+          return;
+        }
+        readerClipResult.value = data;
+      } finally {
+        readerClipBusy.value = false;
+      }
+    }
+
+    async function exportLibraryMarkdown(item) {
+      if (!item || !markdownExportSupported.value) return;
+      const key = `${item.platform}:${item.sourceId}:${item.cid || 0}`;
+      if (exportingKey.value) return;
+      exportingKey.value = key;
+      libraryError.value = '';
+      try {
+        const data = await api('/api/export/markdown', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            platform: item.platform,
+            source_id: item.sourceId,
+            ...(item.cid ? { cid: item.cid } : {}),
+          },
+        });
+        if (!data.ok) {
+          libraryError.value = errorText(data);
+          return;
+        }
+        message.value = `${t('exportMarkdownDone')}: ${data.markdownPath}`;
+      } finally {
+        exportingKey.value = '';
+      }
+    }
+
+    async function exportReaderMarkdown() {
+      const item = readerItem.value;
+      if (!item || !markdownExportSupported.value || readerClipBusy.value) return;
+      readerClipBusy.value = true;
+      readerClipError.value = '';
+      readerClipResult.value = null;
+      try {
+        const data = await api('/api/export/markdown', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            platform: item.platform,
+            source_id: item.sourceId,
+            ...(item.cid ? { cid: item.cid } : {}),
+          },
+        });
+        if (!data.ok) {
+          readerClipError.value = errorText(data);
+          return;
+        }
+        readerClipResult.value = data;
+      } finally {
+        readerClipBusy.value = false;
+      }
+    }
+
+    async function clipFromCue(cue, mode = 'clip') {
+      const item = readerItem.value;
+      if (!item || !clipSupported.value || readerClipBusy.value) return;
+      readerClipBusy.value = true;
+      readerClipError.value = '';
+      readerClipResult.value = null;
+      try {
+        const data = await api('/api/clip', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: {
+            platform: item.platform,
+            source_id: item.sourceId,
+            ...(item.cid ? { cid: item.cid } : {}),
+            mode,
+            from_ms: Math.max(0, Math.round(Number(cue?.from_ms || 0))),
+            to_ms: Math.max(0, Math.round(Number(cue?.to_ms || cue?.from_ms || 0))),
+            pad_ms: 5000,
+            ...(mode === 'contact_sheet' ? { count: 6, cols: 3, width: 480 } : {}),
+          },
+        });
+        if (!data.ok) {
+          readerClipError.value = errorText(data);
+          return;
+        }
+        readerClipResult.value = data;
+      } finally {
+        readerClipBusy.value = false;
+      }
+    }
+
+    async function revealClipResult() {
+      const targetPath = readerClipResult.value?.path;
+      if (!targetPath) return;
+      const data = await api('/api/reveal', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: { path: targetPath },
+      });
+      if (!data.ok) readerClipError.value = errorText(data);
+    }
+
+    async function previewClipResult() {
+      const targetPath = readerClipResult.value?.path;
+      if (!targetPath) return;
+      const data = await api('/api/preview-url', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: { path: targetPath },
+      });
+      if (data.ok && data.url) {
+        if (readerClipResult.value?.mode === 'contact_sheet') {
+          window.open(data.url, '_blank', 'noopener,noreferrer');
+        } else {
+          previewUrl.value = data.url;
+          previewAudioUrl.value = '';
+        }
+      } else {
+        readerClipError.value = errorText(data);
+      }
     }
 
     function readerCueUrl(cue) {
@@ -1749,6 +2099,10 @@ createApp({
         historyReuse.value = health.capabilities?.historyReuse === true;
         batchesSupported.value = health.capabilities?.batches === true;
         librarySupported.value = health.capabilities?.library === true;
+        watchlistSupported.value = health.capabilities?.watchlist === true;
+        clipSupported.value = health.capabilities?.clip === true;
+        bilingualSupported.value = health.capabilities?.bilingualSubtitles === true;
+        markdownExportSupported.value = health.capabilities?.markdownExport === true;
         transcribeSupported.value = health.capabilities?.transcribe === true;
         document.documentElement.dataset.theme =
           localStorage.getItem('vdl-theme') || health.theme || 'light';
@@ -1760,6 +2114,7 @@ createApp({
       // 右栏要显示组件状态，挂载时就查一次（不必等用户打开设置）
       refreshComponents();
       loadPresets();
+      if (watchlistSupported.value) loadWatchlist();
       // 剪贴板监听：只在用户上次明确打开过时才恢复
       initClipWatch();
       if (batchesSupported.value) {
@@ -1814,7 +2169,11 @@ createApp({
       isBiliJob, refetchJobSidecars,
       checkedParts, isBatch, allChecked, someChecked, estimated, toggleAll, togglePart,
       batches, batchesSupported, partRangeInput, applyPartRange, cancelBatch, retryBatch, batchStatusLabel,
-      activeTab, switchTab, jumpToJobs, librarySupported, transcribeSupported,
+      activeTab, switchTab, jumpToJobs, librarySupported, watchlistSupported, clipSupported, bilingualSupported, markdownExportSupported, exportingKey, transcribeSupported,
+      watchlistItems, watchlistBusy, watchlistError, watchlistSummary, watchPreviews,
+      watchNewUrl, watchNewName, watchNewPreset, watchNewInterval,
+      watchStatusLabel, loadWatchlist, submitAddWatch, addCurrentListToWatch,
+      toggleWatchEnabled, removeWatch, syncWatchItems,
       batchMode, toggleBatchMode, toggleSearchMode, batchUrlsText, batchUrlsOnlyNew, parsedBatchUrls,
       batchUrlsPreview, batchPreviewBusy, previewBatchUrls, submitBatchUrls,
       batchOnlyNew, listOnlyNewPreview, listOnlyNewBusy, previewListOnlyNew, submitListOnlyNew,
@@ -1825,8 +2184,10 @@ createApp({
       readerOpen, readerItem, readerArtifacts, readerActiveIndex, readerMode, readerCues, readerText,
       readerTotal, readerLoadedLines, readerHasMore, readerBusy, readerError, readerCopied, readerCopyText,
       openReader, selectReaderArtifact, loadMoreReader, closeReader, readerCueUrl, copyReaderText,
+      readerHasMedia, readerHasVideo, readerCanBilingual, readerClipBusy, readerClipError, readerClipResult,
+      clipFromCue, mergeReaderBilingual, exportLibraryMarkdown, exportReaderMarkdown, revealClipResult, previewClipResult,
       partOpts, optOf, togglePartOpt, applySidecarsToAll, chosenFormat,
-      collection, collectionChecked, collectionBusy, collectionMore,
+      collection, collectionChecked, collectionBusy, collectionMore, collectionKindBadge,
       allCollChecked, someCollChecked, collableItems, toggleColl, toggleAllColl,
       loadMoreCollection, downloadCollection, loadCollection,
       activeJobs, finishedJobs, failedJobs, orderedJobs,

@@ -77,6 +77,11 @@ describe('服务端安全边界', () => {
     const health = await (await authed('/api/health')).json() as any;
     expect(health.capabilities.musicSearch).toEqual(['netease', 'qq', 'kuwo', 'kugou']);
     expect(health.capabilities.library).toBe(true);
+    expect(health.capabilities.watchlist).toBe(true);
+    expect(health.capabilities.clip).toBe(true);
+    expect(health.capabilities.bilingualSubtitles).toBe(true);
+    expect(health.capabilities.markdownExport).toBe(true);
+    expect(health.capabilities.mcpHttp).toBe(true);
     expect(health.capabilities.transcribe).toBe(false);
     const options = { method: 'POST', body: JSON.stringify({ query: '歌名', page: 0 }) };
     expect((await fetch(BASE + '/api/search', options)).status).toBe(401);
@@ -393,6 +398,7 @@ describe('队列持久化与事件重连', () => {
   test('首页暴露素材库、批量链接与元数据入口标记', async () => {
     const html = await (await fetch(`${BASE}/`)).text();
     expect(html).toContain('data-testid="nav-library"');
+    expect(html).toContain('data-testid="nav-watchlist"');
     expect(html).toContain('data-testid="toggle-batch-urls"');
     expect(html).toContain('data-testid="metadata-switch"');
     expect(html).toContain('data-testid="reader-dialog"');
@@ -421,5 +427,43 @@ describe('队列持久化与事件重连', () => {
       if (prev === null) rmSync(cfgFile, { force: true });
       else writeFileSync(cfgFile, prev);
     }
+  });
+
+  test('/api/clip 拒绝直接传入文件路径', async () => {
+    const res = await authed('/api/clip', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: 'C:\\Windows\\win.ini', from_ms: 0, to_ms: 1000 }),
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ ok: false, error: { code: 'bad_input' } });
+  });
+
+  test('/api/subtitles/bilingual 拒绝直接传入文件路径', async () => {
+    const res = await authed('/api/subtitles/bilingual', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: 'C:\\Windows\\win.ini' }),
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ ok: false, error: { code: 'bad_input' } });
+  });
+
+  test('/api/export/markdown 拒绝直接传入路径或任意导出目录', async () => {
+    const resPath = await authed('/api/export/markdown', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: 'C:\\Windows\\win.ini' }),
+    });
+    expect(resPath.status).toBe(400);
+    expect(await resPath.json()).toMatchObject({ ok: false, error: { code: 'bad_input' } });
+
+    const resDir = await authed('/api/export/markdown', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source_id: 'BV1x', export_dir: 'C:\\temp' }),
+    });
+    expect(resDir.status).toBe(400);
+    expect(await resDir.json()).toMatchObject({ ok: false, error: { code: 'bad_input' } });
   });
 });

@@ -30,7 +30,7 @@ import { throttle } from '../core/rate';
 import { shopSelection } from '../core/shop_selection';
 import { saveCover } from '../core/sidecar';
 import { authDir } from '../core/paths';
-import { mediaSource, type DownloadOptions, type ProbeResult } from '../core/types';
+import { mediaSource, type DownloadOptions, type ProbeResult, type ShopPicture } from '../core/types';
 import {
   buildNoteMetadata, extractNoteId, extractXhsImages, extractXhsVideoStreams,
   formatNoteText, parseInitialState, parseXiaohongshuNote, previewXiaohongshu,
@@ -247,29 +247,96 @@ async function getXiaohongshuImpl(
   }
 
   // 图文笔记
-  if (formatId && !['images', 'note'].includes(formatId)) {
-    throw new VdlError('bad_input', '小红书图文笔记档位可选 images 或 note');
+  if (formatId && !['images', 'live', 'note'].includes(formatId)) {
+    throw new VdlError('bad_input', '小红书图文笔记档位可选 images、live 或 note');
   }
+  const liveOnly = formatId === 'live';
   const chosen = sel.imageIndices ? sel.imageIndices : info.images.map((item) => item.index);
-  const plan: GalleryPicturePlan[] = chosen.map((index) => {
+  const selectedItems = chosen.map((index) => {
     const item = info.images[index - 1];
     if (!item) throw new VdlError('bad_input', '图片序号越界：' + index);
     if (sel.imageKeys && sel.imageKeys['image:' + index] !== item.imageKey) {
       throw new VdlError('identity_mismatch', '图片清单已变化，请重新解析后选择');
     }
-    return {
-      kind: 'image',
-      group: 'images',
-      index,
-      imageKey: item.imageKey,
-      urls: item.urls,
-      label: '第 ' + index + ' 张笔记图',
-      referer: REFERER,
-    };
+    return item;
   });
 
+  const plan: GalleryPicturePlan[] = [];
+  const missingLivePictures: ShopPicture[] = [];
+  const warnings: string[] = [];
+
+  if (liveOnly) {
+    const liveItems = selectedItems.filter((item) => item.livePhoto);
+    if (!liveItems.length) {
+      throw new VdlError('bad_input', '所选图片中没有实况图');
+    }
+    for (const item of liveItems) {
+      if (item.liveUrls.length > 0) {
+        plan.push({
+          kind: 'live_photo',
+          group: 'live',
+          index: item.index,
+          imageKey: item.imageKey,
+          urls: item.liveUrls,
+          label: '第 ' + item.index + ' 张实况视频',
+          referer: REFERER,
+        });
+      } else {
+        missingLivePictures.push({
+          kind: 'live_photo',
+          index: item.index,
+          imageKey: item.imageKey,
+          path: null,
+          skipped: false,
+          code: 'no_stream',
+          reason: '第 ' + item.index + ' 张实况图缺少可用视频流地址',
+        });
+        warnings.push(`第 ${item.index} 张实况图缺少可用视频流地址`);
+      }
+    }
+    if (!plan.length) {
+      throw new VdlError('no_stream', '实况图缺少可用视频流地址');
+    }
+  } else {
+    for (const item of selectedItems) {
+      plan.push({
+        kind: 'image',
+        group: 'images',
+        index: item.index,
+        imageKey: item.imageKey,
+        urls: item.urls,
+        label: '第 ' + item.index + ' 张笔记图',
+        referer: REFERER,
+      });
+      if (item.livePhoto) {
+        if (item.liveUrls.length > 0) {
+          plan.push({
+            kind: 'live_photo',
+            group: 'live',
+            index: item.index,
+            imageKey: item.imageKey,
+            urls: item.liveUrls,
+            label: '第 ' + item.index + ' 张实况视频',
+            referer: REFERER,
+          });
+        } else {
+          missingLivePictures.push({
+            kind: 'live_photo',
+            index: item.index,
+            imageKey: item.imageKey,
+            path: null,
+            skipped: false,
+            code: 'no_stream',
+            reason: '第 ' + item.index + ' 张实况图缺少可用视频流地址',
+          });
+          warnings.push(`第 ${item.index} 张实况图缺少可用视频流地址，仅保存静态原图`);
+        }
+      }
+    }
+  }
+
   const galleryRoot = resolveTemplateDir(outDir, opts.dirTemplate, {
-    platform: 'xiaohongshu', author: info.author, title: info.displayTitle, id: info.noteId, format: 'images',
+    platform: 'xiaohongshu', author: info.author, title: info.displayTitle, id: info.noteId, format: liveOnly ? 'live' : 'images',
   });
   const { dir, db } = await openGalleryDir({
     outDir: galleryRoot,
@@ -286,21 +353,26 @@ async function getXiaohongshuImpl(
     const noteSkipped = writeTextIfChanged(notePath, formatNoteText(info), opts.force === true);
     const metaSkipped = writeTextIfChanged(metaPath, JSON.stringify(buildNoteMetadata(info), null, 2) + '\n', opts.force === true);
 
-    const { pictures, imageFiles, detailImageFiles, imageBytes, failures } = await saveGalleryPictures(
+    const { pictures, imageFiles, detailImageFiles, imageBytes, livePhotoFiles, livePhotoBytes, failures } = await saveGalleryPictures(
       db, dir, plan, { force: opts.force },
     );
-    const warnings: string[] = [];
+    const kindOrder: Record<ShopPicture['kind'], number> = { image: 0, live_photo: 1, detail_image: 2 };
+    const allPictures = [...pictures, ...missingLivePictures].sort(
+      (a, b) => a.index - b.index || kindOrder[a.kind] - kindOrder[b.kind],
+    );
     if (imageFiles.length) warnings.push('笔记图片 ' + imageFiles.length + ' 张：' + join(dir, 'images'));
+    if (livePhotoFiles.length) warnings.push('实况视频 ' + livePhotoFiles.length + ' 段：' + join(dir, 'live'));
     const result: GalleryGetResult = {
       source: { platform: 'xiaohongshu', sourceId: info.noteId || null, primary: null, actualFormat: null },
-      path: join(dir, 'images'),
-      bytes: imageBytes,
-      skipped: noteSkipped && metaSkipped && pictures.every((file) => file.skipped),
+      path: join(dir, liveOnly ? 'live' : 'images'),
+      bytes: imageBytes + livePhotoBytes,
+      skipped: noteSkipped && metaSkipped && allPictures.every((file) => file.skipped),
       warnings,
-      pictures,
+      pictures: allPictures,
       imageFiles,
       detailImageFiles,
       imageBytes,
+      ...(livePhotoFiles.length ? { livePhotoFiles, livePhotoBytes } : {}),
       noteFile: notePath,
       metadataFile: metaPath,
       itemMeta: xhsItemMeta(info),

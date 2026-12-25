@@ -1,6 +1,6 @@
 # AGENTS.md —— 协作者与 AI 红线
 
-多平台中文媒体采集与本地素材库内核（抖音 / 小红书 / B 站 / 网易云 / QQ / 酷我 / 酷狗原生实现；其余站点由默认关闭的 `yt-dlp` 兜底），提供 CLI、Vue 3 Web、stdio MCP（`ts/src/mcp.ts`，9 工具）与 Android 独立端。
+多平台中文媒体采集与本地素材库内核（抖音 / 小红书 / B 站 / 网易云 / QQ / 酷我 / 酷狗原生实现；其余站点由默认关闭的 `yt-dlp` 兜底），提供 CLI、Vue 3 Web、stdio/HTTP MCP（`ts/src/mcp.ts` + `/mcp`，13 工具 + Resources）与 Android 独立端。
 
 > 动手改平台逻辑前先读 [docs/verified-facts.md](docs/verified-facts.md)（实测事实表）；使用、构建与发版见 [README.md](README.md)、[mobile/android/README.md](mobile/android/README.md)、[docs/RELEASE.md](docs/RELEASE.md)。
 
@@ -12,7 +12,7 @@
 4. **凭据隔离与测试隔离**：严禁读取用户日常浏览器 cookie（文件锁 + App-Bound Encryption 无解）；只通过本工具独立 `profile` 写 `%LOCALAPPDATA%\vdl\auth\`，永不入库或打印值。**运行测试/冒烟必须将 `LOCALAPPDATA`、`VDL_AUTH_DIR`、`VDL_STORE`、`VDL_BATCH_STORE`、`VDL_PRESETS_FILE` 重定向到临时目录，且不要固定全局 `VDL_ARCHIVE`**（防止跨用例污染及误删真实凭据）。
 5. **不做视觉/手感测试**：禁止将截图像素对比、暗色巡览、首屏耗时、帧率等作为用例或发布门槛；只写能证明「功能是否损坏」的功能测试。
 6. **本地服务与 MCP 安全**：
-   - `ts/src/server.ts` 默认仅绑 `127.0.0.1`（`--lan` 仅限内网），`/api/*` 校验 token 与同源 `Origin`，文件访问必须经 `jailedPath` 锁死输出目录，`/api/stream` 仅代理白名单域名，`PATCH /api/settings` 禁止远程改写外置转写命令；
+   - `ts/src/server.ts` 默认仅绑 `127.0.0.1`（`--lan` 仅限内网），`/api/*` 与 `/mcp` 校验 token 与同源 `Origin`，文件访问必须经 `jailedPath` 锁死输出目录，`/api/stream` 仅代理白名单域名，`PATCH /api/settings` 禁止远程改写外置转写命令；
    - `ts/src/mcp.ts` 的 `stdout` 只能输出行分隔 JSON-RPC，所有日志走 `stderr`；工具级失败返回 `result.isError`，不用 JSON-RPC protocol error。
 
 ## 二、核心工程约定

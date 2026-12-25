@@ -28,6 +28,64 @@ export const SERVER_NAME = 'vdacc';
 import pkg from '../../package.json';
 export const SERVER_VERSION = String((pkg as { version?: string }).version || '0.0.0');
 const PROTOCOL_VERSION = '2024-11-05';
+const SUPPORTED_PROTOCOLS = new Set(['2024-11-05', '2025-03-26']);
+
+export function buildResourceUri(ref: {
+  platform: string;
+  sourceId: string;
+  cid?: number | null;
+  kind: string;
+  ext: string;
+  language?: string | null;
+}): string {
+  const enc = encodeURIComponent;
+  const cid = ref.cid && Number.isSafeInteger(ref.cid) && ref.cid > 0 ? ref.cid : 0;
+  const base = `vdacc://artifact/${enc(ref.platform)}/${enc(ref.sourceId)}/${cid}/${enc(ref.kind)}/${enc(ref.ext)}`;
+  return ref.language ? `${base}?lang=${enc(ref.language)}` : base;
+}
+
+export function parseResourceUri(uri: string): {
+  platform: string;
+  sourceId: string;
+  cid: number;
+  kind: string;
+  ext: string;
+  language?: string;
+} | null {
+  let u: URL;
+  try { u = new URL(String(uri || '').trim()); } catch { return null; }
+  if (u.protocol !== 'vdacc:' || u.hostname !== 'artifact') return null;
+  if (u.username || u.password || u.port || u.hash) return null;
+  const rawParts = u.pathname.replace(/^\/+/, '').split('/');
+  if (rawParts.length !== 5) return null;
+  const parts: string[] = [];
+  for (const raw of rawParts) {
+    let dec: string;
+    try { dec = decodeURIComponent(raw); } catch { return null; }
+    if (!dec || dec === '.' || dec === '..' || /[\\/\0]/.test(dec)) return null;
+    parts.push(dec);
+  }
+  if (!/^\d+$/.test(parts[2])) return null;
+  const cid = Number(parts[2]);
+  if (!Number.isSafeInteger(cid) || cid < 0) return null;
+  const langParam = u.searchParams.get('lang');
+  if (langParam !== null && (!langParam || /\0/.test(langParam) || langParam.includes('..'))) return null;
+  return {
+    platform: parts[0],
+    sourceId: parts[1],
+    cid,
+    kind: parts[3],
+    ext: parts[4].toLowerCase(),
+    ...(langParam ? { language: langParam } : {}),
+  };
+}
+
+function resourceMimeType(ext: string): string {
+  const e = String(ext || '').toLowerCase();
+  if (e === 'json') return 'application/json';
+  if (e === 'xml') return 'application/xml';
+  return 'text/plain';
+}
 
 /** 单个工具的结果：直接进模型上下文的文本，**只放有用的字段**。 */
 type ToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
@@ -59,7 +117,7 @@ export const TOOLS: ToolDef[] = [
   {
     name: 'probe',
     description:
-      '解析一个媒体链接并列出可选档位（只读，不下载）。支持抖音及商城、B站（含分P/番剧）、'
+      '解析一个媒体链接并列出可选档位（只读，不下载）。支持抖音及商城、小红书、微信公众号文章、播客（小宇宙/RSS）、B站（含分P/番剧）、'
       + '网易云、QQ音乐、酷我、酷狗、m3u8 与直链；可粘贴整段分享文案。'
       + '按 label、ext、bitrate、available 和 warnings 核对实际档位，再把 id 交给 get。分P用所选 parts[].url。',
     inputSchema: {
@@ -78,7 +136,8 @@ export const TOOLS: ToolDef[] = [
       '按档位下载到本机输出目录。B站 会本地合并音视频（需要 ffmpeg）；'
       + 'B站字幕支持 sub_langs 多语言和 sub_formats 多格式（srt/txt/json）；'
       + '图集与商城图片按 imageFiles、detailImageFiles 查实际路径，图片合计 imageBytes 字节；'
-      + '小红书支持图文/视频及正文元数据（传 format_id=note 可零媒体流量单取正文与元数据，并用 read 读取）。'
+      + '小红书支持图文/实况图/视频及正文元数据（实况视频同时落盘于 livePhotoFiles 并登记为 live_photo artifact，format_id=live 可仅下实况视频，format_id=note 可零媒体流量单取正文与元数据并用 read 读取）。'
+      + '播客（小宇宙/RSS）默认保存音频 + Shownotes（note.txt）+ metadata.json 并支持外置转写；微信公众号文章默认归档正文、配图、metadata.json 与可选内嵌音视频（两者均可传 format_id=note 零媒体流量单取文本）。'
       + '完成后逐项核对 artifacts 的来源、请求和实际档位、路径、字节数。status=missing 时读 reason，旧记录清单可能为 null。done 只表示主任务完成，要求字幕时核对 artifacts、srt、srtCount 和 srtReason。wait_ms>0 时最多等这么久拿结果，'
       + '否则立刻返回 job_id，用 jobs 查进度。',
     inputSchema: {
@@ -115,12 +174,12 @@ export const TOOLS: ToolDef[] = [
   {
     name: 'album',
     description:
-      '列出专辑 / 歌单 / 收藏夹 / 合集的一批条目（默认 20 首，带 hasMore 与 nextOffset）。'
+      '列出专辑 / 歌单 / 播客（小宇宙节目/RSS）/ 收藏夹 / 合集 / B 站 UP 主投稿 / 稍后再看的一批条目（默认 20 首，带 hasMore 与 nextOffset）。'
       + '用户要「自己挑」时用这个，不要一次性全下。',
     inputSchema: {
       type: 'object',
       properties: {
-        url: { type: 'string', description: '专辑/歌单/收藏夹/合集链接' },
+        url: { type: 'string', description: '专辑/歌单/收藏夹/合集/UP 主投稿（space.bilibili.com/<uid>/video）/稍后再看（bilibili.com/list/watchlater）链接' },
         offset: { type: 'integer', minimum: 0, description: '从 0 开始，续页传上次返回的 nextOffset' },
       },
       required: ['url'],
@@ -137,7 +196,7 @@ export const TOOLS: ToolDef[] = [
       properties: {
         action: { type: 'string', enum: ['list', 'get', 'cancel', 'retry'] },
         id: { type: 'string', description: 'get、cancel、retry 必填，传下载时返回的 job_id' },
-        image_kind: { type: 'string', enum: ['image', 'detail_image'], description: 'retry 单张失败图片时与 image_index 一起传' },
+        image_kind: { type: 'string', enum: ['image', 'detail_image', 'live_photo'], description: 'retry 单张失败图片或实况视频时与 image_index 一起传' },
         image_index: { type: 'integer', minimum: 1, description: '原任务 artifacts 里失败图片的 index' },
       },
       additionalProperties: false,
@@ -146,7 +205,7 @@ export const TOOLS: ToolDef[] = [
   {
     name: 'batch',
     description:
-      '统一批量任务工具：支持多链接、B 站分 P 范围（part_range/parts）、收藏夹/合集、专辑/歌单的预览（preview）与分段入队提交（submit）。'
+      '统一批量任务工具：支持多链接、B 站分 P 范围（part_range/parts）、收藏夹/合集/UP 主投稿/稍后再看、专辑/歌单的预览（preview）与分段入队提交（submit）。'
       + '支持 only_new=true 增量同步（仅预览/提交 ts-archive.sqlite 中尚未完好落盘的新增条目）；'
       + '服务侧按 window_size 滚动入队并独立持久化，list/get 查状态，cancel 取消，retry 按 mode=incomplete/failed/missing/all 重试。',
     inputSchema: {
@@ -156,7 +215,7 @@ export const TOOLS: ToolDef[] = [
         id: { type: 'string', description: 'get/cancel/retry 必填，传 submit 返回的 batch_id（b_ 开头）' },
         url: { type: 'string', description: '单个入口链接（B 站分 P/番剧/收藏夹/合集或音乐专辑/歌单）' },
         urls: { type: 'array', minItems: 1, maxItems: 200, items: { type: 'string' }, description: '多链接数组（最多 200 条）' },
-        kind: { type: 'string', enum: ['urls', 'parts', 'collection', 'album', 'playlist'] },
+        kind: { type: 'string', enum: ['urls', 'parts', 'collection', 'album', 'playlist', 'podcast'] },
         part_range: { type: 'string', description: '1-based 序号范围，如 "1-10,15"' },
         parts: { type: 'array', minItems: 1, maxItems: 200, items: { type: 'integer', minimum: 1 } },
         offset: { type: 'integer', minimum: 0, description: '分页起点（默认 0）' },
@@ -265,6 +324,109 @@ export const TOOLS: ToolDef[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'clip',
+    description:
+      '基于授权输出目录内已登记的音视频产物（通过 job_id / batch_id+item_index / source_id 引用，禁止传任意文件路径）'
+      + '按时间段或章节切片（mode=clip）、抽取关键帧（mode=frames）或生成关键帧拼图（mode=contact_sheet），'
+      + '产物写入输出目录 _clips/ 并返回 schema=2 的 artifacts 清单。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: { type: 'string', description: '按任务 ID 定位' },
+        batch_id: { type: 'string', description: '按批次 ID 定位（需配合 item_index）' },
+        item_index: { type: 'integer', minimum: 1, description: '配合 batch_id 的 1-based 条目序号' },
+        source_id: { type: 'string', description: '按平台资源 ID 从持久档案定位（如 BV 号/曲目 ID）' },
+        platform: { type: 'string', description: '可选平台过滤（配合 source_id）' },
+        cid: { type: 'integer', minimum: 1, description: 'B 站分 P CID（配合 source_id）' },
+        mode: { type: 'string', enum: ['clip', 'frames', 'contact_sheet'], default: 'clip' },
+        from_ms: { type: 'number', minimum: 0, description: '起始毫秒数' },
+        to_ms: { type: 'number', minimum: 0, description: '结束毫秒数' },
+        start: { type: 'string', description: '起始时间字符串（秒数、MM:SS 或 HH:MM:SS(.mmm)）' },
+        end: { type: 'string', description: '结束时间字符串（秒数、MM:SS 或 HH:MM:SS(.mmm)）' },
+        pad_ms: { type: 'integer', minimum: 0, maximum: 120000, description: '前后额外扩展毫秒数（默认 0，起始钳制 >= 0）' },
+        chapter_index: { type: 'integer', minimum: 1, description: '按 1-based 章节序号切片（与起止时间互斥）' },
+        count: { type: 'integer', minimum: 1, maximum: 24, description: '抽帧/拼图张数（默认 6）' },
+        cols: { type: 'integer', minimum: 1, maximum: 8, description: '拼图列数（默认 min(3, count)）' },
+        width: { type: 'integer', minimum: 120, maximum: 1920, description: '帧/拼图单格宽度像素（默认 480）' },
+        reencode: { type: 'boolean', description: 'true 时精确重编码（H.264/AAC）；默认 stream copy' },
+        format: { type: 'string', enum: ['jpg', 'png'], default: 'jpg', description: 'frames / contact_sheet 输出格式' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'watchlist',
+    description:
+      '管理 Watchlist 关注清单（B 站收藏夹/合集/UP 主投稿/稍后再看/多 P、播客节目/RSS、网易云/QQ/酷狗歌单或专辑）并执行增量检查或同步。'
+      + 'action=list/add/update/remove 管理条目，preview 只检查新增（跳过档案已落盘与失效条目），sync 提交增量批次。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'add', 'update', 'remove', 'preview', 'sync'], default: 'list' },
+        id: { type: 'string', description: '关注项 ID（update/remove 必填，preview/sync 可选指定单项）' },
+        ids: { type: 'array', minItems: 1, maxItems: 50, items: { type: 'string' }, description: 'preview/sync 可选指定多项 ID' },
+        url: { type: 'string', description: '关注列表链接（add 必填）' },
+        name: { type: 'string', description: '显示名称（不超过 80 字）' },
+        kind: { type: 'string', enum: ['collection', 'playlist', 'album', 'parts', 'podcast'], description: '列表类型（可自动识别）' },
+        preset: { type: 'string', description: '绑定的下载预设 ID' },
+        format_id: { type: 'string', description: '绑定默认档位 ID' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: '每次最多展开新增条数（默认 20）' },
+        enabled: { type: 'boolean', description: '是否启用' },
+        interval_min: { type: 'integer', minimum: 0, maximum: 10080, description: '定时检查间隔分钟数（0=仅手动，或 5–10080）' },
+        due_only: { type: 'boolean', description: 'preview/sync 时仅处理已到期条目' },
+        window_size: { type: 'integer', minimum: 1, maximum: 20, description: '同步批次滚动入队窗口（默认 8）' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'bilingual',
+    description:
+      '将同一条目下已登记的两轨不同语言字幕（SRT/JSON）按时间轴对齐合并为双语 SRT / ASS（禁止直接传任意文件路径）。'
+      + '通过 job_id / batch_id+item_index / source_id 引用，输出写回主轨同目录并返回 schema=2 artifacts。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: { type: 'string', description: '按任务 ID 定位' },
+        batch_id: { type: 'string', description: '按批次 ID 定位（需配合 item_index）' },
+        item_index: { type: 'integer', minimum: 1, description: '配合 batch_id 的 1-based 条目序号' },
+        source_id: { type: 'string', description: '按平台资源 ID 从持久档案定位（如 BV 号）' },
+        platform: { type: 'string', description: '可选平台过滤（配合 source_id）' },
+        cid: { type: 'integer', minimum: 1, description: 'B 站分 P CID（配合 source_id）' },
+        primary_lang: { type: 'string', description: '主轨语言码（默认优先中文）' },
+        secondary_lang: { type: 'string', description: '副轨语言码（默认优先英文）' },
+        formats: { type: 'array', minItems: 1, maxItems: 2, items: { type: 'string', enum: ['srt', 'ass'] }, description: '输出格式，默认 ["srt", "ass"]' },
+        tolerance_ms: { type: 'integer', minimum: 0, maximum: 10000, description: '无重叠时的起点容差毫秒（默认 600）' },
+        order: { type: 'string', enum: ['primary-top', 'secondary-top'], default: 'primary-top', description: '上下行顺序' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'export_markdown',
+    description:
+      '将已登记的小红书/公众号图文、播客或 B 站字幕+章节导出为相对路径干净、离线可读的 Markdown Bundle（适配 Obsidian / Notion；禁止直接传入路径或任意导出目录）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: { type: 'string', description: '按任务 ID 定位' },
+        batch_id: { type: 'string', description: '按批次 ID 定位（需配合 item_index）' },
+        item_index: { type: 'integer', minimum: 1, description: '配合 batch_id 的 1-based 条目序号' },
+        source_id: { type: 'string', description: '按平台资源 ID 从持久档案定位' },
+        platform: { type: 'string', description: '可选平台过滤（配合 source_id）' },
+        cid: { type: 'integer', minimum: 1, description: 'B 站分 P CID（配合 source_id）' },
+        style: { type: 'string', enum: ['standard', 'obsidian'], default: 'standard', description: 'Markdown 链接与 callout 样式' },
+        subtitle_lang: { type: 'string', description: '指定导出字幕语言码（省略时优先双语与中文）' },
+        include_timestamps: { type: 'boolean', default: true, description: '字幕行是否保留时间戳' },
+        include_assets: { type: 'boolean', default: true, description: '是否复制封面、配图与关键帧' },
+        include_media: { type: 'boolean', default: true, description: '是否复制实况视频与内嵌音视频' },
+        include_main_media: { type: 'boolean', default: false, description: '是否复制主音视频文件' },
+        overwrite: { type: 'boolean', default: true, description: '同名导出目录已存在时是否覆盖' },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 /** 把日志引到 stderr：stdout 只许跑协议（写错一句整条连接就废）。返回还原函数。 */
@@ -284,9 +446,11 @@ export function summarizeProbe(data: any) {
     engine: data?.engine || null,
     title: media.title || '',
     author: media.author || '',
-    ...(data?.platform === 'xiaohongshu' && media.desc ? { desc: String(media.desc).slice(0, 300) } : {}),
+    ...(['xiaohongshu', 'podcast', 'wechat'].includes(data?.platform) && media.desc ? { desc: String(media.desc).slice(0, 300) } : {}),
+    ...(media.album ? { album: media.album } : {}),
     ...(data?.platform === 'douyin-shop' || media.images?.length || media.detailImages?.length ? {
       imageCount: media.images?.length || 0,
+      ...(media.livePhotoIndices?.length ? { livePhotoCount: media.livePhotoIndices.length, livePhotoIndices: media.livePhotoIndices } : {}),
       ...(data?.platform === 'douyin-shop' || media.detailImages?.length ? { detailCount: media.detailImages?.length || 0 } : {}),
       imageKeys: media.imageKeys,
     } : {}),
@@ -576,7 +740,7 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
       if (!url) return errText('bad_input: url 不能为空');
       const offset = Number(args?.offset ?? 0);
       if (!Number.isSafeInteger(offset) || offset < 0) return errText('bad_input: offset 必须是非负整数');
-      if (platformOf(url) === 'bilibili') {
+      if (platformOf(url) === 'bilibili' || /^(?:toview|watchlater)$/i.test(url)) {
         const page = Math.floor(offset / COLLECTION_PAGE_SIZE) + 1;
         const { status, data } = await deps.call('/api/collection', {
           method: 'POST', body: { url: firstUrl(url) || url, page },
@@ -595,7 +759,7 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
       const id = args?.id?.trim() || '';
       const action = args?.action === undefined ? (id ? 'get' : 'list') : args.action;
       const single = args?.image_kind !== undefined || args?.image_index !== undefined;
-      if (single && (action !== 'retry' || !['image', 'detail_image'].includes(args?.image_kind)
+      if (single && (action !== 'retry' || !['image', 'detail_image', 'live_photo'].includes(args?.image_kind)
         || !Number.isSafeInteger(args?.image_index) || args.image_index < 1)) {
         throw new VdlError('bad_input', '单张重试需同时指定 action=retry、image_kind 和 image_index');
       }
@@ -883,13 +1047,124 @@ async function callTool(name: string, args: any, deps: RpcDeps): Promise<ToolRes
       return okText(data);
     }
 
+    if (name === 'clip') {
+      if (args && typeof args === 'object' && 'path' in args) {
+        throw new VdlError('bad_input', '安全边界：clip 禁止直接传入文件路径，请用 job_id / batch_id / source_id 引用已登记产物');
+      }
+      const body: Record<string, unknown> = {};
+      const keys = [
+        'job_id', 'batch_id', 'item_index', 'source_id', 'platform', 'cid',
+        'mode', 'from_ms', 'to_ms', 'start', 'end', 'pad_ms', 'chapter_index',
+        'count', 'cols', 'width', 'reencode', 'format',
+      ];
+      for (const k of keys) {
+        if (args?.[k] !== undefined) body[k] = args[k];
+      }
+      const { status, data } = await deps.call('/api/clip', { method: 'POST', body });
+      if (!data?.ok) {
+        const error = data?.error || { code: `http_${status}`, message: `接口返回 HTTP ${status}`, next_action: '' };
+        return { ...okText({ error }), isError: true };
+      }
+      return okText(data);
+    }
+
+    if (name === 'watchlist') {
+      const action = String(args?.action || 'list').trim();
+      if (!['list', 'add', 'update', 'remove', 'preview', 'sync'].includes(action)) {
+        throw new VdlError('bad_input', 'action 必须是 list、add、update、remove、preview 或 sync');
+      }
+      if (action === 'list') {
+        const { status, data } = await deps.call('/api/watchlist');
+        checkJobResponse(status, data);
+        const items = Array.isArray(data.items) ? data.items : [];
+        return okText({ count: items.length, items });
+      }
+      if (action === 'add' || action === 'update') {
+        const body: Record<string, unknown> = {};
+        if (action === 'add' && args?.id !== undefined) body.id = args.id;
+        for (const [src, dst] of [
+          ['url', 'url'], ['name', 'name'], ['kind', 'kind'], ['preset', 'preset'],
+          ['format_id', 'formatId'], ['limit', 'limit'], ['enabled', 'enabled'], ['interval_min', 'intervalMin'],
+        ] as const) {
+          if (args?.[src] !== undefined) body[dst] = args[src];
+        }
+        if (action === 'add') {
+          const { status, data } = await deps.call('/api/watchlist', { method: 'POST', body });
+          checkJobResponse(status, data);
+          return okText({ item: data.item, count: (data.items || []).length });
+        }
+        const id = String(args?.id || '').trim();
+        if (!id) throw new VdlError('bad_input', 'update 需要提供关注项 id');
+        const { status, data } = await deps.call(`/api/watchlist/${encodeURIComponent(id)}`, { method: 'PATCH', body });
+        checkJobResponse(status, data);
+        return okText({ item: data.item, count: (data.items || []).length });
+      }
+      if (action === 'remove') {
+        const id = String(args?.id || '').trim();
+        if (!id) throw new VdlError('bad_input', 'remove 需要提供关注项 id');
+        const { status, data } = await deps.call(`/api/watchlist/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        checkJobResponse(status, data);
+        return okText({ id, removed: true, count: (data.items || []).length });
+      }
+      const body: Record<string, unknown> = { preview: action === 'preview' };
+      for (const [src, dst] of [
+        ['id', 'id'], ['ids', 'ids'], ['due_only', 'dueOnly'], ['limit', 'limit'], ['window_size', 'windowSize'],
+      ] as const) {
+        if (args?.[src] !== undefined) body[dst] = args[src];
+      }
+      const { status, data } = await deps.call('/api/watchlist/sync', { method: 'POST', body });
+      if (data && Array.isArray(data.items) && !data.ok) {
+        return { ...okText(data), isError: true };
+      }
+      checkJobResponse(status, data);
+      return okText(data);
+    }
+
+    if (name === 'bilingual') {
+      if (args && typeof args === 'object' && 'path' in args) {
+        throw new VdlError('bad_input', '安全边界：bilingual 禁止直接传入文件路径，请用 job_id / batch_id / source_id 引用已登记字幕');
+      }
+      const body: Record<string, unknown> = {};
+      for (const k of [
+        'job_id', 'batch_id', 'item_index', 'source_id', 'platform', 'cid',
+        'primary_lang', 'secondary_lang', 'formats', 'tolerance_ms', 'order',
+      ]) {
+        if (args?.[k] !== undefined) body[k] = args[k];
+      }
+      const { status, data } = await deps.call('/api/subtitles/bilingual', { method: 'POST', body });
+      if (!data?.ok) {
+        const error = data?.error || { code: `http_${status}`, message: `接口返回 HTTP ${status}`, next_action: '' };
+        return { ...okText({ error }), isError: true };
+      }
+      return okText(data);
+    }
+
+    if (name === 'export_markdown') {
+      if (args && typeof args === 'object' && ('path' in args || 'export_dir' in args || 'exportDir' in args)) {
+        throw new VdlError('bad_input', '安全边界：export_markdown 禁止直接传入路径或任意导出目录，请用 job_id / batch_id / source_id 引用已登记产物');
+      }
+      const body: Record<string, unknown> = {};
+      for (const k of [
+        'job_id', 'batch_id', 'item_index', 'source_id', 'platform', 'cid',
+        'style', 'subtitle_lang', 'include_timestamps', 'include_assets', 'include_media', 'include_main_media', 'overwrite',
+      ]) {
+        if (args?.[k] !== undefined) body[k] = args[k];
+      }
+      const { status, data } = await deps.call('/api/export/markdown', { method: 'POST', body });
+      if (!data?.ok) {
+        const error = data?.error || { code: `http_${status}`, message: `接口返回 HTTP ${status}`, next_action: '' };
+        return { ...okText({ error }), isError: true };
+      }
+      return okText(data);
+    }
+
     return errText(`unknown_tool: ${name}`);
   } catch (err) {
     if (name === 'jobs' || name === 'get') {
       const { error } = failBody('ts', 'mcp', err);
       return { ...okText({ id: jobId, job_id: jobId, error }), isError: true };
     }
-    if (name === 'batch' || name === 'read' || name === 'presets' || name === 'library') {
+    if (name === 'batch' || name === 'read' || name === 'presets' || name === 'library' || name === 'clip' || name === 'watchlist' || name === 'bilingual' || name === 'export_markdown') {
       const { error } = failBody('ts', 'mcp', err);
       return { ...okText({ ...(batchId ? { id: batchId, batch_id: batchId } : {}), error }), isError: true };
     }
@@ -909,9 +1184,14 @@ export async function handleRpc(msg: any, deps: RpcDeps): Promise<any | null> {
   const method = String(msg?.method || '');
 
   if (method === 'initialize') {
+    const reqProto = String(msg?.params?.protocolVersion || '');
+    const protocolVersion = SUPPORTED_PROTOCOLS.has(reqProto) ? reqProto : PROTOCOL_VERSION;
     return reply({
-      protocolVersion: PROTOCOL_VERSION,
-      capabilities: { tools: { listChanged: false } },
+      protocolVersion,
+      capabilities: {
+        tools: { listChanged: false },
+        resources: { subscribe: false, listChanged: false },
+      },
       serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
     });
   }
@@ -924,6 +1204,78 @@ export async function handleRpc(msg: any, deps: RpcDeps): Promise<any | null> {
     const result = await callTool(name, args, deps);
     // MCP：工具级失败放在 result.isError，而不是 JSON-RPC error——否则宿主会当成协议故障
     return reply(result);
+  }
+  if (method === 'resources/templates/list') {
+    return reply({
+      resourceTemplates: [{
+        uriTemplate: 'vdacc://artifact/{platform}/{sourceId}/{cid}/{kind}/{ext}{?lang}',
+        name: 'VDACC 已登记文本产物',
+        description: '通过平台、资源 ID、CID、产物类型与扩展名安全读取授权输出目录内的字幕、歌词、笔记与元数据文本',
+        mimeType: 'text/plain',
+      }],
+    });
+  }
+  if (method === 'resources/list') {
+    const { data } = await deps.call('/api/library', { method: 'POST', body: { limit: 50, offset: 0 } });
+    const resources: Array<{ uri: string; name: string; description: string; mimeType: string }> = [];
+    const items = Array.isArray(data?.items) ? data.items : [];
+    for (const item of items) {
+      const arts = Array.isArray(item?.artifacts) ? item.artifacts : [];
+      for (const art of arts) {
+        if (!art?.readable || !art?.ext) continue;
+        if (resources.length >= 100) break;
+        const uri = buildResourceUri({
+          platform: String(item.platform || ''),
+          sourceId: String(item.sourceId || ''),
+          cid: item.cid ?? null,
+          kind: String(art.kind || ''),
+          ext: String(art.ext || ''),
+          language: art.language || null,
+        });
+        const label = [item.title || item.sourceId, art.kind, art.language, art.ext].filter(Boolean).join(' · ');
+        resources.push({
+          uri,
+          name: label,
+          description: `${item.platform} ${item.sourceId}${item.cid ? ` (cid ${item.cid})` : ''}`,
+          mimeType: resourceMimeType(art.ext),
+        });
+      }
+      if (resources.length >= 100) break;
+    }
+    return reply({ resources });
+  }
+  if (method === 'resources/read') {
+    const rawUri = String(msg?.params?.uri || '');
+    const parsed = parseResourceUri(rawUri);
+    if (!parsed) {
+      return fail(-32602, `Invalid VDACC resource URI: ${rawUri}`);
+    }
+    const { status, data } = await deps.call('/api/artifacts/read', {
+      method: 'POST',
+      body: {
+        platform: parsed.platform,
+        sourceId: parsed.sourceId,
+        ...(parsed.cid > 0 ? { cid: parsed.cid } : {}),
+        kind: parsed.kind,
+        ...(parsed.language ? { language: parsed.language } : {}),
+        ...(parsed.kind === 'subtitle' && parsed.ext ? { subtitleFormat: parsed.ext } : {}),
+        raw: true,
+        limit: 500,
+        maxChars: 40000,
+      },
+    });
+    if (!data?.ok) {
+      const code = data?.error?.code;
+      const rpcCode = (status === 404 || status === 403 || code === 'not_found' || code === 'forbidden') ? -32002 : -32602;
+      return fail(rpcCode, data?.error?.message || `Resource read failed (${status})`);
+    }
+    return reply({
+      contents: [{
+        uri: rawUri,
+        mimeType: resourceMimeType(parsed.ext),
+        text: String(data.text ?? ''),
+      }],
+    });
   }
   return fail(-32601, `Method not found: ${method}`);
 }

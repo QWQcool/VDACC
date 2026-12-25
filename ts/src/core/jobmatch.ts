@@ -72,8 +72,8 @@ export function reusableHistory(job: Job, request: JobRequest, outDir: string): 
   // 旧直链任务按 basename 登记，历史中的同名文件也可能来自另一个 URL。
   const directMedia = artifacts.find(a => a.platform === 'sniff' && a.kind === 'video');
   if (directMedia && (!URL.canParse(request.url) || directMedia.sourceId !== sniffSourceId(request.url))) return false;
-  // 图集/商城的素材顺序或单张文件可能变化，每次仍由引擎按来源和摘要逐张确认。
-  if (artifacts.some(a => a.platform === 'douyin-shop' || a.kind === 'image' || a.kind === 'detail_image')) return false;
+  // 图集/商城/公众号的素材顺序或单张文件可能变化，每次仍由引擎按来源和摘要逐张确认。
+  if (artifacts.some(a => a.platform === 'douyin-shop' || a.platform === 'wechat' || a.kind === 'image' || a.kind === 'detail_image' || a.kind === 'live_photo')) return false;
   const has = (kind: string) => artifacts.some(a => a.kind === kind);
   if ((request.chapters && job.chapterStatus !== 'embedded')
     || (request.cover && !has('cover'))

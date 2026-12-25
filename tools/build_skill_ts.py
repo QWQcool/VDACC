@@ -50,7 +50,7 @@ MCP_README = """VDACC MCP（Windows）
 解压到固定目录。将 Agent 的 MCP 服务器类型设为 stdio，command 填解压后
 vdacc-mcp.exe 的完整路径，args 设为 []。默认启动后等待宿主通过标准输入发送请求。
 连接后用 tools/list 查看参数，search 搜索音乐，probe 查看可用素材，get 下载，album 翻页，jobs 查询或重试，
-batch 预览并分段提交多链接/分P范围/收藏夹合集/歌单任务，read 分页读取授权输出目录内已登记的字幕、歌词、弹幕或小红书笔记正文与元数据文本，presets 管理共享下载预设，library 基于 SQLite FTS5 检索本地已落盘素材并返回可直接传给 read 的定位标识。
+batch 预览并分段提交多链接/分P范围/收藏夹合集/歌单任务，read 分页读取授权输出目录内已登记的字幕、歌词、弹幕或小红书笔记正文与元数据文本，presets 管理共享下载预设，library 基于 SQLite FTS5 检索本地已落盘素材并返回可直接传给 read 的定位标识，clip 对已登记音视频按时间段或章节切片、抽帧或生成关键帧拼图，watchlist 管理关注清单并执行增量检查或同步，bilingual 将同一条目两轨不同语言字幕合并导出双语 SRT/ASS，export_markdown 将图文/播客/字幕章节导出为离线可读的 Markdown Bundle。同时支持 MCP Resources（vdacc://artifact/...）以及本地 HTTP 服务上的 Streamable HTTP MCP 端点（/mcp，复用 token 与同源校验）。
 B站单取多轨多格式字幕可用 get/batch 的 format_id=subtitle 与 sub_langs、sub_formats，语言码来自当前分 P 的 probe 结果。
 
 在解压目录的 PowerShell 中运行

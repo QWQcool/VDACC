@@ -179,8 +179,10 @@ class Transfer(private val ctx: Context, private val paths: Paths, private val f
                 throw BridgeException("EACCES", "无法创建暂存目录 ${it.absolutePath}")
             } }
 
+            if (job.cancelled) throw Cancelled()
             var conn = open(job, written)
             job.connection = conn
+            if (job.cancelled) throw Cancelled()
 
             var status = conn.responseCode
             // 416 = Range 起点已在文件末尾之外。两个真实成因：
@@ -282,24 +284,31 @@ class Transfer(private val ctx: Context, private val paths: Paths, private val f
                 .put("name", published.optString("name", job.name))
                 .put("outKind", published.optString("outKind")))
         } catch (_: Cancelled) {
-            emit(job.id, JSONObject()
-                .put("status", "cancelled")
-                .put("bytes", if (file.exists()) file.length() else written)
-                .put("total", job.total))
+            emitCancelled(job, file, written)
         } catch (error: BridgeException) {
-            emit(job.id, JSONObject()
-                .put("status", "failed")
-                .put("code", error.code)
-                .put("message", error.message ?: error.code)
-                .put("bytes", if (file.exists()) file.length() else written)
-                .put("total", job.total))
+            // cancel() 通过 disconnect() 打断阻塞读；若已置取消标记，抛出的中断异常仍属正常取消
+            if (job.cancelled) {
+                emitCancelled(job, file, written)
+            } else {
+                emit(job.id, JSONObject()
+                    .put("status", "failed")
+                    .put("code", error.code)
+                    .put("message", error.message ?: error.code)
+                    .put("bytes", if (file.exists()) file.length() else written)
+                    .put("total", job.total))
+            }
         } catch (error: Exception) {
-            emit(job.id, JSONObject()
-                .put("status", "failed")
-                .put("code", "EIO")
-                .put("message", "${error.javaClass.simpleName}: ${error.message}")
-                .put("bytes", if (file.exists()) file.length() else written)
-                .put("total", job.total))
+            // disconnect() 在真机上会让 input.read() 抛 SocketException/IOException，不能误报成 EIO
+            if (job.cancelled) {
+                emitCancelled(job, file, written)
+            } else {
+                emit(job.id, JSONObject()
+                    .put("status", "failed")
+                    .put("code", "EIO")
+                    .put("message", "${error.javaClass.simpleName}: ${error.message}")
+                    .put("bytes", if (file.exists()) file.length() else written)
+                    .put("total", job.total))
+            }
         } finally {
             jobs.remove(job.id)
             try {
@@ -340,6 +349,13 @@ class Transfer(private val ctx: Context, private val paths: Paths, private val f
             // 忽略
         }
         wakeLock = null
+    }
+
+    private fun emitCancelled(job: Job, file: File, written: Long) {
+        emit(job.id, JSONObject()
+            .put("status", "cancelled")
+            .put("bytes", if (file.exists()) file.length() else written)
+            .put("total", job.total))
     }
 
     /** 更新给服务轮询的快照（字节数/总量/文件名）。 */

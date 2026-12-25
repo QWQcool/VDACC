@@ -198,6 +198,7 @@ function collectStreamUrls(streamObj: any): string[] {
   for (const codec of ['h264', 'h265', 'av1', 'h266']) {
     for (const entry of Array.isArray(streamObj[codec]) ? streamObj[codec] : []) {
       if (typeof entry?.masterUrl === 'string') urls.push(entry.masterUrl);
+      if (typeof entry?.url === 'string') urls.push(entry.url);
       if (Array.isArray(entry?.backupUrls)) {
         for (const b of entry.backupUrls) if (typeof b === 'string') urls.push(b);
       }
@@ -222,14 +223,15 @@ export function extractXhsImages(rawNote: any): XhsImageItem[] {
       img?.urlPre,
     ].filter((u): u is string => typeof u === 'string'));
     if (!candidates.length) continue;
-    const liveUrls = img?.livePhoto ? collectStreamUrls(img.stream) : [];
+    const liveUrls = collectStreamUrls(img?.stream);
+    const livePhoto = Boolean(img?.livePhoto) || liveUrls.length > 0;
     items.push({
       index: items.length + 1,
       imageKey: stableXhsImageKey(img, candidates[0]),
       urls: candidates,
       width: Number(img?.width || 0),
       height: Number(img?.height || 0),
-      livePhoto: !!img?.livePhoto,
+      livePhoto,
       liveUrls,
     });
   }
@@ -373,6 +375,7 @@ export function buildNoteMetadata(info: XhsNoteInfo) {
     interact: info.interact,
     imageCount: info.images.length,
     livePhotoCount: info.images.filter((i) => i.livePhoto).length,
+    livePhotoIndices: info.images.filter((i) => i.livePhoto).map((i) => i.index),
     durationMs: info.durationMs,
   };
 }
@@ -503,27 +506,49 @@ export function buildXhsProbeFromInfo(info: XhsNoteInfo): ProbeResult {
     if (!info.images.length) {
       throw new VdlError('no_stream', '这篇小红书笔记没有可下载的图片或视频流');
     }
+    const liveItems = info.images.filter((i) => i.livePhoto);
+    const liveCount = liveItems.length;
+    const liveWithUrls = liveItems.filter((i) => i.liveUrls.length > 0);
+    const liveMissingCount = liveCount - liveWithUrls.length;
     formats.push(format({
       id: 'images',
-      label: `图集（${info.images.length} 张）`,
+      label: liveCount > 0 ? `图集（${info.images.length} 张，含 ${liveCount} 张实况）` : `图集（${info.images.length} 张）`,
       width: info.images[0].width,
       height: info.images[0].height,
       ext: 'jpg',
       recommended: true,
     }));
+    if (liveCount > 0) {
+      formats.push(format({
+        id: 'live',
+        label: `仅实况视频（${liveCount} 段）`,
+        width: liveItems[0].width,
+        height: liveItems[0].height,
+        ext: 'mp4',
+        recommended: false,
+        available: liveWithUrls.length > 0,
+        reason: liveWithUrls.length > 0 ? null : '平台未返回实况视频流地址',
+      }));
+    }
     formats.push(format({
       id: 'note',
       label: '仅笔记正文与元数据',
       ext: 'txt',
       recommended: false,
     }));
-    const liveCount = info.images.filter((i) => i.livePhoto).length;
-    if (liveCount > 0) warnings.push(`含 ${liveCount} 张实况图（当前保存静态原图，实况信息记入 metadata.json）`);
+    if (liveCount > 0 && liveWithUrls.length === 0) {
+      warnings.push(`含 ${liveCount} 张实况图，但平台未返回视频流地址（仅能保存静态原图）`);
+    } else if (liveMissingCount > 0) {
+      warnings.push(`含 ${liveCount} 张实况图，其中 ${liveMissingCount} 张缺少平台返回的视频流地址（将仅保存静态原图并标注缺失）`);
+    }
   }
 
   const imageKeys = info.type === 'normal'
     ? Object.fromEntries(info.images.map((item) => ['image:' + item.index, item.imageKey]))
     : undefined;
+  const livePhotoIndices = info.type === 'normal'
+    ? info.images.filter((i) => i.livePhoto).map((i) => i.index)
+    : [];
 
   return {
     schema: 2,
@@ -543,6 +568,7 @@ export function buildXhsProbeFromInfo(info: XhsNoteInfo): ProbeResult {
       ...(info.type === 'normal' ? {
         images: info.images.map((item) => item.urls[0]),
         imageKeys,
+        ...(livePhotoIndices.length ? { livePhotoIndices } : {}),
       } : {}),
     },
     formats,

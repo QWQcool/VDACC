@@ -2,6 +2,8 @@ import { resolve } from 'node:path';
 import { getDouyin, probeDouyin } from './engines/douyin';
 import { getShop, probeShop } from './engines/douyin_shop';
 import { getXiaohongshu, probeXiaohongshu } from './engines/xiaohongshu';
+import { getPodcast, probePodcast } from './engines/podcast';
+import { getWechat, probeWechat } from './engines/wechat';
 import { GalleryImageError } from './core/gallery';
 import { imageIndices } from './core/shop_selection';
 import { resolveTarget } from './core/dispatch';
@@ -20,7 +22,11 @@ import { downloaderFor, musicDownloadPlatforms } from './engines/downloaders';
 import { canHandle as canSniff, getSniff, probeSniff } from './engines/sniff';
 import { loadConfig } from './core/config';
 import { applyPresetOptions, deletePreset, getPreset, listPresets, savePreset } from './core/presets';
-import { recordArtifacts } from './core/archive';
+import { createMediaClip } from './core/clip';
+import { mergeRegisteredBilingualSubtitles } from './core/bilingual_subtitles';
+import { exportMarkdownBundle } from './core/markdown_export';
+import { addWatchItem, listWatchlist, removeWatchItem, syncWatchlist, updateWatchItem } from './core/watchlist';
+import { getArchivedAssetMeta, listArchivedArtifacts, recordArtifacts } from './core/archive';
 import { buildArtifacts } from './core/artifacts';
 import { applyTranscribeHook } from './core/transcribe';
 import { searchLibrary } from './core/library';
@@ -53,6 +59,11 @@ const KNOWN_FLAGS = new Set([
   '--images', '--detail-images',
   '--preset', '--dir-template', '--file-template', '--name', '--desc',
   '--author', '--kind', '--since', '--until', '--reindex',
+  '--mode', '--start', '--end', '--from-ms', '--to-ms', '--pad-ms', '--chapter',
+  '--count', '--cols', '--width', '--reencode', '--cid', '--image-format',
+  '--id', '--interval', '--enabled', '--disabled', '--due',
+  '--primary-lang', '--secondary-lang', '--formats', '--tolerance-ms',
+  '--style', '--no-timestamps', '--no-assets', '--no-media', '--include-main-media', '--export-dir',
   '--json', '--limit', '--album', '--playlist', '--offset', '--dry-run', '--format', '--cover',
   '--subs', '--danmaku', '--lyrics', '--lyrics-translate',
   '--status', '--offline', '--clear', '--renew', '--qr', '--timeout',
@@ -80,6 +91,8 @@ async function probe(url: string): Promise<ProbeResult> {
     case 'douyin': return probeDouyin(url);
     case 'douyin-shop': return probeShop(url);
     case 'xiaohongshu': return probeXiaohongshu(url);
+    case 'podcast': return probePodcast(url);
+    case 'wechat': return probeWechat(url);
     case 'netease': return probeNetease(url);
     case 'qq': return probeQQ(url);
     case 'kuwo': return probeKuwo(url);
@@ -109,7 +122,7 @@ function human(res: ProbeResult) {
   // 平台名给人看时用中文；引擎名保持原样（排查时要能和代码对上）
   const PLATFORM_LABEL: Record<string, string> = {
     'douyin-shop': '抖音商城', douyin: '抖音', xiaohongshu: '小红书', bilibili: 'B站',
-    netease: '网易云', qq: 'QQ音乐', kuwo: '酷我', kugou: '酷狗', sniff: '直链',
+    netease: '网易云', qq: 'QQ音乐', kuwo: '酷我', kugou: '酷狗', podcast: '播客', wechat: '公众号', sniff: '直链',
   };
   console.log(m.title);
   if (m.cid) console.log(`  CID ${m.cid}`);
@@ -126,6 +139,91 @@ function human(res: ProbeResult) {
   }
   // warnings 是「不假装支持」的落点（未登录、试听片段、会员档被拒），人读输出也必须看到
   for (const w of res.warnings || []) console.log(`  注意：${w}`);
+}
+
+async function downloadSingleTarget(
+  targetUrl: string,
+  reqFormat: string | null,
+  dlOpts: DownloadOptions,
+  selection: { imageIndices?: number[]; detailIndices?: number[] } = {},
+  warnSidecarScope = true,
+) {
+  const resolvedPreset = applyPresetOptions(reqFormat, dlOpts);
+  const activeFormat = resolvedPreset.formatId;
+  const activeOpts = resolvedPreset.options;
+  if (requiresBiliOptions(activeOpts, activeFormat)) {
+    requireBili(targetUrl);
+  }
+  const resolvedTarget = await resolveTarget(targetUrl);
+  const platform = resolvedTarget.platform;
+  const target = resolvedTarget.target;
+  const selecting = !!(selection.imageIndices || selection.detailIndices);
+  if (selecting && !['douyin-shop', 'douyin', 'xiaohongshu', 'wechat'].includes(platform)) throw new VdlError('bad_input', '选图只支持图集或商城商品');
+  const dlLyrics = {
+    lyricsOnly: activeOpts.lyricsOnly, translateLyrics: activeOpts.lyricsTranslate, force: activeOpts.force,
+    dirTemplate: activeOpts.dirTemplate, fileTemplate: activeOpts.fileTemplate, metadata: activeOpts.metadata,
+  };
+  const tplOpts = {
+    dirTemplate: activeOpts.dirTemplate, fileTemplate: activeOpts.fileTemplate,
+    metadata: activeOpts.metadata, force: activeOpts.force,
+  };
+  if (['douyin', 'douyin-shop', 'xiaohongshu', 'podcast', 'wechat', 'bilibili', 'netease', 'qq', 'kuwo', 'kugou'].includes(platform)) {
+    if (warnSidecarScope && (activeOpts.subs || activeOpts.danmaku) && platform !== 'bilibili') {
+      console.error(`--subs / --danmaku 目前只支持 B站，${platform} 会忽略这些参数`);
+    }
+    if (warnSidecarScope && (activeOpts.lyricsOnly || activeOpts.lyricsTranslate) && platform !== 'netease') {
+      console.error(`--lyrics / --lyrics-translate 目前只支持网易云，${platform} 会忽略`);
+    }
+    const rawOut = platform === 'douyin'
+      ? await getDouyin(target, activeFormat, outDir, { ...activeOpts, ...selection })
+      : platform === 'douyin-shop'
+        ? await getShop(target, activeFormat, outDir, { ...selection, dirTemplate: activeOpts.dirTemplate, metadata: activeOpts.metadata, force: activeOpts.force })
+        : platform === 'xiaohongshu'
+          ? await getXiaohongshu(target, activeFormat, outDir, { ...activeOpts, ...selection })
+          : platform === 'podcast'
+            ? await getPodcast(target, activeFormat, outDir, activeOpts)
+            : platform === 'wechat'
+              ? await getWechat(target, activeFormat, outDir, { ...activeOpts, ...selection })
+              : platform === 'netease'
+          ? await getNetease(targetUrl, activeFormat, outDir, dlLyrics)
+          : platform === 'qq'
+            ? await getQQ(targetUrl, activeFormat, outDir, tplOpts)
+            : platform === 'kuwo'
+              ? await getKuwo(targetUrl, activeFormat, outDir, tplOpts)
+              : platform === 'kugou'
+                ? await getKugou(targetUrl, activeFormat, outDir, tplOpts)
+                : await getBilibiliApi(targetUrl, activeFormat, outDir, activeOpts);
+    const out = await applyTranscribeHook(rawOut, outDir, activeOpts);
+    const payload = downloadJson(out, activeFormat, activeOpts);
+    recordArtifacts(payload.artifacts, outDir, {
+      subtitles: (out as any).subtitles,
+      chaptersEmbedded: (out as any).chapterStatus === 'embedded',
+      item: (out as any).itemMeta,
+    });
+    return { platform, out, payload, activeFormat, activeOpts };
+  }
+  if (platform === 'unsupported' && canSniff(targetUrl)) {
+    if (warnSidecarScope && (activeOpts.subs || activeOpts.danmaku)) {
+      console.error('--subs / --danmaku 只支持 B站，嗅探会忽略这些参数');
+    }
+    const out = await applyTranscribeHook(await getSniff(targetUrl, activeFormat, outDir, tplOpts), outDir, activeOpts);
+    const payload = downloadJson(out, activeFormat, activeOpts);
+    recordArtifacts(payload.artifacts, outDir, {
+      subtitles: (out as any).subtitles,
+      item: (out as any).itemMeta,
+    });
+    return { platform, out, payload, activeFormat, activeOpts };
+  }
+  if (platform === 'unsupported' && loadConfig().allowGeneric && genericInstalled()) {
+    const out = await applyTranscribeHook(await getGeneric(targetUrl, activeFormat, outDir, tplOpts), outDir, activeOpts);
+    const payload = downloadJson(out, activeFormat, activeOpts);
+    recordArtifacts(payload.artifacts, outDir, {
+      subtitles: (out as any).subtitles,
+      item: (out as any).itemMeta,
+    });
+    return { platform, out, payload, activeFormat, activeOpts };
+  }
+  throw new VdlError('engine_unavailable', `不支持的站点：${targetUrl}（可在设置里启用通用解析）`);
 }
 
 async function main() {
@@ -266,6 +364,322 @@ async function main() {
       process.exit(1);
     }
   }
+  if (cmd === 'clip') {
+    const sourceId = (positional[0] || '').trim();
+    if (!sourceId) {
+      console.error('用法: bun src/cli.ts clip <source_id> [--platform p] [--cid N] [--mode clip|frames|contact_sheet] [--start t --end t | --from-ms N --to-ms N | --chapter N] [--pad-ms N] [--count N] [--cols N] [--width N] [--reencode] [--image-format jpg|png] [-o dir] [--json]');
+      process.exit(2);
+    }
+    try {
+      const cid = has('--cid') ? Number(flag('--cid')) : undefined;
+      if (cid !== undefined && (!Number.isSafeInteger(cid) || cid < 1)) {
+        throw new VdlError('bad_input', 'cid 必须是正整数');
+      }
+      const rows = listArchivedArtifacts({
+        platform: has('--platform') ? flag('--platform') || undefined : undefined,
+        sourceId,
+        cid,
+        outDir,
+        limit: 200,
+      });
+      const candidates = rows.map((rec) => ({
+        kind: rec.kind as any,
+        platform: rec.platform,
+        sourceId: rec.sourceId,
+        actualFormat: rec.actualFormat || null,
+        requestedFormat: null,
+        status: 'saved' as const,
+        path: rec.path,
+        bytes: rec.bytes,
+        ext: rec.ext || null,
+        reason: null,
+        ...(rec.platform === 'bilibili' ? { cid: rec.cid } : {}),
+      }));
+      const res = await createMediaClip({
+        outDir,
+        candidates,
+        mode: has('--mode') ? flag('--mode') || undefined : undefined,
+        from_ms: has('--from-ms') ? Number(flag('--from-ms')) : undefined,
+        to_ms: has('--to-ms') ? Number(flag('--to-ms')) : undefined,
+        start: has('--start') ? flag('--start') || undefined : undefined,
+        end: has('--end') ? flag('--end') || undefined : undefined,
+        pad_ms: has('--pad-ms') ? Number(flag('--pad-ms')) : undefined,
+        chapter_index: has('--chapter') ? Number(flag('--chapter')) : undefined,
+        count: has('--count') ? Number(flag('--count')) : undefined,
+        cols: has('--cols') ? Number(flag('--cols')) : undefined,
+        width: has('--width') ? Number(flag('--width')) : undefined,
+        reencode: has('--reencode'),
+        format: has('--image-format') ? flag('--image-format') || undefined : undefined,
+      });
+      if (has('--json')) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        const rangeLabel = `${(res.range.from_ms / 1000).toFixed(2)}s-${(res.range.to_ms / 1000).toFixed(2)}s`;
+        console.log(`完成 [${res.mode}] ${rangeLabel}${res.range.chapterTitle ? `（${res.range.chapterTitle}）` : ''}，产出 ${res.artifacts.length} 项：`);
+        for (const art of res.artifacts) {
+          console.log(`  ${art.kind}  ${art.path} (${Math.max(1, Math.round((art.bytes || 0) / 1024))} KB)`);
+        }
+      }
+      process.exit(0);
+    } catch (err) {
+      const body = fail('cli', 'ts', err);
+      if (has('--json')) console.log(JSON.stringify(body, null, 2));
+      else {
+        console.error(body.error?.message || String(err));
+        if (body.error?.next_action) console.error(`下一步: ${body.error.next_action}`);
+      }
+      process.exit(body.error?.code === 'bad_input' ? 2 : 1);
+    }
+  }
+  if (cmd === 'watch') {
+    const action = positional[0] || 'list';
+    try {
+      if (action === 'list') {
+        const items = listWatchlist();
+        if (has('--json')) console.log(JSON.stringify({ ok: true, items }, null, 2));
+        else if (!items.length) console.log('关注清单为空');
+        else {
+          for (const item of items) {
+            const flagState = item.enabled ? '启用' : '暂停';
+            const iv = item.intervalMin ? `${item.intervalMin}m` : '手动';
+            console.log(`${item.id}\t[${flagState}/${iv}]\t${item.name}\t${item.url}${item.preset ? `\t预设:${item.preset}` : ''}${item.lastStatus ? `\t状态:${item.lastStatus}` : ''}`);
+          }
+        }
+        process.exit(0);
+      }
+      if (action === 'add') {
+        const rawUrl = positional[1] || '';
+        const item = addWatchItem({
+          id: has('--id') ? flag('--id') : undefined,
+          url: rawUrl,
+          name: has('--name') ? flag('--name') : undefined,
+          kind: has('--kind') ? flag('--kind') : undefined,
+          preset: has('--preset') ? flag('--preset') : undefined,
+          formatId: formatId || undefined,
+          limit: has('--max') ? Number(flag('--max')) : undefined,
+          intervalMin: has('--interval') ? Number(flag('--interval')) : undefined,
+          enabled: has('--disabled') ? false : true,
+        });
+        if (has('--json')) console.log(JSON.stringify({ ok: true, item, items: listWatchlist() }, null, 2));
+        else console.log(`已加入关注：${item.id}  ${item.name} (${item.kind})`);
+        process.exit(0);
+      }
+      if (action === 'update') {
+        const id = positional[1] || '';
+        if (!id) throw new VdlError('bad_input', '用法: watch update <id> [--name ...] [--preset ...] [--format ...] [--max N] [--interval N] [--enabled|--disabled]');
+        const patch: Record<string, unknown> = {};
+        if (has('--name')) patch.name = flag('--name');
+        if (has('--kind')) patch.kind = flag('--kind');
+        if (has('--preset')) patch.preset = flag('--preset') || '';
+        if (has('--format')) patch.formatId = flag('--format') || '';
+        if (has('--max')) patch.limit = Number(flag('--max'));
+        if (has('--interval')) patch.intervalMin = Number(flag('--interval'));
+        if (has('--enabled')) patch.enabled = true;
+        else if (has('--disabled')) patch.enabled = false;
+        const item = updateWatchItem(id, patch);
+        if (has('--json')) console.log(JSON.stringify({ ok: true, item, items: listWatchlist() }, null, 2));
+        else console.log(`已更新关注：${item.id}  ${item.name}`);
+        process.exit(0);
+      }
+      if (action === 'remove' || action === 'delete' || action === 'rm') {
+        const id = positional[1] || '';
+        if (!id) throw new VdlError('bad_input', '用法: watch remove <id>');
+        const removed = removeWatchItem(id);
+        if (!removed) throw new VdlError('not_found', `未找到关注项：${id}`);
+        if (has('--json')) console.log(JSON.stringify({ ok: true, id, removed: true, items: listWatchlist() }, null, 2));
+        else console.log(`已移除关注：${id}`);
+        process.exit(0);
+      }
+      throw new VdlError('bad_input', '用法: watch <list|add <url>|update <id>|remove <id>> [--json]');
+    } catch (err) {
+      const body = fail('cli', 'ts', err);
+      if (has('--json')) console.log(JSON.stringify(body, null, 2));
+      else console.error(body.error?.message || String(err));
+      process.exit(body.error?.code === 'bad_input' ? 2 : 1);
+    }
+  }
+  if (cmd === 'sync') {
+    const preview = has('--preview');
+    if (!preview) setLimitBytesPerSec(loadConfig().limitRate || 0);
+    const jsonMode = has('--json');
+    try {
+      const id = positional[0] || undefined;
+      const summary = await syncWatchlist({
+        outDir,
+        id,
+        preview,
+        dueOnly: has('--due'),
+        limit: has('--max') ? Number(flag('--max')) : undefined,
+      }, {
+        submitBatch: async (watchItem, batchPreview, options) => {
+          const results: any[] = [];
+          for (let i = 0; i < batchPreview.items.length; i += 1) {
+            const entry = batchPreview.items[i];
+            if (!jsonMode) console.log(`[${watchItem.name} ${i + 1}/${batchPreview.items.length}] ${entry.name}`);
+            try {
+              const { out, payload } = await downloadSingleTarget(entry.url, options.formatId || null, options, {}, false);
+              results.push({
+                index: entry.index, name: entry.name, url: entry.url, status: 'done',
+                ok: true, skipped: payload.skipped, path: out.path, bytes: out.bytes,
+                artifacts: payload.artifacts, warnings: payload.warnings,
+              });
+              if (!jsonMode) console.log(`  ${out.skipped ? '已存在' : '完成'} ${out.path} (${out.bytes} 字节)`);
+            } catch (err) {
+              const error = fail(entry.platform || platformOf(entry.url), 'ts', err).error;
+              results.push({ index: entry.index, name: entry.name, url: entry.url, status: 'failed', ok: false, artifacts: [], error });
+              if (!jsonMode) console.error(`  失败：${error.message}`);
+            }
+          }
+          const counts = computeBatchCounts(results);
+          return { batchId: null, counts, items: results, failed: counts.failed };
+        },
+      });
+      if (jsonMode) {
+        console.log(JSON.stringify(summary, null, 2));
+      } else if (summary.checked === 0) {
+        console.log('没有需要检查的关注项（全部最新或已暂停）');
+      } else if (summary.upToDate) {
+        console.log(`全部最新（已检查 ${summary.checked} 项，跳过归档 ${summary.totalArchivedSkipped} 条）`);
+      } else {
+        for (const it of summary.items) {
+          if (!it.ok) console.error(`[${it.id}] 失败：${it.error?.message}`);
+          else if (it.upToDate) console.log(`[${it.id}] 已是最新（跳过归档 ${it.archivedSkipped} 条）`);
+          else console.log(`[${it.id}] ${preview ? '发现新增' : '已同步新增'} ${it.newCount} 条（跳过归档 ${it.archivedSkipped} 条）`);
+        }
+      }
+      process.exit(summary.ok ? 0 : 1);
+    } catch (err) {
+      const body = fail('cli', 'ts', err);
+      if (jsonMode) console.log(JSON.stringify(body, null, 2));
+      else console.error(body.error?.message || String(err));
+      process.exit(body.error?.code === 'bad_input' ? 2 : 1);
+    }
+  }
+  if (cmd === 'bilingual') {
+    const sourceId = (positional[0] || '').trim();
+    if (!sourceId) {
+      console.error('用法: bun src/cli.ts bilingual <source_id> [--platform p] [--cid N] [--primary-lang zh-CN] [--secondary-lang en-US] [--formats srt,ass] [--tolerance-ms 600] [-o dir] [--json]');
+      process.exit(2);
+    }
+    try {
+      const cid = has('--cid') ? Number(flag('--cid')) : undefined;
+      if (cid !== undefined && (!Number.isSafeInteger(cid) || cid < 1)) {
+        throw new VdlError('bad_input', 'cid 必须是正整数');
+      }
+      const rows = listArchivedArtifacts({
+        platform: has('--platform') ? flag('--platform') || undefined : undefined,
+        sourceId,
+        cid,
+        outDir,
+        limit: 200,
+      });
+      const candidates = rows.map((rec) => ({
+        kind: rec.kind as any,
+        platform: rec.platform,
+        sourceId: rec.sourceId,
+        actualFormat: rec.actualFormat || null,
+        requestedFormat: null,
+        status: 'saved' as const,
+        path: rec.path,
+        bytes: rec.bytes,
+        ext: rec.ext || null,
+        reason: null,
+        ...(rec.platform === 'bilibili' ? { cid: rec.cid } : {}),
+        ...(rec.language ? { language: rec.language } : {}),
+        ...(rec.kind === 'subtitle' && rec.ext ? { subtitleFormat: rec.ext as any } : {}),
+      }));
+      const res = mergeRegisteredBilingualSubtitles({
+        outDir,
+        candidates,
+        primaryLang: has('--primary-lang') ? flag('--primary-lang') || undefined : undefined,
+        secondaryLang: has('--secondary-lang') ? flag('--secondary-lang') || undefined : undefined,
+        formats: has('--formats') ? flag('--formats') || undefined : undefined,
+        toleranceMs: has('--tolerance-ms') ? Number(flag('--tolerance-ms')) : undefined,
+      });
+      if (has('--json')) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(`合并双语字幕完成（${res.primaryLang} + ${res.secondaryLang}，共 ${res.stats.totalCues} 条，匹配 ${res.stats.matchedSecondary} / 未匹配 ${res.stats.unmatchedSecondary}）：`);
+        for (const art of res.artifacts) {
+          console.log(`  ${art.ext}  ${art.path} (${art.bytes} 字节)`);
+        }
+      }
+      process.exit(0);
+    } catch (err) {
+      const body = fail('cli', 'ts', err);
+      if (has('--json')) console.log(JSON.stringify(body, null, 2));
+      else {
+        console.error(body.error?.message || String(err));
+        if (body.error?.next_action) console.error(`下一步: ${body.error.next_action}`);
+      }
+      process.exit(body.error?.code === 'bad_input' ? 2 : 1);
+    }
+  }
+  if (cmd === 'export') {
+    const sourceId = (positional[0] || '').trim();
+    if (!sourceId) {
+      console.error('用法: bun src/cli.ts export <source_id> [--platform p] [--cid N] [--style standard|obsidian] [--sub-lang zh-CN] [--no-timestamps] [--no-assets] [--no-media] [--include-main-media] [--export-dir dir] [-o dir] [--json]');
+      process.exit(2);
+    }
+    try {
+      const cid = has('--cid') ? Number(flag('--cid')) : undefined;
+      if (cid !== undefined && (!Number.isSafeInteger(cid) || cid < 1)) {
+        throw new VdlError('bad_input', 'cid 必须是正整数');
+      }
+      const platform = has('--platform') ? flag('--platform') || undefined : undefined;
+      const rows = listArchivedArtifacts({ platform, sourceId, cid, outDir, limit: 200 });
+      const candidates = rows.map((rec) => ({
+        kind: rec.kind as any,
+        platform: rec.platform,
+        sourceId: rec.sourceId,
+        actualFormat: rec.actualFormat || null,
+        requestedFormat: null,
+        status: 'saved' as const,
+        path: rec.path,
+        bytes: rec.bytes,
+        ext: rec.ext || null,
+        reason: null,
+        ...(rec.platform === 'bilibili' ? { cid: rec.cid } : {}),
+        ...(rec.language ? { language: rec.language } : {}),
+        ...(rec.kind === 'subtitle' && rec.ext ? { subtitleFormat: rec.ext as any } : {}),
+      }));
+      const itemMeta = getArchivedAssetMeta({
+        platform: platform || candidates[0]?.platform,
+        sourceId,
+        cid,
+        outDir,
+      });
+      const exportDirArg = has('--export-dir') ? flag('--export-dir') || undefined : undefined;
+      const res = await exportMarkdownBundle({
+        outDir,
+        candidates,
+        itemMeta,
+        style: has('--style') ? flag('--style') || undefined : undefined,
+        subtitleLang: has('--sub-lang') ? flag('--sub-lang') || undefined : undefined,
+        includeTimestamps: !has('--no-timestamps'),
+        includeAssets: !has('--no-assets'),
+        includeMedia: !has('--no-media'),
+        includeMainMedia: has('--include-main-media'),
+        exportRoot: exportDirArg,
+      });
+      if (has('--json')) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(`Markdown Bundle 导出完成（${res.style}）：${res.markdownPath}`);
+        console.log(`  素材: 图片 ${res.stats.images} / 媒体 ${res.stats.media} / 章节 ${res.stats.chapters} / 字幕 ${res.stats.subtitleCues}`);
+        for (const w of res.warnings) console.log(`  提示: ${w}`);
+      }
+      process.exit(0);
+    } catch (err) {
+      const body = fail('cli', 'ts', err);
+      if (has('--json')) console.log(JSON.stringify(body, null, 2));
+      else {
+        console.error(body.error?.message || String(err));
+        if (body.error?.next_action) console.error(`下一步: ${body.error.next_action}`);
+      }
+      process.exit(body.error?.code === 'bad_input' ? 2 : 1);
+    }
+  }
   if (cmd === 'doctor') {
   const report = await runDoctor();
   if (has('--json')) {
@@ -391,6 +805,11 @@ if (cmd === 'auth') {
     + '\n      bun src/cli.ts batch <url...|urls> [--parts 1-10,15] [--offset N] [--max N] [--preview] [--preset id] [--dir-template tpl] [--file-template tpl] [--metadata] [--format id] [-o dir] [--json]'
     + '\n      bun src/cli.ts presets [list|show <id>|save <id> --name <名称> ...|delete <id>] [--json]'
     + '\n      bun src/cli.ts library [关键词] [--platform p] [--author a] [--kind k] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--limit N] [--offset N] [--reindex] [-o dir] [--json]'
+    + '\n      bun src/cli.ts clip <source_id> [--platform p] [--cid N] [--mode clip|frames|contact_sheet] [--start t --end t | --from-ms N --to-ms N | --chapter N] [--pad-ms N] [--count N] [--cols N] [--width N] [--reencode] [--image-format jpg|png] [-o dir] [--json]'
+    + '\n      bun src/cli.ts watch <list|add <url>|update <id>|remove <id>> [--id id] [--name 名称] [--preset id] [--format id] [--max N] [--interval 分钟] [--enabled|--disabled] [--json]'
+    + '\n      bun src/cli.ts sync [id] [--preview] [--due] [--max N] [-o dir] [--json]'
+    + '\n      bun src/cli.ts bilingual <source_id> [--platform p] [--cid N] [--primary-lang zh-CN] [--secondary-lang en-US] [--formats srt,ass] [--tolerance-ms 600] [-o dir] [--json]'
+    + '\n      bun src/cli.ts export <source_id> [--platform p] [--cid N] [--style standard|obsidian] [--sub-lang zh-CN] [--no-timestamps] [--no-assets] [--no-media] [--include-main-media] [--export-dir dir] [-o dir] [--json]'
     + '\n      bun src/cli.ts search "<关键词>" [--platform all|netease|qq|kuwo|kugou] [--page N] [--page-size N] [--json]');
     process.exit(2);
   }
@@ -422,87 +841,6 @@ if (cmd === 'auth') {
       if (has('--json')) console.log(JSON.stringify(res, null, 2));
       else human(res);
       process.exit(res.ok ? 0 : 1);
-    }
-
-    async function downloadSingleTarget(
-      targetUrl: string,
-      reqFormat: string | null,
-      dlOpts: DownloadOptions,
-      selection: { imageIndices?: number[]; detailIndices?: number[] } = {},
-      warnSidecarScope = true,
-    ) {
-      const resolvedPreset = applyPresetOptions(reqFormat, dlOpts);
-      const activeFormat = resolvedPreset.formatId;
-      const activeOpts = resolvedPreset.options;
-      if (requiresBiliOptions(activeOpts, activeFormat)) {
-        requireBili(targetUrl);
-      }
-      const resolvedTarget = await resolveTarget(targetUrl);
-      const platform = resolvedTarget.platform;
-      const target = resolvedTarget.target;
-      const selecting = !!(selection.imageIndices || selection.detailIndices);
-      if (selecting && !['douyin-shop', 'douyin', 'xiaohongshu'].includes(platform)) throw new VdlError('bad_input', '选图只支持图集或商城商品');
-      const dlLyrics = {
-        lyricsOnly: activeOpts.lyricsOnly, translateLyrics: activeOpts.lyricsTranslate, force: activeOpts.force,
-        dirTemplate: activeOpts.dirTemplate, fileTemplate: activeOpts.fileTemplate, metadata: activeOpts.metadata,
-      };
-      const tplOpts = {
-        dirTemplate: activeOpts.dirTemplate, fileTemplate: activeOpts.fileTemplate,
-        metadata: activeOpts.metadata, force: activeOpts.force,
-      };
-      if (['douyin', 'douyin-shop', 'xiaohongshu', 'bilibili', 'netease', 'qq', 'kuwo', 'kugou'].includes(platform)) {
-        if (warnSidecarScope && (activeOpts.subs || activeOpts.danmaku) && platform !== 'bilibili') {
-          console.error(`--subs / --danmaku 目前只支持 B站，${platform} 会忽略这些参数`);
-        }
-        if (warnSidecarScope && (activeOpts.lyricsOnly || activeOpts.lyricsTranslate) && platform !== 'netease') {
-          console.error(`--lyrics / --lyrics-translate 目前只支持网易云，${platform} 会忽略`);
-        }
-        const rawOut = platform === 'douyin'
-          ? await getDouyin(target, activeFormat, outDir, { ...activeOpts, ...selection })
-          : platform === 'douyin-shop'
-            ? await getShop(target, activeFormat, outDir, { ...selection, dirTemplate: activeOpts.dirTemplate, metadata: activeOpts.metadata, force: activeOpts.force })
-            : platform === 'xiaohongshu'
-              ? await getXiaohongshu(target, activeFormat, outDir, { ...activeOpts, ...selection })
-              : platform === 'netease'
-              ? await getNetease(targetUrl, activeFormat, outDir, dlLyrics)
-              : platform === 'qq'
-                ? await getQQ(targetUrl, activeFormat, outDir, tplOpts)
-                : platform === 'kuwo'
-                  ? await getKuwo(targetUrl, activeFormat, outDir, tplOpts)
-                  : platform === 'kugou'
-                    ? await getKugou(targetUrl, activeFormat, outDir, tplOpts)
-                    : await getBilibiliApi(targetUrl, activeFormat, outDir, activeOpts);
-        const out = await applyTranscribeHook(rawOut, outDir, activeOpts);
-        const payload = downloadJson(out, activeFormat, activeOpts);
-        recordArtifacts(payload.artifacts, outDir, {
-          subtitles: (out as any).subtitles,
-          chaptersEmbedded: (out as any).chapterStatus === 'embedded',
-          item: (out as any).itemMeta,
-        });
-        return { platform, out, payload, activeFormat, activeOpts };
-      }
-      if (platform === 'unsupported' && canSniff(targetUrl)) {
-        if (warnSidecarScope && (activeOpts.subs || activeOpts.danmaku)) {
-          console.error('--subs / --danmaku 只支持 B站，嗅探会忽略这些参数');
-        }
-        const out = await applyTranscribeHook(await getSniff(targetUrl, activeFormat, outDir, tplOpts), outDir, activeOpts);
-        const payload = downloadJson(out, activeFormat, activeOpts);
-        recordArtifacts(payload.artifacts, outDir, {
-          subtitles: (out as any).subtitles,
-          item: (out as any).itemMeta,
-        });
-        return { platform, out, payload, activeFormat, activeOpts };
-      }
-      if (platform === 'unsupported' && loadConfig().allowGeneric && genericInstalled()) {
-        const out = await applyTranscribeHook(await getGeneric(targetUrl, activeFormat, outDir, tplOpts), outDir, activeOpts);
-        const payload = downloadJson(out, activeFormat, activeOpts);
-        recordArtifacts(payload.artifacts, outDir, {
-          subtitles: (out as any).subtitles,
-          item: (out as any).itemMeta,
-        });
-        return { platform, out, payload, activeFormat, activeOpts };
-      }
-      throw new VdlError('engine_unavailable', `不支持的站点：${targetUrl}（可在设置里启用通用解析）`);
     }
 
     if (cmd === 'batch') {
@@ -699,7 +1037,7 @@ if (cmd === 'auth') {
 
     try {
       const { platform, out, payload, activeFormat, activeOpts } = await downloadSingleTarget(url, formatId, opts, selection, true);
-      if (['douyin', 'douyin-shop', 'xiaohongshu', 'bilibili', 'netease', 'qq', 'kuwo', 'kugou'].includes(platform)) {
+      if (['douyin', 'douyin-shop', 'xiaohongshu', 'podcast', 'wechat', 'bilibili', 'netease', 'qq', 'kuwo', 'kugou'].includes(platform)) {
         if (has('--json')) {
           console.log(JSON.stringify(payload, null, 2));
         } else {
@@ -712,8 +1050,13 @@ if (cmd === 'auth') {
           if ('metadataFile' in out && out.metadataFile) console.log(`元数据 ${out.metadataFile}`);
           if ('pictures' in out) {
             for (const file of (out as any).pictures) {
-              const group = file.kind === 'image' ? (platform === 'douyin-shop' ? '商品图' : '图片') : '详情图';
-              console.log(`${group} ${file.index} ${file.skipped ? '已存在' : '已保存'} ${file.path}`);
+              const group = file.kind === 'live_photo'
+                ? '实况视频'
+                : file.kind === 'image' ? (platform === 'douyin-shop' ? '商品图' : '图片') : '详情图';
+              const detail = file.path
+                ? `${file.skipped ? '已存在' : '已保存'} ${file.path}`
+                : `缺失（${file.reason || file.code || '无可用地址'}）`;
+              console.log(`${group} ${file.index} ${detail}`);
             }
           }
           if ('actualFormat' in out && out.actualFormat) console.log(`音质 ${out.actualFormat.label}（${out.actualFormat.ext}）`);

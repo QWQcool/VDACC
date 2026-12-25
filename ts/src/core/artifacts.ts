@@ -12,6 +12,15 @@ interface Sidecars extends BiliSidecarStatus {
 export interface ArtifactInput extends Sidecars, Partial<ShopImageFiles> {
   source: ArtifactSource;
   pictures?: ShopPicture[];
+  extraMedia?: Array<{
+    kind: 'audio' | 'video';
+    path: string | null;
+    actualFormat?: string | null;
+    reason?: string | null;
+    code?: string;
+    index?: number;
+    skipped?: boolean;
+  }>;
   path: string;
   cover?: string | null;
   coverReason?: string;
@@ -79,10 +88,12 @@ function addSidecars(add: ReturnType<typeof recorder>['add'], out: Sidecars, opt
 export function buildArtifacts(out: ArtifactInput, requested: string | null, opts: DownloadOptions): DownloadArtifact[] {
   const { files, add } = recorder(out.source, requested, out.srtCid);
   if (out.source.primary) add(out.source.primary, out.path);
-  const imageFormat = (kind: 'image' | 'detail_image') =>
-    out.source.platform === 'douyin-shop'
-      ? (kind === 'image' ? 'shop-images' : 'shop-detail')
-      : (kind === 'image' ? 'images' : 'detail');
+  const imageFormat = (kind: 'image' | 'detail_image' | 'live_photo') =>
+    kind === 'live_photo'
+      ? 'live-photo'
+      : out.source.platform === 'douyin-shop'
+        ? (kind === 'image' ? 'shop-images' : 'shop-detail')
+        : (kind === 'image' ? 'images' : 'detail');
   if (out.pictures) {
     for (const picture of out.pictures) {
       const { kind, path, reason, ...details } = picture;
@@ -91,6 +102,13 @@ export function buildArtifacts(out: ArtifactInput, requested: string | null, opt
   } else {
     for (const path of out.imageFiles || []) add('image', path, null, imageFormat('image'));
     for (const path of out.detailImageFiles || []) add('detail_image', path, null, imageFormat('detail_image'));
+    for (const path of out.livePhotoFiles || []) add('live_photo', path, null, imageFormat('live_photo'));
+  }
+  for (const extra of out.extraMedia || []) {
+    const item = add(extra.kind, extra.path, extra.reason, extra.actualFormat ?? undefined);
+    if (extra.index !== undefined) item.index = extra.index;
+    if (extra.skipped === true) item.skipped = true;
+    if (extra.code) item.code = extra.code;
   }
   if (opts.cover) add('cover', out.cover, out.coverReason);
   addSidecars(add, out, { ...opts, subs: wantsSubtitles(opts, requested) });

@@ -20,7 +20,7 @@ export const digest = (value: string | Buffer): string => createHash('sha256').u
 
 export interface GalleryPicturePlan {
   kind: ShopImageKind;
-  group: 'images' | 'detail';
+  group: 'images' | 'detail' | 'live';
   index: number;
   imageKey: string;
   urls: string[];
@@ -43,10 +43,17 @@ export interface GalleryGetResult extends ShopImageFiles {
 /** 部分失败仍保持原有失败语义，同时把可交付文件与可重试序号带回各入口。 */
 export class GalleryImageError extends VdlError {
   constructor(public result: GalleryGetResult, failures: ShopPicture[]) {
+    const allLive = failures.every((f) => f.kind === 'live_photo');
+    const mixed = !allLive && failures.some((f) => f.kind === 'live_photo');
+    const prefix = allLive
+      ? `${failures.length} 段实况视频未保存。`
+      : mixed
+        ? `${failures.length} 项图集素材未保存。`
+        : `${failures.length} 张图片未保存。`;
     super(
       failures[0].code || 'download_failed',
-      failures.length + ' 张图片未保存。' + failures[0].reason,
-      '按失败序号重试，或重试整组以补齐图片',
+      prefix + failures[0].reason,
+      '按失败序号重试，或重试整组以补齐素材',
     );
   }
 }
@@ -129,6 +136,17 @@ export function imageExtension(data: Buffer): string | null {
   return null;
 }
 
+/** 检查实况视频容器魔数（MP4 / MOV / WebM），拒绝 CDN 返回的 HTML/JSON 200 假包。 */
+export function videoExtension(data: Buffer): string | null {
+  if (data.length >= 16 && data.toString('ascii', 4, 8) === 'ftyp') {
+    return data.toString('ascii', 8, 12) === 'qt  ' ? 'mov' : 'mp4';
+  }
+  if (data.length >= 16 && data[0] === 0x1a && data[1] === 0x45 && data[2] === 0xdf && data[3] === 0xa3) {
+    return 'webm';
+  }
+  return null;
+}
+
 /** 只信任清单里当前序号和来源都匹配、内容摘要仍一致的普通文件。 */
 export function sameContents(path: string, expected: string): boolean {
   return !!lstatSync(path, { throwIfNoEntry: false })?.isFile() && digest(readFileSync(path)) === expected;
@@ -145,10 +163,11 @@ export function publishBuffer(path: string, data: Buffer) {
   }
 }
 
-/** 只按成功响应的实际文件格式命名；同一张图有多个候选 CDN 地址时顺序回退。 */
-export async function fetchValidatedImage(
+async function fetchValidatedMedia(
   urls: string | string[],
   opts: { referer?: string; headers?: Record<string, string>; label: string },
+  detectExt: (data: Buffer) => string | null,
+  noun: string,
 ): Promise<{ data: Buffer; ext: string; hash: string }> {
   const list = (Array.isArray(urls) ? urls : [urls]).filter(Boolean);
   if (!list.length) throw new VdlError('no_stream', opts.label + '缺少可用地址');
@@ -164,10 +183,10 @@ export async function fetchValidatedImage(
       }
       const data = Buffer.from(await res.arrayBuffer());
       throwIfCancelled();
-      const ext = imageExtension(data);
+      const ext = detectExt(data);
       const length = Number(res.headers.get('content-length') || 0);
       if (!ext || res.status === 206 || (!res.headers.get('content-encoding') && length && length !== data.length)) {
-        throw new VdlError('bad_payload', opts.label + '格式无效或内容不完整，请重试');
+        throw new VdlError('bad_payload', opts.label + `${noun}格式无效或内容不完整，请重试`);
       }
       return { data, ext, hash: digest(data) };
     } catch (err) {
@@ -176,6 +195,22 @@ export async function fetchValidatedImage(
     }
   }
   throw lastErr instanceof Error ? lastErr : new VdlError('download_failed', opts.label + '请求失败');
+}
+
+/** 只按成功响应的实际文件格式命名；同一张图有多个候选 CDN 地址时顺序回退。 */
+export async function fetchValidatedImage(
+  urls: string | string[],
+  opts: { referer?: string; headers?: Record<string, string>; label: string },
+): Promise<{ data: Buffer; ext: string; hash: string }> {
+  return fetchValidatedMedia(urls, opts, imageExtension, '');
+}
+
+/** 按实际容器魔数校验实况视频，支持多个候选 CDN 地址顺序回退。 */
+export async function fetchValidatedVideo(
+  urls: string | string[],
+  opts: { referer?: string; headers?: Record<string, string>; label: string },
+): Promise<{ data: Buffer; ext: string; hash: string }> {
+  return fetchValidatedMedia(urls, opts, videoExtension, '视频');
 }
 
 interface PictureRecord { source: string; filename: string; digest: string }
@@ -192,16 +227,19 @@ async function savePictureSlot(
   const number = String(item.index).padStart(2, '0');
   const slot = item.group + '/' + number;
   const record = db.query<PictureRecord, [string]>('SELECT source, filename, digest FROM pictures WHERE slot=?').get(slot);
+  const isLive = item.kind === 'live_photo';
+  const extRe = isLive
+    ? /^\d+(?:-[a-f0-9]+)?\.(mp4|mov|webm)$/
+    : /^\d+(?:-[a-f0-9]+)?\.(webp|jpg|png|gif)$/;
   const known = record?.source === item.imageKey && record.filename.startsWith(number)
-    && /^\d+(?:-[a-f0-9]+)?\.(webp|jpg|png|gif)$/.test(record.filename)
+    && extRe.test(record.filename)
     ? join(folder, record.filename) : '';
   if (!force && known && record && sameContents(known, record.digest)) {
     return { path: known, digest: record.digest, skipped: true };
   }
-  const { data, ext, hash } = await fetchValidatedImage(item.urls, {
-    referer: item.referer,
-    label: item.label,
-  });
+  const { data, ext, hash } = isLive
+    ? await fetchValidatedVideo(item.urls, { referer: item.referer, label: item.label })
+    : await fetchValidatedImage(item.urls, { referer: item.referer, label: item.label });
   let path = known.endsWith('.' + ext) ? known : join(folder, number + '.' + ext);
   if (path !== known && existsSync(path) && !sameContents(path, hash)) {
     path = join(folder, number + '-' + hash.slice(0, 12) + '.' + ext);
@@ -229,6 +267,8 @@ export async function saveGalleryPictures(
   imageFiles: string[];
   detailImageFiles: string[];
   imageBytes: number;
+  livePhotoFiles: string[];
+  livePhotoBytes: number;
   failures: ShopPicture[];
 }> {
   const pictures: ShopPicture[] = [];
@@ -251,18 +291,26 @@ export async function saveGalleryPictures(
   throwIfCancelled();
   const imageFiles: string[] = [];
   const detailImageFiles: string[] = [];
+  const livePhotoFiles: string[] = [];
   let imageBytes = 0;
-  // 最后一张下载期间，前面的文件可能被移动。交付前再核对内容并按实际文件计数。
+  let livePhotoBytes = 0;
+  // 最后一项下载期间，前面的文件可能被移动。交付前再核对内容并按实际文件计数。
   for (const [picture, hash] of saved) {
     try {
       const file = picture.path!;
-      if (!sameContents(file, hash)) throw new VdlError('bad_payload', '图片在下载期间被移走或修改');
-      imageBytes += statSync(file).size;
-      (picture.kind === 'image' ? imageFiles : detailImageFiles).push(file);
+      if (!sameContents(file, hash)) throw new VdlError('bad_payload', '素材在下载期间被移走或修改');
+      const size = statSync(file).size;
+      if (picture.kind === 'live_photo') {
+        livePhotoBytes += size;
+        livePhotoFiles.push(file);
+      } else {
+        imageBytes += size;
+        (picture.kind === 'image' ? imageFiles : detailImageFiles).push(file);
+      }
     } catch (err) {
       pictureFailure(picture, err);
     }
   }
   const failures = pictures.filter(file => !file.path);
-  return { pictures, imageFiles, detailImageFiles, imageBytes, failures };
+  return { pictures, imageFiles, detailImageFiles, imageBytes, livePhotoFiles, livePhotoBytes, failures };
 }

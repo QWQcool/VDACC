@@ -39,6 +39,17 @@
             </span>
             <span class="txt">{{ t('library') }}</span>
           </button>
+          <button v-if="watchlistSupported" type="button" class="nav-item" :class="{ on: activeTab === 'watchlist' }"
+                  data-testid="nav-watchlist" @click="switchTab('watchlist')">
+            <span class="ico">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+                <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/>
+                <path d="M13.73 21a2 2 0 0 1-3.46 0"/>
+              </svg>
+            </span>
+            <span class="txt">{{ t('watchlist') }}</span>
+            <span class="count" v-if="watchlistItems.length">{{ watchlistItems.length }}</span>
+          </button>
           <a class="nav-item" href="#jobs" @click.prevent="jumpToJobs">
             <span class="ico">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -78,13 +89,17 @@
       <main class="main">
         <header class="topbar">
           <div>
-            <h1>{{ t(activeTab === 'library' ? 'library' : 'probe') }}</h1>
-            <div class="en">{{ activeTab === 'library' ? 'LOCAL LIBRARY' : 'MEDIA PROBE' }}</div>
+            <h1>{{ t(activeTab === 'library' ? 'library' : (activeTab === 'watchlist' ? 'watchlist' : 'probe')) }}</h1>
+            <div class="en">{{ activeTab === 'library' ? 'LOCAL LIBRARY' : (activeTab === 'watchlist' ? 'WATCHLIST SYNC' : 'MEDIA PROBE') }}</div>
           </div>
           <span class="spacer"></span>
           <button v-if="librarySupported" type="button" class="btn ghost sm mobile-nav-btn"
                   @click="switchTab(activeTab === 'library' ? 'probe' : 'library')">
             {{ t(activeTab === 'library' ? 'probe' : 'library') }}
+          </button>
+          <button v-if="watchlistSupported" type="button" class="btn ghost sm mobile-nav-btn"
+                  @click="switchTab(activeTab === 'watchlist' ? 'probe' : 'watchlist')">
+            {{ t(activeTab === 'watchlist' ? 'probe' : 'watchlist') }}
           </button>
           <span class="pill" v-if="connected"><span class="dot"></span>{{ t('connected') }}</span>
           <span class="badge neutral" v-else role="status">{{ t(reconnecting ? 'reconnecting' : 'offline') }}</span>
@@ -242,9 +257,13 @@
             <section class="card" id="album" v-if="album">
               <div class="card-head">
                 <h2>{{ album.title }}</h2>
-                <span class="en">{{ album.kind === 'playlist' ? 'PLAYLIST' : 'ALBUM' }}</span>
+                <span class="en">{{ album.kind === 'podcast' ? 'PODCAST' : (album.kind === 'playlist' ? 'PLAYLIST' : 'ALBUM') }}</span>
                 <span class="spacer"></span>
                 <span class="badge purple">{{ albumTracks.length }} / {{ album.total }} {{ t('tracks') }}</span>
+                <button v-if="watchlistSupported" type="button" class="btn ghost sm" :disabled="watchlistBusy"
+                        @click="addCurrentListToWatch(album.title, album.kind === 'podcast' ? 'podcast' : (album.kind === 'playlist' ? 'playlist' : 'album'))">
+                  {{ t('watchAddCurrent') }}
+                </button>
               </div>
 
               <div class="alert" v-if="album.dropped">
@@ -285,7 +304,7 @@
                   {{ loadingMore ? t('loadingMore') : t('loadMore') }}
                 </button>
                 <button class="btn ghost sm" v-if="batchesSupported" :disabled="listOnlyNewBusy || submitting"
-                        @click="previewListOnlyNew(album.kind === 'playlist' ? 'playlist' : 'album')">
+                        @click="previewListOnlyNew(album.kind === 'podcast' ? 'podcast' : (album.kind === 'playlist' ? 'playlist' : 'album'))">
                   {{ listOnlyNewBusy ? t('probing') : t('onlyNewPreview') }}
                 </button>
                 <span style="flex:1"></span>
@@ -317,10 +336,14 @@
             <section class="card" id="collection" v-if="collection">
               <div class="card-head">
                 <h2>{{ collection.title }}</h2>
-                <span class="en">{{ collection.kind === 'fav' ? 'FAVORITES' : 'COLLECTION' }}</span>
+                <span class="en">{{ collectionKindBadge(collection.kind) }}</span>
                 <span class="spacer"></span>
                 <span class="section-label" v-if="collection.owner">{{ collection.owner }}</span>
                 <span class="section-label mono">{{ collection.total }}</span>
+                <button v-if="watchlistSupported" type="button" class="btn ghost sm" :disabled="watchlistBusy"
+                        @click="addCurrentListToWatch(collection.title, 'collection')">
+                  {{ t('watchAddCurrent') }}
+                </button>
               </div>
               <div class="batch-head">
                 <label class="switch">
@@ -542,6 +565,7 @@
                         <input type="checkbox" :checked="shopPicks[g.id]?.includes(i + 1)"
                                :aria-label="`${g.label} ${i + 1}`" @change="selectPictures(g, i + 1)">
                         {{ i + 1 }}
+                        <span class="badge" v-if="g.id === 'images' && result.media?.livePhotoIndices?.includes(i + 1)">LIVE</span>
                       </label>
                     </div>
                   </div>
@@ -553,7 +577,7 @@
               <!-- 附属开关（图集与商城没有字幕/弹幕/封面这些产物，但仍可保存 metadata.json） -->
               <div style="display:flex;align-items:center;gap:18px;flex-wrap:wrap">
                 <span class="section-label">{{ t('sidecars') }}</span>
-                <label class="switch" v-if="!hasGallery && result.media.thumbnail && ['douyin', 'bilibili', 'xiaohongshu'].includes(result.platform)">
+                <label class="switch" v-if="!hasGallery && result.media.thumbnail && ['douyin', 'bilibili', 'xiaohongshu', 'podcast'].includes(result.platform)">
                   <input type="checkbox" v-model="withCover" @change="applySidecarsToAll('cover')">
                   <span class="track"></span>{{ t('cover') }}
                 </label>
@@ -670,6 +694,7 @@
                   <span>{{ j.formatId || '—' }}</span>
                   <span v-if="j.actualFormat">{{ t('actualQuality') }} {{ j.actualFormat.label }}</span>
                   <span v-if="j.imageFiles">{{ t('savedImages') }} {{ j.imageFiles.length + (j.detailImageFiles || []).length }} · {{ size(j.imageBytes) }}</span>
+                  <span v-if="j.livePhotoFiles?.length">{{ t('savedLivePhotos') }} {{ j.livePhotoFiles.length }} · {{ size(j.livePhotoBytes) }}</span>
                   <span v-if="j.noteFile">{{ t('savedNote') }}</span>
                   <span v-if="j.srtLang && j.srtCount">{{ t('subs') }} {{ j.subtitles?.length > 1 ? j.subtitles.filter(s => s.status === 'saved').length + '/' + j.subtitles.length : j.srtLang }}</span>
                   <span v-if="j.chapterStatus === 'embedded'">{{ t('chapterCount') }} {{ j.chapterCount }}</span>
@@ -682,7 +707,7 @@
                 <details v-if="pictureResults(j).length" :open="j.status === 'failed'">
                   <summary>{{ t('pictureResults') }}</summary>
                   <div class="picture-result" v-for="file in pictureResults(j)" :key="file.kind + file.index">
-                    {{ file.kind === 'detail_image' ? t('shopDetail') : (file.actualFormat === 'shop-images' ? t('shopImages') : t('galleryImages')) }} {{ file.index }} · {{ file.path || file.reason }}
+                    {{ file.kind === 'live_photo' ? t('livePhoto') : (file.kind === 'detail_image' ? t('shopDetail') : (file.actualFormat === 'shop-images' ? t('shopImages') : t('galleryImages'))) }} {{ file.index }} · {{ file.path || file.reason }}
                     <button v-if="file.status === 'missing'" class="btn ghost sm" @click="retry(j.id, file)">{{ t('retryImage') }}</button>
                   </div>
                 </details>
@@ -743,6 +768,8 @@
                     <option value="bilibili">B站 / bilibili</option>
                     <option value="douyin">抖音 / douyin</option>
                     <option value="xiaohongshu">小红书 / xiaohongshu</option>
+                    <option value="podcast">播客 / podcast</option>
+                    <option value="wechat">公众号 / wechat</option>
                     <option value="netease">{{ t('site_netease') }}</option>
                     <option value="qq">{{ t('site_qq') }}</option>
                     <option value="kuwo">{{ t('site_kuwo') }}</option>
@@ -800,6 +827,12 @@
                   <div class="job-actions">
                     <a v-if="item.sourceUrl" class="btn ghost sm" :href="item.sourceUrl" target="_blank" rel="noreferrer noopener">{{ t('openSource') }}</a>
                     <button v-if="item.artifacts?.[0]?.path" type="button" class="btn ghost sm" @click="revealLibraryItem(item)">{{ t('reveal') }}</button>
+                    <button v-if="markdownExportSupported" type="button" class="btn ghost sm"
+                            data-testid="library-export-md-btn"
+                            :disabled="!!exportingKey"
+                            @click="exportLibraryMarkdown(item)">
+                      {{ exportingKey === (item.platform + ':' + item.sourceId + ':' + (item.cid || 0)) ? t('exportMarkdownBusy') : t('exportMarkdown') }}
+                    </button>
                     <button v-if="readableArtifactsOf(item).length" type="button" class="btn primary sm"
                             data-testid="library-read-btn" @click="openReader(item)">{{ t('readText') }}</button>
                   </div>
@@ -816,6 +849,89 @@
             </section>
 
             <p v-if="message" class="msg">{{ message }}</p>
+          </div>
+
+          <!-- 关注清单 -->
+          <div class="col" v-if="activeTab === 'watchlist' && watchlistSupported" data-testid="watchlist-view">
+            <section class="card">
+              <div class="card-head">
+                <h2>{{ t('watchlist') }}</h2>
+                <span class="en">INCREMENTAL SYNC</span>
+                <span class="spacer"></span>
+                <button type="button" class="btn ghost sm" data-testid="watch-check-all"
+                        :disabled="watchlistBusy || !watchlistItems.length" @click="syncWatchItems({ preview: true })">
+                  {{ t('watchCheckAll') }}
+                </button>
+                <button type="button" class="btn primary sm" data-testid="watch-sync-all"
+                        :disabled="watchlistBusy || !watchlistItems.length" @click="syncWatchItems({ preview: false })">
+                  {{ t('watchSyncAll') }}
+                </button>
+              </div>
+              <p class="help" style="margin-bottom:12px">{{ t('watchlistHint') }}</p>
+              <form class="watch-form" data-testid="watch-add-form" @submit.prevent="submitAddWatch">
+                <input class="input" v-model="watchNewUrl" :placeholder="t('watchUrlPlaceholder')" :disabled="watchlistBusy" required>
+                <input class="input" v-model="watchNewName" :placeholder="t('watchNamePlaceholder')" :disabled="watchlistBusy">
+                <select class="input" v-model="watchNewPreset" :disabled="watchlistBusy">
+                  <option value="">{{ t('watchPresetNone') }}</option>
+                  <option v-for="p in presets" :key="p.id" :value="p.id">{{ p.name }} ({{ p.id }})</option>
+                </select>
+                <select class="input" v-model.number="watchNewInterval" :disabled="watchlistBusy">
+                  <option :value="0">{{ t('watchIntervalManual') }}</option>
+                  <option :value="60">{{ t('watchInterval1h') }}</option>
+                  <option :value="360">{{ t('watchInterval6h') }}</option>
+                  <option :value="1440">{{ t('watchInterval24h') }}</option>
+                </select>
+                <button type="submit" class="btn primary" :disabled="watchlistBusy || !watchNewUrl.trim()">{{ t('watchAdd') }}</button>
+              </form>
+              <p v-if="watchlistError" class="alert" role="status" style="margin-top:12px">{{ watchlistError }}</p>
+              <div v-if="watchlistSummary" class="batch-preview-box" style="margin-top:12px" role="status">
+                <span v-if="watchlistSummary.upToDate">{{ t('watchUpToDate') }} ({{ watchlistSummary.checked }} · {{ t('watchSkipped') }} {{ watchlistSummary.totalArchivedSkipped }})</span>
+                <span v-else>{{ t(watchlistSummary.preview ? 'watchUpdatesFound' : 'watchSynced') }}：{{ watchlistSummary.totalNew }} · {{ t('watchSkipped') }} {{ watchlistSummary.totalArchivedSkipped }}<template v-if="watchlistSummary.failed"> · {{ t('watchError') }} {{ watchlistSummary.failed }}</template></span>
+              </div>
+            </section>
+
+            <section class="card">
+              <div v-if="!watchlistItems.length" class="empty-state">
+                <div class="ico">◎</div>
+                <div>
+                  <h2>{{ t('watchlistEmpty') }}</h2>
+                  <p>{{ t('watchlistHint') }}</p>
+                </div>
+              </div>
+              <div v-else>
+                <article class="watch-item" v-for="item in watchlistItems" :key="item.id" data-testid="watch-item">
+                  <div class="job-top">
+                    <span class="name">{{ item.name }}</span>
+                    <span class="badge neutral" v-if="item.kind">{{ item.kind }}</span>
+                    <span class="badge" :class="item.lastStatus === 'error' ? 'bad' : (item.lastStatus === 'updates_available' ? 'purple' : (item.lastStatus === 'up_to_date' || item.lastStatus === 'synced' ? 'ok' : 'neutral'))">
+                      {{ watchStatusLabel(item.lastStatus) }}
+                    </span>
+                  </div>
+                  <div class="meta" style="margin-top:6px">
+                    <span class="mono">{{ item.url }}</span>
+                  </div>
+                  <div class="meta" style="margin-top:4px">
+                    <span v-if="item.preset" class="badge neutral">{{ item.preset }}</span>
+                    <span class="badge neutral">{{ item.intervalMin ? (item.intervalMin + 'm') : t('watchIntervalManual') }}</span>
+                    <span v-if="!item.enabled" class="badge neutral">{{ t('watchDisable') }}</span>
+                    <span v-if="item.lastCheckedAt" class="mono">{{ t('watchLastCheck') }} {{ formatLibraryDate(item.lastCheckedAt) }}</span>
+                    <span v-if="item.lastArchivedSkipped" class="mono">{{ t('watchSkipped') }} {{ item.lastArchivedSkipped }}</span>
+                  </div>
+                  <p v-if="item.lastError" class="alert" role="status" style="margin-top:8px">{{ item.lastError }}</p>
+                  <div v-if="watchPreviews[item.id]?.items?.length" class="watch-preview-list">
+                    <div class="mono" v-for="pv in watchPreviews[item.id].items.slice(0, 8)" :key="pv.index + ':' + pv.url">
+                      {{ pv.index }}. {{ pv.name }}
+                    </div>
+                  </div>
+                  <div class="job-actions">
+                    <button type="button" class="btn ghost sm" :disabled="watchlistBusy" @click="syncWatchItems({ id: item.id, preview: true })">{{ t('watchCheckOne') }}</button>
+                    <button type="button" class="btn primary sm" :disabled="watchlistBusy" @click="syncWatchItems({ id: item.id, preview: false })">{{ t('watchSyncOne') }}</button>
+                    <button type="button" class="btn ghost sm" :disabled="watchlistBusy" @click="toggleWatchEnabled(item)">{{ t(item.enabled ? 'watchDisable' : 'watchEnable') }}</button>
+                    <button type="button" class="btn ghost sm" :disabled="watchlistBusy" @click="removeWatch(item)">{{ t('watchRemove') }}</button>
+                  </div>
+                </article>
+              </div>
+            </section>
           </div>
 
           <!-- 右栏 -->
@@ -1086,6 +1202,14 @@
            :aria-label="readerItem?.title || t('readerTitle')">
         <div class="phead">
           <span class="title">{{ readerItem?.title || t('readerTitle') }}</span>
+          <button v-if="readerCanBilingual" type="button" class="btn ghost sm" :disabled="readerClipBusy"
+                  data-testid="reader-bilingual-btn" @click="mergeReaderBilingual">
+            {{ readerClipBusy ? t('bilingualBusy') : t('bilingualMerge') }}
+          </button>
+          <button v-if="markdownExportSupported" type="button" class="btn ghost sm" :disabled="readerClipBusy"
+                  data-testid="reader-export-md-btn" @click="exportReaderMarkdown">
+            {{ readerClipBusy ? t('exportMarkdownBusy') : t('exportMarkdown') }}
+          </button>
           <button type="button" class="btn ghost sm" :disabled="!readerCopyText" @click="copyReaderText">
             {{ readerCopied ? t('readerCopied') : t('readerCopy') }}
           </button>
@@ -1098,13 +1222,28 @@
           </button>
         </div>
         <div class="reader-body">
+          <p v-if="readerClipError" class="alert" role="status">{{ readerClipError }}</p>
+          <div v-if="readerClipResult" class="reader-clip-result" data-testid="reader-clip-result" role="status">
+            <span class="mono">{{ readerClipResult.mode ? t('clipDone') : (readerClipResult.markdownPath ? t('exportMarkdownDone') : t('bilingualDone')) }}: {{ readerClipResult.path.split(/[\\/]/).pop() }} ({{ Math.max(1, Math.round((readerClipResult.artifacts?.[0]?.bytes || 0) / 1024)) }} KB)</span>
+            <span style="flex:1"></span>
+            <button v-if="readerClipResult.mode" type="button" class="btn ghost sm" @click="previewClipResult">{{ t('clipPreview') }}</button>
+            <button type="button" class="btn ghost sm" @click="revealClipResult">{{ t('reveal') }}</button>
+          </div>
           <p v-if="readerError" class="alert" role="status">{{ readerError }}</p>
           <p v-else-if="readerBusy && !readerCues.length && !readerText" class="help">{{ t('loadingMore') }}</p>
           <div v-else-if="readerMode === 'cues' && readerCues.length">
-            <div class="cue-row" v-for="(cue, idx) in readerCues" :key="idx">
+            <div class="cue-row" :class="{ 'has-clip': clipSupported && readerHasMedia }" v-for="(cue, idx) in readerCues" :key="idx">
               <a v-if="readerCueUrl(cue)" class="cue-time" :href="readerCueUrl(cue)" target="_blank" rel="noreferrer noopener">{{ cue.from }}</a>
               <span v-else class="cue-time">{{ cue.from }}</span>
               <span class="cue-text">{{ cue.content }}</span>
+              <span v-if="clipSupported && readerHasMedia" class="cue-actions">
+                <button type="button" class="btn ghost sm" :disabled="readerClipBusy" @click="clipFromCue(cue, 'clip')">
+                  {{ readerClipBusy ? t('clipBusy') : t('clipAround') }}
+                </button>
+                <button v-if="readerHasVideo" type="button" class="btn ghost sm" :disabled="readerClipBusy" @click="clipFromCue(cue, 'contact_sheet')">
+                  {{ t('clipSheet') }}
+                </button>
+              </span>
             </div>
           </div>
           <pre v-else-if="readerText" class="reader-pre">{{ readerText }}</pre>

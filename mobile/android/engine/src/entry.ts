@@ -800,14 +800,14 @@ export async function searchAny(input: {
   return searchMusic(input);
 }
 
-/** 端上 B站收藏夹 / 合集列表翻页，原生 `Http.kt` 自动附加登录 Cookie。 */
+/** 端上 B站收藏夹 / 合集 / UP 主投稿 / 稍后再看列表翻页，原生 `Http.kt` 自动附加登录 Cookie。 */
 export async function collectionAny(text: string, page = 1, kind?: string) {
   const target = firstUrl(text) || (text || '').trim();
   if (/seriesdetail/i.test(target)) {
-    throw codedError('unsupported', 'B站「系列」暂不支持，请用收藏夹或合集链接');
+    throw codedError('unsupported', 'B站「系列」暂不支持，请用收藏夹、合集、UP 主投稿或稍后再看链接');
   }
   const parsed = parseCollectionTarget(target, kind);
-  if (!parsed) throw codedError('bad_input', '认不出这是收藏夹还是合集链接');
+  if (!parsed) throw codedError('bad_input', '认不出这是收藏夹、合集、UP 主投稿还是稍后再看链接');
   return fetchCollectionPure(parsed, Math.max(1, Number(page) || 1), { cookie: '' });
 }
 

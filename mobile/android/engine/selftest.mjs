@@ -47,6 +47,25 @@ function fakeBridge(method, payload) {
       // 参照物用 node:crypto，不是再抄一份 JS 实现（抄一份等于自己验自己）
       return { ok: true, data: createHash('md5').update(payload.text ?? '').digest('hex') };
 
+    case 'transfer.start': {
+      seq += 1;
+      const jobId = `tx${seq}`;
+      const name = String(payload.name || `file_${seq}`);
+      const bytes = 1024;
+      staging.set(name, Buffer.alloc(bytes, 1));
+      setTimeout(() => {
+        globalThis.__VDACC_EVENT__?.('transfer', jobId, JSON.stringify({
+          status: 'done',
+          bytes,
+          path: `Download/VDACC/${name}`,
+          name,
+          outKind: 'mediastore',
+          staged: payload.publish === false,
+        }));
+      }, 0);
+      return { ok: true, data: { jobId, name, resumeFrom: 0 } };
+    }
+
     case 'fs.openWrite': {
       seq += 1;
       const handle = `h${seq}`;
@@ -210,6 +229,78 @@ function fakeBridge(method, payload) {
               { bvid: 'BV1GJ411x7h7', title: '收藏视频 1', duration: 120, attr: 0, upper: { name: 'UP1' } },
               { bvid: '', title: '已失效视频', duration: 0, attr: 9, upper: { name: '' } },
             ],
+          },
+        };
+      } else if (/\/x\/web-interface\/nav/.test(url)) {
+        body = {
+          code: -101,
+          data: {
+            wbi_img: {
+              img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
+              sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
+            },
+          },
+        };
+      } else if (/\/x\/space\/wbi\/arc\/search/.test(url)) {
+        const hasWRid = /[?&]w_rid=[0-9a-f]{32}/.test(url);
+        body = hasWRid
+          ? {
+            code: 0,
+            data: {
+              list: {
+                vlist: [{ bvid: 'BV1sp0000001', title: '端上投稿 1', author: '自检UP', pic: '//i0.hdslb.com/sp.jpg', length: '02:10' }],
+              },
+              page: { count: 1, pn: 1, ps: 20 },
+            },
+          }
+          : { code: -352, message: 'missing w_rid' };
+      } else if (/\/x\/v2\/history\/toview\/web/.test(url)) {
+        body = {
+          code: 0,
+          data: {
+            count: 2,
+            list: [
+              { bvid: 'BV1tv0000001', title: '端上稍看 1', owner: { name: 'UP甲' }, duration: 90, state: 0 },
+              { bvid: 'BV1tv0000002', title: '已失效稍看', owner: { name: 'UP乙' }, duration: 0, state: -100 },
+            ],
+          },
+        };
+      } else if (/xiaohongshu\.com\/explore\/67521111000000001e000003/.test(url)) {
+        const xhsLiveHtml = '<!doctype html><html><script>window.__INITIAL_STATE__=' + JSON.stringify({
+          note: {
+            noteDetailMap: {
+              '67521111000000001e000003': {
+                note: {
+                  noteId: '67521111000000001e000003',
+                  type: 'normal',
+                  title: '端上小红书实况图自检',
+                  desc: '实况图测试',
+                  user: { nickname: '旅拍小王', userId: 'u001' },
+                  imageList: [
+                    {
+                      fileId: 'xhs-lp-1', width: 1080, height: 1440, livePhoto: true,
+                      infoList: [{ imageScene: 'WB_DFT', url: 'https://sns-webpic-qc.xhscdn.com/lp1.jpg' }],
+                      stream: { h264: [{ masterUrl: 'https://sns-video-bd.xhscdn.com/lp1.mp4' }] },
+                    },
+                    {
+                      fileId: 'xhs-lp-2', width: 1080, height: 1440,
+                      infoList: [{ imageScene: 'WB_DFT', url: 'https://sns-webpic-qc.xhscdn.com/lp2.jpg' }],
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        }) + '</script></html>';
+        return {
+          ok: true,
+          data: {
+            status: 200,
+            url,
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+            setCookie: [],
+            bodyBase64: Buffer.from(xhsLiveHtml, 'utf8').toString('base64'),
+            bytes: Buffer.byteLength(xhsLiveHtml),
           },
         };
       } else if (/xhslink\.com\/a\/img1/.test(url)) {
@@ -545,6 +636,10 @@ for (const [name, actual, expected] of dyGalleryChecks) {
 /* ─────────────── 8. 小红书图文/视频/正文、网易云纯歌词、音乐搜索、B站收藏夹 ─────────────── */
 
 const xhsImgProbe = await engine.probeAny('分享小红书笔记 http://xhslink.com/a/img1 看看');
+const xhsLiveUrl = 'https://www.xiaohongshu.com/explore/67521111000000001e000003?xsec_token=tok_live';
+const xhsLiveProbe = await engine.probeAny(xhsLiveUrl);
+const xhsLiveImagesDl = await engine.downloadAny(xhsLiveUrl, 'images');
+const xhsLiveOnlyDl = await engine.downloadAny(xhsLiveUrl, 'live');
 const xhsVidProbe = await engine.probeAny('https://www.xiaohongshu.com/explore/67521111000000001e000002?xsec_token=tok_v');
 const xhsNoteDl = await engine.downloadAny('http://xhslink.com/a/img1', 'note');
 const neteaseLyricDl = await engine.downloadAny('https://music.163.com/#/song?id=186016', null, {}, {
@@ -553,12 +648,17 @@ const neteaseLyricDl = await engine.downloadAny('https://music.163.com/#/song?id
 });
 const searchRes = await engine.searchAny({ query: '晴天', platform: 'netease', page: 1, pageSize: 5 });
 const favRes = await engine.collectionAny('https://space.bilibili.com/1/favlist?fid=3473916881', 1);
+const spaceRes = await engine.collectionAny('https://space.bilibili.com/12345/video', 1);
+const toviewRes = await engine.collectionAny('https://www.bilibili.com/list/watchlater', 1);
 
 const syncChecks = [
   ['小红书短链图文探测 ok=true', xhsImgProbe.ok, true],
   ['小红书重定向后保留最终 source_url', xhsImgProbe.media?.source_url, 'https://www.xiaohongshu.com/explore/67521111000000001e000001?xsec_token=tok_img1'],
   ['小红书图文图片数量=2', xhsImgProbe.media?.images?.length, 2],
   ['小红书图文档位含 images + note', xhsImgProbe.formats?.map((f) => f.id), ['images', 'note']],
+  ['小红书实况图探测含 live 档与 livePhotoIndices', [xhsLiveProbe.formats?.map((f) => f.id), xhsLiveProbe.media?.livePhotoIndices], [['images', 'live', 'note'], [1]]],
+  ['小红书实况图 images 模式同时输出 livePhotoFiles', [xhsLiveImagesDl.imageFiles?.length, xhsLiveImagesDl.livePhotoFiles?.length], [2, 1]],
+  ['小红书实况图 live 模式仅输出实况视频', [xhsLiveOnlyDl.imageFiles?.length, xhsLiveOnlyDl.livePhotoFiles?.length], [0, 1]],
   ['小红书视频探测含视频流与 note 档位', xhsVidProbe.formats?.map((f) => f.id), ['xhs-h264-1080x1920', 'note']],
   ['小红书 note 模式落盘 note.txt', String(xhsNoteDl.noteFile || '').endsWith('.note.txt'), true],
   ['小红书 note 模式落盘 metadata.json', String(xhsNoteDl.metadataFile || '').endsWith('.metadata.json'), true],
@@ -566,6 +666,10 @@ const syncChecks = [
   ['网易云翻译歌词带 .zh.lrc 后缀', String(neteaseLyricDl.lyricsFiles?.[1] || '').endsWith('.zh.lrc'), true],
   ['端上音乐搜索返回命中曲目', searchRes.ok && searchRes.groups?.[0]?.tracks?.[0]?.title, '晴天'],
   ['端上 B站收藏夹翻页返回正确条数与失效状态', [favRes.title, favRes.items.length, favRes.items[1].state], ['端上收藏夹自检', 2, 'gone']],
+  ['端上 B站 UP 主投稿（WBI）返回正确条目与时长', [spaceRes.kind, spaceRes.source, spaceRes.items[0].bvid, spaceRes.items[0].duration_ms], ['space', 'bilibili-space', 'BV1sp0000001', 130000]],
+  ['端上 B站稍后再看返回正确条目与失效状态', [toviewRes.kind, toviewRes.source, toviewRes.items.length, toviewRes.items[1].state], ['toview', 'bilibili-toview', 2, 'gone']],
+  ['platformOf 小宇宙播客', engine.platformOf('https://www.xiaoyuzhoufm.com/episode/6808f0ff7a449ae858480ea0'), 'podcast'],
+  ['platformOf 微信公众号优先于 QQ', engine.platformOf('https://mp.weixin.qq.com/s/nQE3F1Z0oAyhWJjoqOM5LA'), 'wechat'],
 ];
 
 console.log('[selftest] 4.1-4.3 纯 HTTP 端上同步能力（小红书 / 纯歌词 / 音乐搜索 / B站收藏夹）');

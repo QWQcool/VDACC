@@ -16,6 +16,7 @@
     "test": "bun test ts/tests",
     "parity": "python ts/scripts/parity.py",
     "baseline": "node tools/release_baseline.cjs",
-    "motion": "node tools/reduced_motion_check.cjs"
+    "motion": "node tools/reduced_motion_check.cjs",
+    "smoke:contract": "bun tools/contract_smoke.ts"
   }
 }

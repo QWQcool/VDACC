@@ -10,7 +10,9 @@ import android.view.ViewGroup;
 import android.webkit.WebView;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import org.json.JSONObject;
 
 /** 产品页用真实引擎报告能力，用固定搜索结果验证表单与渲染，无需账号或网络。 */
 @SuppressWarnings("deprecation")
@@ -123,6 +125,82 @@ public class LocalUiTest extends InstrumentationTestCase {
                     """);
             waitFor(activity, "typeof window.__queueResult === 'string'");
             assertEquals("\"A,B,C/done,cancelled,done,done\"", evaluate(activity, "window.__queueResult"));
+        } finally {
+            getInstrumentation().runOnMainSync(activity::finish);
+        }
+    }
+
+    public void testSelfTestAndDesktopOnlyCapabilitiesHidden() throws Exception {
+        Activity activity = openProductPage();
+        try {
+            waitFor(activity, "!!document.querySelector('[data-testid=toggle-search]') && !!window.VDACC_ENGINE && !!window.VDACC_API");
+            evaluate(activity, """
+                    (async () => {
+                      const st = await window.VDACC_ENGINE.selfTest();
+                      const healthRes = await window.VDACC_API.request('local', '/api/health');
+                      const caps = (healthRes && healthRes.data && healthRes.data.capabilities) || {};
+                      window.__selfTestObj = {
+                        ok: !!st.ok,
+                        passed: Number(st.passed || 0),
+                        total: Number(st.total || 0),
+                        bridge: !!st.bridge,
+                        desktopCapsHidden: !caps.library && !caps.watchlist && !caps.clip && !caps.bilingualSubtitles && !caps.markdownExport,
+                        desktopTabsHidden: !document.querySelector('[data-testid=nav-library]') && !document.querySelector('[data-testid=nav-watchlist]')
+                      };
+                    })().catch(err => {
+                      window.__selfTestObj = { ok: false, passed: 0, total: 0, bridge: false, error: String(err) };
+                    });
+                    """);
+            waitFor(activity, "!!window.__selfTestObj");
+            JSONObject obj = new JSONObject(evaluate(activity, "window.__selfTestObj"));
+            assertTrue("selfTest failed: " + obj.toString(), obj.optBoolean("ok"));
+            assertTrue("expected passed >= 79, got " + obj.optInt("passed"), obj.optInt("passed") >= 79);
+            assertEquals(obj.optInt("total"), obj.optInt("passed"));
+            assertTrue("native crypto bridge failed: " + obj.toString(), obj.optBoolean("bridge"));
+            assertTrue("desktop-only capabilities leaked: " + obj.toString(), obj.optBoolean("desktopCapsHidden"));
+            assertTrue("desktop-only tabs visible on mobile: " + obj.toString(), obj.optBoolean("desktopTabsHidden"));
+        } finally {
+            getInstrumentation().runOnMainSync(activity::finish);
+        }
+    }
+
+    public void testSystemShareIntentPopulatesUrl() throws Exception {
+        Context ctx = getInstrumentation().getTargetContext();
+        assertTrue(ctx.getPackageName().contains(".testing"));
+        Intent share = new Intent(Intent.ACTION_SEND)
+                .setClass(ctx, MainActivity.class)
+                .setType("text/plain")
+                .putExtra(Intent.EXTRA_TEXT, "分享回归 https://www.bilibili.com/video/BV1d8411e7LV/")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        Activity activity = getInstrumentation().startActivitySync(share);
+        try {
+            waitFor(activity, "location.search.includes('BV1d8411e7LV') && !!document.querySelector('input')");
+            String shared = evaluate(activity, "new URLSearchParams(location.search).get('url') || ''");
+            assertTrue("unexpected url param: " + shared, shared.contains("BV1d8411e7LV"));
+        } finally {
+            getInstrumentation().runOnMainSync(activity::finish);
+        }
+    }
+
+    public void testRemoteModeDisablesFileAccess() throws Exception {
+        Context ctx = getInstrumentation().getTargetContext();
+        assertTrue(ctx.getPackageName().contains(".testing"));
+        Intent remote = new Intent(ctx, MainActivity.class)
+                .putExtra("url", "http://127.0.0.1:1/")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        Activity activity = getInstrumentation().startActivitySync(remote);
+        try {
+            AtomicBoolean found = new AtomicBoolean(false);
+            AtomicBoolean fileAccess = new AtomicBoolean(true);
+            getInstrumentation().runOnMainSync(() -> {
+                WebView web = findWeb(activity.getWindow().getDecorView());
+                if (web != null) {
+                    found.set(true);
+                    fileAccess.set(web.getSettings().getAllowFileAccess());
+                }
+            });
+            assertTrue("WebView not found in remote mode", found.get());
+            assertFalse("remote mode must disable allowFileAccess", fileAccess.get());
         } finally {
             getInstrumentation().runOnMainSync(activity::finish);
         }

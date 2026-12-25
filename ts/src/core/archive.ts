@@ -208,7 +208,7 @@ export function recordArtifacts(
   meta?: { subtitles?: BiliSubtitleFile[]; chaptersEmbedded?: boolean; item?: ArchiveItemMeta },
 ): number {
   const candidates = (artifacts || []).filter((a) => {
-    if (a.status !== 'saved' || !a.path || !a.sourceId || a.kind === 'image' || a.kind === 'detail_image') return false;
+    if (a.status !== 'saved' || !a.path || !a.sourceId || a.kind === 'image' || a.kind === 'detail_image' || a.kind === 'live_photo') return false;
     if (a.platform === 'douyin-shop' && a.kind !== 'metadata') return false;
     if (a.platform === 'bilibili' && !(Number(a.cid) > 0)) return false;
     return true;
@@ -509,6 +509,33 @@ export function listArchivedArtifacts(
     const limit = Math.max(1, Math.min(500, Math.trunc(filter.limit || 200)));
     const rows = db.query(`SELECT * FROM artifacts ${where} ORDER BY recorded_at DESC LIMIT ${limit}`).all(params);
     return rows.map(rowToRecord);
+  });
+}
+
+/** 读取持久档案中某条资源的最近一条 `asset_meta` 摘要（只读，供 Markdown 导出补全标题/作者/标签）。 */
+export function getArchivedAssetMeta(
+  filter: { platform?: string; sourceId: string; cid?: number; outDir?: string },
+): { title: string; author: string; desc: string; tags: string[]; sourceUrl: string; publishedAt: string } | null {
+  if (!filter.sourceId) return null;
+  return withDb(false, null, (db) => {
+    const clauses: string[] = ['source_id = $source_id'];
+    const params: Record<string, string | number> = { $source_id: filter.sourceId };
+    if (filter.platform) { clauses.push('platform = $platform'); params.$platform = filter.platform; }
+    if (filter.cid !== undefined) { clauses.push('cid = $cid'); params.$cid = filter.cid; }
+    if (filter.outDir) { clauses.push('out_dir = $out_dir'); params.$out_dir = normalizePathKey(filter.outDir); }
+    const row = db.query(
+      `SELECT title, author, desc, tags, source_url, published_at FROM asset_meta WHERE ${clauses.join(' AND ')} ORDER BY updated_at DESC LIMIT 1`,
+    ).get(params) as Record<string, unknown> | null;
+    if (!row) return null;
+    const rawTags = String(row.tags || '').trim();
+    return {
+      title: String(row.title || '').trim(),
+      author: String(row.author || '').trim(),
+      desc: String(row.desc || '').trim(),
+      tags: rawTags ? rawTags.split(/\s+/).filter(Boolean) : [],
+      sourceUrl: String(row.source_url || '').trim(),
+      publishedAt: String(row.published_at || '').trim(),
+    };
   });
 }
 

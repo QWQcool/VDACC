@@ -33,6 +33,8 @@ export type XhsDownloadResult = {
   imageFiles?: string[];
   detailImageFiles?: string[];
   imageBytes?: number;
+  livePhotoFiles?: string[];
+  livePhotoBytes?: number;
   noteFile?: string | null;
   metadataFile?: string | null;
   warnings: string[];
@@ -177,9 +179,10 @@ export async function downloadXiaohongshu(
   }
 
   // 3. 图文笔记
-  if (formatId && !['images', 'note'].includes(formatId)) {
-    throw codedError('bad_input', '小红书图文笔记档位可选 images 或 note');
+  if (formatId && !['images', 'live', 'note'].includes(formatId)) {
+    throw codedError('bad_input', '小红书图文笔记档位可选 images、live 或 note');
   }
+  const liveOnly = formatId === 'live';
   const chosen = selective ? [...new Set(options.imageIndices!)].sort((a, b) => a - b) : info.images.map((x) => x.index);
   const selectedItems = chosen.map((idx) => {
     const item = info.images[idx - 1];
@@ -189,6 +192,16 @@ export async function downloadXiaohongshu(
     }
     return item;
   });
+
+  if (liveOnly) {
+    const liveItems = selectedItems.filter((item) => item.livePhoto);
+    if (!liveItems.length) {
+      throw codedError('bad_input', '所选图片中没有实况图');
+    }
+    if (!liveItems.some((item) => item.liveUrls.length > 0)) {
+      throw codedError('no_stream', '实况图缺少可用视频流地址');
+    }
+  }
 
   let noteFile: string | null = null;
   let metadataFile: string | null = null;
@@ -201,9 +214,75 @@ export async function downloadXiaohongshu(
   }
 
   const imageFiles: string[] = [];
+  const livePhotoFiles: string[] = [];
   let imageBytes = 0;
+  let livePhotoBytes = 0;
   let doneSteps = 0;
-  const totalSteps = selectedItems.length;
+  const liveTargets = selectedItems.filter((item) => item.livePhoto);
+  const totalSteps = liveOnly
+    ? liveTargets.length
+    : selectedItems.length + liveTargets.length;
+
+  const downloadLiveClip = async (item: typeof selectedItems[number]) => {
+    const num = String(item.index).padStart(2, '0');
+    if (!item.liveUrls.length) {
+      warnings.push(`第 ${item.index} 张实况图缺少可用视频流地址${liveOnly ? '' : '，仅保存静态原图'}`);
+      return;
+    }
+    let savedLive: { path: string; bytes: number; name: string } | null = null;
+    let lastLiveErr: unknown = null;
+    for (const candidateUrl of item.liveUrls) {
+      const extMatch = /\.([a-z0-9]{2,5})(?:$|\?|!)/i.exec(candidateUrl);
+      const rawExt = extMatch?.[1]?.toLowerCase() || '';
+      const ext = ['mp4', 'mov', 'webm'].includes(rawExt) ? rawExt : 'mp4';
+      try {
+        const handle = await startTransfer({
+          url: candidateUrl,
+          name: `${baseName}_${num}_live.${ext}`,
+          referer: XHS_REFERER,
+        });
+        hooks.onReady?.(handle.jobId, handle.resumeFrom);
+        savedLive = await handle.done;
+        break;
+      } catch (err) {
+        if ((err as { code?: string })?.code === 'cancelled') throw err;
+        lastLiveErr = err;
+      }
+    }
+    if (!savedLive) {
+      warnings.push(`第 ${item.index} 张实况视频下载失败：${(lastLiveErr as Error)?.message || '请求失败'}`);
+    } else {
+      livePhotoFiles.push(savedLive.path);
+      livePhotoBytes += savedLive.bytes;
+    }
+  };
+
+  if (liveOnly) {
+    for (const item of liveTargets) {
+      await downloadLiveClip(item);
+      doneSteps += 1;
+      hooks.onProgress?.(doneSteps, totalSteps);
+    }
+    if (!livePhotoFiles.length) {
+      throw codedError('download_failed', warnings[0] || '小红书实况视频下载失败');
+    }
+    return {
+      path: livePhotoFiles[0],
+      bytes: livePhotoBytes,
+      name: `${baseName} (${livePhotoFiles.length} 段实况)`,
+      label: `仅实况视频（${livePhotoFiles.length} 段）`,
+      resumeFrom: 0,
+      ms: Date.now() - started,
+      imageFiles: [],
+      detailImageFiles: [],
+      imageBytes: 0,
+      livePhotoFiles,
+      livePhotoBytes,
+      noteFile,
+      metadataFile,
+      warnings,
+    };
+  }
 
   for (const item of selectedItems) {
     let saved: { path: string; bytes: number; name: string } | null = null;
@@ -237,22 +316,33 @@ export async function downloadXiaohongshu(
     }
     doneSteps += 1;
     hooks.onProgress?.(doneSteps, totalSteps);
+
+    if (item.livePhoto) {
+      await downloadLiveClip(item);
+      doneSteps += 1;
+      hooks.onProgress?.(doneSteps, totalSteps);
+    }
   }
 
-  if (!imageFiles.length && !noteFile) {
+  if (!imageFiles.length && !livePhotoFiles.length && !noteFile) {
     throw codedError('download_failed', warnings[0] || '小红书图集下载失败');
   }
 
   return {
-    path: imageFiles[0] || noteFile || '',
-    bytes: imageBytes,
-    name: `${baseName} (${imageFiles.length} 张)`,
-    label: `图集（${imageFiles.length} 张）`,
+    path: imageFiles[0] || livePhotoFiles[0] || noteFile || '',
+    bytes: imageBytes + livePhotoBytes,
+    name: livePhotoFiles.length
+      ? `${baseName} (${imageFiles.length} 张 + ${livePhotoFiles.length} 段实况)`
+      : `${baseName} (${imageFiles.length} 张)`,
+    label: livePhotoFiles.length
+      ? `图集（${imageFiles.length} 张，含 ${livePhotoFiles.length} 段实况）`
+      : `图集（${imageFiles.length} 张）`,
     resumeFrom: 0,
     ms: Date.now() - started,
     imageFiles,
     detailImageFiles: [],
     imageBytes,
+    ...(livePhotoFiles.length ? { livePhotoFiles, livePhotoBytes } : {}),
     noteFile,
     metadataFile,
     warnings,

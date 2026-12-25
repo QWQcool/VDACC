@@ -80,6 +80,18 @@ describe('小红书路由、状态解析与纯函数', () => {
     expect(imgsA[0].imageKey).toBe(imgsB[0].imageKey);
   });
 
+  test('extractXhsImages 兼容 entry.url 与非布尔 livePhoto 但带 stream 的实况图', () => {
+    const imgs = extractXhsImages({
+      imageList: [{
+        fileId: 'live_url_only',
+        infoList: [{ imageScene: 'WB_DFT', url: 'https://sns-webpic-qc.xhscdn.com/a.jpg' }],
+        stream: { h264: [{ url: 'http://sns-video-v2.xhscdn.com/live_alt.mp4' }] },
+      }],
+    });
+    expect(imgs[0].livePhoto).toBe(true);
+    expect(imgs[0].liveUrls[0]).toBe('https://sns-video-v2.xhscdn.com/live_alt.mp4');
+  });
+
   test('extractXhsVideoStreams 按分辨率与 H.264 优先排序，空标题回退正文首行', () => {
     const raw = {
       noteId: NOTE_ID,
@@ -350,5 +362,159 @@ describe('小红书离线端到端采集与文本读取', () => {
     });
     await expect(probeXiaohongshu(`https://www.xiaohongshu.com/explore/${NOTE_ID}?xsec_token=tok`))
       .rejects.toMatchObject({ code: 'blocked' });
+  });
+
+  test('实况图笔记：images 同落静态与实况、二次零请求复用、删实况只补实况、live 档零静态图流量', async () => {
+    const liveNote = {
+      noteId: NOTE_ID,
+      type: 'normal',
+      title: '实况图测试笔记',
+      desc: '含 1 张实况与 1 张静态图',
+      user: { nickname: '实况博主' },
+      imageList: [
+        {
+          fileId: 'lp1', width: 1080, height: 1440, livePhoto: true,
+          infoList: [{ imageScene: 'WB_DFT', url: `${base}/lp1.jpg` }],
+          stream: { h264: [{ masterUrl: `${base}/lp1.mp4` }] },
+        },
+        {
+          fileId: 'lp2', width: 1080, height: 1440, livePhoto: false,
+          infoList: [{ imageScene: 'WB_DFT', url: `${base}/lp2.png` }],
+        },
+      ],
+    };
+    pageResponse = (url) => ({ finalUrl: url, html: makeStateHtml(liveNote) });
+    mediaHandler = (p) => {
+      if (p === '/lp1.mp4') return new Response(MP4);
+      if (p === '/lp2.png') return new Response(PNG);
+      return new Response(JPG);
+    };
+
+    const noteUrl = `https://www.xiaohongshu.com/explore/${NOTE_ID}?xsec_token=tok_live`;
+    const probe = await probeXiaohongshu(noteUrl);
+    expect(probe.formats.map((f) => f.id)).toEqual(['images', 'live', 'note']);
+    expect(probe.media?.livePhotoIndices).toEqual([1]);
+    expect(probe.warnings).toEqual([]);
+    const summary = summarizeProbe(probe);
+    expect(summary.livePhotoCount).toBe(1);
+    expect(summary.livePhotoIndices).toEqual([1]);
+
+    const outDir = join(root, 'out-live');
+    const first = await getXiaohongshu(noteUrl, 'images', outDir) as any;
+    expect(first.skipped).toBe(false);
+    expect(first.imageFiles).toHaveLength(2);
+    expect(first.livePhotoFiles).toHaveLength(1);
+    expect(first.livePhotoFiles[0]).toMatch(/live[\\/]01\.mp4$/);
+    expect(first.livePhotoBytes).toBe(MP4.length);
+    expect(first.bytes).toBe(first.imageBytes + MP4.length);
+    expect(JSON.parse(readFileSync(first.metadataFile, 'utf8'))).toMatchObject({
+      livePhotoCount: 1, livePhotoIndices: [1],
+    });
+    expect(hits).toEqual(['/lp1.jpg', '/lp1.mp4', '/lp2.png']);
+
+    const artifacts = buildArtifacts(first, 'images', {});
+    expect(artifacts.map((a) => `${a.kind}:${a.status}`)).toEqual([
+      'image:saved', 'live_photo:saved', 'image:saved', 'note:saved', 'metadata:saved',
+    ]);
+    // image / live_photo 由图集 sqlite 逐槽校验，ts-archive 只登记 note + metadata
+    expect(recordArtifacts(artifacts, outDir)).toBe(2);
+
+    const second = await getXiaohongshu(noteUrl, 'images', outDir) as any;
+    expect(second.skipped).toBe(true);
+    expect(hits).toEqual(['/lp1.jpg', '/lp1.mp4', '/lp2.png']);
+
+    // 删除实况视频后重跑：静态图零请求复用，只重拉实况视频
+    rmSync(first.livePhotoFiles[0]);
+    const repaired = await getXiaohongshu(noteUrl, 'images', outDir) as any;
+    expect(repaired.skipped).toBe(false);
+    expect(hits).toEqual(['/lp1.jpg', '/lp1.mp4', '/lp2.png', '/lp1.mp4']);
+
+    // live 档零静态图流量，且支持 imageIndices 选择实况序号
+    hits.length = 0;
+    const outLiveOnly = join(root, 'out-live-only');
+    const onlyLive = await getXiaohongshu(noteUrl, 'live', outLiveOnly, { imageIndices: [1] }) as any;
+    expect(hits).toEqual(['/lp1.mp4']);
+    expect(onlyLive.imageFiles).toEqual([]);
+    expect(onlyLive.livePhotoFiles).toHaveLength(1);
+    expect(onlyLive.path).toMatch(/live$/);
+    await expect(getXiaohongshu(noteUrl, 'live', outLiveOnly, { imageIndices: [2] }))
+      .rejects.toMatchObject({ code: 'bad_input' });
+  });
+
+  test('实况图缺 liveUrls 不阻断静态图并标记 missing；下载失败或伪造 HTML 可经 retryPicture 补齐', async () => {
+    const missingUrlNote = {
+      noteId: NOTE_ID,
+      type: 'normal',
+      title: '缺流实况图',
+      desc: '无 stream',
+      user: { nickname: '作者' },
+      imageList: [{
+        fileId: 'nostream1', width: 1080, height: 1440, livePhoto: true,
+        infoList: [{ imageScene: 'WB_DFT', url: `${base}/ns1.jpg` }],
+      }],
+    };
+    pageResponse = (url) => ({ finalUrl: url, html: makeStateHtml(missingUrlNote) });
+    mediaHandler = () => new Response(JPG);
+
+    const noteUrl = `https://www.xiaohongshu.com/explore/${NOTE_ID}?xsec_token=tok_ns`;
+    const probe = await probeXiaohongshu(noteUrl);
+    expect(probe.formats.find((f) => f.id === 'live')?.available).toBe(false);
+    expect(probe.warnings[0]).toContain('未返回视频流地址');
+
+    const outDir = join(root, 'out-ns');
+    const res = await getXiaohongshu(noteUrl, 'images', outDir) as any;
+    expect(res.imageFiles).toHaveLength(1);
+    expect(res.warnings.some((w: string) => w.includes('缺少可用视频流地址'))).toBe(true);
+    const arts = buildArtifacts(res, 'images', {});
+    expect(arts.find((a) => a.kind === 'live_photo')).toMatchObject({ status: 'missing', code: 'no_stream' });
+
+    // 模拟 200 HTML 假包与 503 失败后重试
+    const failNote = {
+      ...missingUrlNote,
+      imageList: [{
+        fileId: 'retry_lp1', width: 1080, height: 1440, livePhoto: true,
+        infoList: [{ imageScene: 'WB_DFT', url: `${base}/r1.jpg` }],
+        stream: { h264: [{ masterUrl: `${base}/r1.mp4` }] },
+      }],
+    };
+    pageResponse = (url) => ({ finalUrl: url, html: makeStateHtml(failNote) });
+    let mode: 'html' | '503' | 'ok' = 'html';
+    mediaHandler = (p) => {
+      if (p === '/r1.mp4') {
+        if (mode === 'html') return new Response('<html>error</html>', { status: 200 });
+        if (mode === '503') return new Response('err', { status: 503 });
+        return new Response(MP4);
+      }
+      return new Response(JPG);
+    };
+
+    const outRetry = join(root, 'out-retry');
+    let caught: GalleryImageError | null = null;
+    try { await getXiaohongshu(noteUrl, 'images', outRetry); } catch (err) { caught = err as GalleryImageError; }
+    expect(caught).toBeInstanceOf(GalleryImageError);
+    expect(caught!.code).toBe('bad_payload');
+    expect(caught!.result.imageFiles).toHaveLength(1);
+
+    mode = '503';
+    let caught503: GalleryImageError | null = null;
+    try { await getXiaohongshu(noteUrl, 'images', outRetry); } catch (err) { caught503 = err as GalleryImageError; }
+    expect(caught503).toBeInstanceOf(GalleryImageError);
+    expect(caught503!.code).toBe('http_503');
+
+    const partial = buildArtifacts(caught503!.result, 'images', {});
+    const retryReq = retryPicture({
+      id: 'j-live', url: noteUrl, formatId: 'images', status: 'failed', percent: 50,
+      bytes: JPG.length, total: 0, createdAt: Date.now(), artifacts: partial,
+    }, 'live_photo', 1);
+    expect(retryReq.formatId).toBe('images');
+    expect(retryReq.imageIndices).toEqual([1]);
+
+    mode = 'ok';
+    hits.length = 0;
+    const fixed = await getXiaohongshu(retryReq.url, retryReq.formatId, outRetry, {
+      imageIndices: retryReq.imageIndices, imageKeys: retryReq.imageKeys,
+    }) as any;
+    expect(fixed.livePhotoFiles).toHaveLength(1);
+    expect(hits).toEqual(['/r1.mp4']); // 静态图已落盘并零请求复用
   });
 });

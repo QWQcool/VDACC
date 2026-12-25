@@ -8,8 +8,8 @@
 import { describe, expect, test } from 'bun:test';
 
 import {
-  SERVER_NAME, TOOLS, ensureBackend, handleLine, handleRpc, httpCaller, makeBatchWaiter, makeWaiter,
-  silenceStdout, summarizeAlbum, summarizeBatch, summarizeJob, summarizeProbe, type RpcDeps,
+  SERVER_NAME, TOOLS, buildResourceUri, ensureBackend, handleLine, handleRpc, httpCaller, makeBatchWaiter, makeWaiter,
+  parseResourceUri, silenceStdout, summarizeAlbum, summarizeBatch, summarizeJob, summarizeProbe, type RpcDeps,
 } from '../src/mcp';
 
 const okCall = (data: any) => async () => ({ status: 200, data });
@@ -31,7 +31,7 @@ describe('MCP 协议帧', () => {
   test('tools/list 给出工具清单与必填入参', () => {
     return handleRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { call: okCall({}) }).then((res) => {
       const names = res.result.tools.map((t: any) => t.name);
-      expect(names).toEqual(['search', 'probe', 'get', 'album', 'jobs', 'batch', 'read', 'presets', 'library']);
+      expect(names).toEqual(['search', 'probe', 'get', 'album', 'jobs', 'batch', 'read', 'presets', 'library', 'clip', 'watchlist', 'bilingual', 'export_markdown']);
       for (const tool of res.result.tools) {
         expect(tool.description.length).toBeGreaterThan(10);
         expect(tool.inputSchema.type).toBe('object');
@@ -623,5 +623,165 @@ describe('HTTP 客户端与后端复用', () => {
     });
     expect(okRead.result.isError).toBeUndefined();
     expect(JSON.parse(okRead.result.content[0].text)).toMatchObject({ ok: true, mode: 'cues', total: 74 });
+  });
+
+  test('MCP clip 工具拒绝直接路径，透传参数并将后端错误转为 isError', async () => {
+    const blocked = await handleRpc({
+      jsonrpc: '2.0', id: 30, method: 'tools/call',
+      params: { name: 'clip', arguments: { path: 'C:\\Windows\\win.ini', from_ms: 0, to_ms: 1000 } },
+    }, { call: async () => { throw new Error('should not call'); } });
+    expect(blocked.result.isError).toBe(true);
+    expect(JSON.parse(blocked.result.content[0].text).error.code).toBe('bad_input');
+
+    const okClip = await handleRpc({
+      jsonrpc: '2.0', id: 31, method: 'tools/call',
+      params: { name: 'clip', arguments: { source_id: 'BV1x', mode: 'frames', start: '00:01', end: '00:04', count: 3, format: 'jpg' } },
+    }, {
+      call: async (path, init) => {
+        expect(path).toBe('/api/clip');
+        expect(init?.body).toEqual({ source_id: 'BV1x', mode: 'frames', start: '00:01', end: '00:04', count: 3, format: 'jpg' });
+        return { status: 200, data: { schema: 2, ok: true, mode: 'frames', path: 'out/_clips/a_f01.jpg', artifacts: [{ kind: 'frame', index: 1 }] } };
+      },
+    });
+    expect(okClip.result.isError).toBeUndefined();
+    expect(JSON.parse(okClip.result.content[0].text)).toMatchObject({ ok: true, mode: 'frames' });
+
+    const failClip = await handleRpc({
+      jsonrpc: '2.0', id: 32, method: 'tools/call',
+      params: { name: 'clip', arguments: { source_id: 'BV1missing', from_ms: 0, to_ms: 1000 } },
+    }, {
+      call: async () => ({ status: 404, data: { ok: false, error: { code: 'not_found', message: '未找到可切片的已保存音视频产物' } } }),
+    });
+    expect(failClip.result.isError).toBe(true);
+    expect(JSON.parse(failClip.result.content[0].text).error.code).toBe('not_found');
+  });
+
+  test('MCP watchlist 工具支持 CRUD / preview / sync 并将失败转为 isError', async () => {
+    const call = async (path: string, init?: { method?: string; body?: unknown }) => {
+      if (path === '/api/watchlist' && !init?.method) return { status: 200, data: { ok: true, items: [{ id: 'w1' }] } };
+      if (path === '/api/watchlist' && init?.method === 'POST') return { status: 201, data: { ok: true, item: { id: 'w2' }, items: [{ id: 'w1' }, { id: 'w2' }] } };
+      if (path === '/api/watchlist/w2' && init?.method === 'PATCH') return { status: 200, data: { ok: true, item: { id: 'w2', enabled: false }, items: [{ id: 'w1' }, { id: 'w2' }] } };
+      if (path === '/api/watchlist/w2' && init?.method === 'DELETE') return { status: 200, data: { ok: true, removed: true, items: [{ id: 'w1' }] } };
+      if (path === '/api/watchlist/sync') {
+        const body = init?.body as Record<string, unknown>;
+        if (body.id === 'fail') return { status: 200, data: { ok: false, checked: 1, failed: 1, items: [{ id: 'fail', ok: false, error: { code: 'network', message: 'boom' } }] } };
+        return { status: 200, data: { ok: true, preview: body.preview, upToDate: true, checked: 1, items: [] } };
+      }
+      return { status: 404, data: { ok: false, error: { code: 'not_found', message: 'nope' } } };
+    };
+
+    const listRes = await handleRpc({ jsonrpc: '2.0', id: 40, method: 'tools/call', params: { name: 'watchlist', arguments: {} } }, { call });
+    expect(JSON.parse(listRes.result.content[0].text)).toMatchObject({ count: 1 });
+
+    const addRes = await handleRpc({
+      jsonrpc: '2.0', id: 41, method: 'tools/call',
+      params: { name: 'watchlist', arguments: { action: 'add', url: 'https://music.163.com/#/playlist?id=1', interval_min: 60 } },
+    }, { call });
+    expect(JSON.parse(addRes.result.content[0].text)).toMatchObject({ item: { id: 'w2' }, count: 2 });
+
+    const updRes = await handleRpc({
+      jsonrpc: '2.0', id: 42, method: 'tools/call',
+      params: { name: 'watchlist', arguments: { action: 'update', id: 'w2', enabled: false } },
+    }, { call });
+    expect(JSON.parse(updRes.result.content[0].text).item.enabled).toBe(false);
+
+    const pvRes = await handleRpc({
+      jsonrpc: '2.0', id: 43, method: 'tools/call',
+      params: { name: 'watchlist', arguments: { action: 'preview', due_only: true } },
+    }, { call });
+    expect(JSON.parse(pvRes.result.content[0].text)).toMatchObject({ preview: true, upToDate: true });
+
+    const errRes = await handleRpc({
+      jsonrpc: '2.0', id: 44, method: 'tools/call',
+      params: { name: 'watchlist', arguments: { action: 'sync', id: 'fail' } },
+    }, { call });
+    expect(errRes.result.isError).toBe(true);
+
+    const rmRes = await handleRpc({
+      jsonrpc: '2.0', id: 45, method: 'tools/call',
+      params: { name: 'watchlist', arguments: { action: 'remove', id: 'w2' } },
+    }, { call });
+    expect(JSON.parse(rmRes.result.content[0].text)).toMatchObject({ removed: true, count: 1 });
+  });
+
+  test('MCP bilingual 工具与 Resources 模板/列表/读取及 URI 校验', async () => {
+    const blocked = await handleRpc({
+      jsonrpc: '2.0', id: 50, method: 'tools/call',
+      params: { name: 'bilingual', arguments: { path: 'C:\\Windows\\win.ini' } },
+    }, { call: async () => { throw new Error('should not call'); } });
+    expect(blocked.result.isError).toBe(true);
+    expect(JSON.parse(blocked.result.content[0].text).error.code).toBe('bad_input');
+
+    const okBi = await handleRpc({
+      jsonrpc: '2.0', id: 51, method: 'tools/call',
+      params: { name: 'bilingual', arguments: { source_id: 'BV1x', primary_lang: 'zh-CN', secondary_lang: 'en-US', formats: ['srt', 'ass'] } },
+    }, {
+      call: async (path, init) => {
+        expect(path).toBe('/api/subtitles/bilingual');
+        expect(init?.body).toEqual({ source_id: 'BV1x', primary_lang: 'zh-CN', secondary_lang: 'en-US', formats: ['srt', 'ass'] });
+        return { status: 200, data: { schema: 2, ok: true, primaryLang: 'zh-CN', secondaryLang: 'en-US', artifacts: [] } };
+      },
+    });
+    expect(okBi.result.isError).toBeUndefined();
+
+    const blockedMdPath = await handleRpc({
+      jsonrpc: '2.0', id: 54, method: 'tools/call',
+      params: { name: 'export_markdown', arguments: { path: 'C:\\Windows\\win.ini' } },
+    }, { call: async () => { throw new Error('should not call'); } });
+    expect(blockedMdPath.result.isError).toBe(true);
+    expect(JSON.parse(blockedMdPath.result.content[0].text).error.code).toBe('bad_input');
+
+    const blockedMdDir = await handleRpc({
+      jsonrpc: '2.0', id: 55, method: 'tools/call',
+      params: { name: 'export_markdown', arguments: { source_id: 'BV1x', export_dir: 'C:\\temp' } },
+    }, { call: async () => { throw new Error('should not call'); } });
+    expect(blockedMdDir.result.isError).toBe(true);
+    expect(JSON.parse(blockedMdDir.result.content[0].text).error.code).toBe('bad_input');
+
+    const okMd = await handleRpc({
+      jsonrpc: '2.0', id: 56, method: 'tools/call',
+      params: { name: 'export_markdown', arguments: { source_id: 'BV1x', style: 'obsidian', include_timestamps: false } },
+    }, {
+      call: async (path, init) => {
+        expect(path).toBe('/api/export/markdown');
+        expect(init?.body).toEqual({ source_id: 'BV1x', style: 'obsidian', include_timestamps: false });
+        return { status: 200, data: { schema: 2, ok: true, style: 'obsidian', markdownPath: 'x/index.md', artifacts: [] } };
+      },
+    });
+    expect(okMd.result.isError).toBeUndefined();
+
+    const uri = buildResourceUri({ platform: 'bilibili', sourceId: 'BV1x', cid: 123, kind: 'subtitle', ext: 'srt', language: 'zh-CN' });
+    expect(parseResourceUri(uri)).toEqual({ platform: 'bilibili', sourceId: 'BV1x', cid: 123, kind: 'subtitle', ext: 'srt', language: 'zh-CN' });
+    expect(parseResourceUri('vdacc://artifact/bilibili/..%2Fevil/0/subtitle/srt')).toBeNull();
+    expect(parseResourceUri('file:///etc/passwd')).toBeNull();
+
+    const tpl = await handleRpc({ jsonrpc: '2.0', id: 52, method: 'resources/templates/list' }, { call: okCall({}) });
+    expect(tpl.result.resourceTemplates.length).toBe(1);
+
+    const listed = await handleRpc({ jsonrpc: '2.0', id: 53, method: 'resources/list' }, {
+      call: async () => ({
+        status: 200,
+        data: {
+          ok: true,
+          items: [{
+            platform: 'bilibili', sourceId: 'BV1x', cid: 123, title: '演示',
+            artifacts: [{ kind: 'subtitle', language: 'zh-CN', ext: 'srt', readable: true }],
+          }],
+        },
+      }),
+    });
+    expect(listed.result.resources[0].uri).toBe(uri);
+
+    const readOk = await handleRpc({ jsonrpc: '2.0', id: 54, method: 'resources/read', params: { uri } }, {
+      call: async (path, init) => {
+        expect(path).toBe('/api/artifacts/read');
+        expect(init?.body).toMatchObject({ platform: 'bilibili', sourceId: 'BV1x', cid: 123, kind: 'subtitle', language: 'zh-CN', subtitleFormat: 'srt', raw: true });
+        return { status: 200, data: { ok: true, text: 'hello' } };
+      },
+    });
+    expect(readOk.result.contents[0].text).toBe('hello');
+
+    const bad = await handleRpc({ jsonrpc: '2.0', id: 55, method: 'resources/read', params: { uri: 'http://example.com/a' } }, { call: okCall({}) });
+    expect(bad.error.code).toBe(-32602);
   });
 });
